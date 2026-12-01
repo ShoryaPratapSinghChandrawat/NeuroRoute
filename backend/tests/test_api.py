@@ -130,3 +130,38 @@ async def test_api_input_limits(app_with_token) -> None:
         )
         assert r_side.status_code == 400
         assert r_side.json()["code"] == "invalid_media"
+
+
+@pytest.mark.asyncio
+async def test_decompression_bomb_and_invalid_base64(app_with_token) -> None:
+    transport = httpx.ASGITransport(app=app_with_token)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # 4000x4000 solid-color PNG compresses to ~25 KB (well under 5 MB byte limit)
+        # and sides <= 4096, but decoded pixels = 16,000,000 > max_image_pixels (12,000,000)
+        buf = io.BytesIO()
+        Image.new("1", (4000, 4000), color=0).save(buf, format="PNG", compress_level=9)
+        bomb_bytes = buf.getvalue()
+        assert len(bomb_bytes) < 50_000
+        bomb_b64 = base64.b64encode(bomb_bytes).decode("ascii")
+
+        r_bomb = await client.post(
+            "/api/query",
+            json={"query": "Describe", "image_b64": bomb_b64, "mode": "fixed_small"},
+        )
+        assert r_bomb.status_code in (400, 413)
+        body = r_bomb.json()
+        assert body["code"] in ("invalid_media", "image_too_large")
+        assert "Traceback" not in r_bomb.text
+
+        # Invalid base64 -> invalid_media with clean JSON
+        r_bad_b64 = await client.post(
+            "/api/query",
+            json={
+                "query": "Describe",
+                "image_b64": "@@@not_valid_base64@@@",
+                "mode": "fixed_small",
+            },
+        )
+        assert r_bad_b64.status_code == 400
+        assert r_bad_b64.json()["code"] == "invalid_media"
+        assert "Traceback" not in r_bad_b64.text
