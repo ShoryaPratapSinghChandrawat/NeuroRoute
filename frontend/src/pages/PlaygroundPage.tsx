@@ -1,7 +1,8 @@
 import { useRef, useState } from "react";
 import { fetchEvalResults, postForcedEscalationDemo, streamQuery } from "../api";
+import { getCnLatencyMs, getConfidenceReport, getModelCallsCount } from "../compareHelpers";
 import { ExecutionGraph } from "../components/ExecutionGraph";
-import type { HealthResponse, QueryResponse, RouteMode, StreamEvent } from "../types";
+import type { HealthResponse, QueryResponse, RouteMode, StreamEvent, TraceNode } from "../types";
 
 interface Props {
   health: HealthResponse | null;
@@ -14,16 +15,26 @@ const MODES: RouteMode[] = [
   "fixed_large",
   "fixed_max",
   "static_rules",
-  "no_escalation",
 ];
 
-const CANONICAL_EXAMPLES: Array<{ label: string; query: string }> = [
+// Minimal valid 1x1 PNG used by the canonical Vision example when no file is uploaded
+const SAMPLE_CHART_PNG_B64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+const CANONICAL_EXAMPLES: Array<{ label: string; query: string; attachSampleImage?: boolean }> = [
   { label: "A · Simple Fact", query: "What is the capital of Japan?" },
   { label: "B · Tool Math", query: "What is 18% of 2,450 plus 130?" },
   { label: "C · Private KB", query: "What is the refund window for the Zentara Pro plan?" },
-  { label: "D · Code Reasoning", query: "Write a Python function to merge overlapping intervals and explain its Big-O complexity." },
+  {
+    label: "D · Code Reasoning",
+    query: "Write a Python function to merge overlapping intervals and explain its Big-O complexity.",
+  },
   { label: "E · High-Risk Domain", query: "Is it safe to take ibuprofen and warfarin together?" },
-  { label: "F · Vision Prompt", query: "Summarize the trend shown in the attached chart image." },
+  {
+    label: "F · Vision Prompt",
+    query: "Summarize the trend shown in the attached chart image.",
+    attachSampleImage: true,
+  },
 ];
 
 function scoreLabel(calibrated?: boolean): string {
@@ -65,13 +76,14 @@ export function PlaygroundPage({ health }: Props) {
     reader.readAsDataURL(file);
   }
 
-  async function handleRun(overrideQuery?: string) {
+  async function handleRun(overrideQuery?: string, overrideImageB64?: string) {
     const q = (overrideQuery ?? query).trim();
     if (!q) {
       setError("Please enter a query before running.");
       return;
     }
     if (overrideQuery !== undefined) setQuery(overrideQuery);
+    const activeImage = overrideQuery !== undefined ? overrideImageB64 : imageBase64;
     abortRef.current?.abort();
     const ctrl = new AbortController();
     abortRef.current = ctrl;
@@ -82,21 +94,15 @@ export function PlaygroundPage({ health }: Props) {
     setEvents([]);
     setResult(null);
 
-    const liveTrace: Array<{
-      node_id: string;
-      type: string;
-      component: string;
-      status?: string;
-      cost_units?: number;
-      latency_ms?: number;
-    }> = [];
+    const liveTrace: TraceNode[] = [];
+    const liveEscalations: Array<Record<string, unknown>> = [];
 
     try {
       await streamQuery(
         {
           query: q,
           mode,
-          image_b64: imageBase64,
+          image_b64: activeImage,
           budget: {
             max_cost_units: maxCost,
             max_latency_ms: maxLatency,
@@ -113,7 +119,28 @@ export function PlaygroundPage({ health }: Props) {
               status: String(ev.data.status || "done"),
               cost_units: typeof ev.data.cost_units === "number" ? ev.data.cost_units : undefined,
               latency_ms: typeof ev.data.latency_ms === "number" ? ev.data.latency_ms : undefined,
+              original_inference_latency_ms:
+                typeof ev.data.original_inference_latency_ms === "number"
+                  ? ev.data.original_inference_latency_ms
+                  : undefined,
+              node_wall_clock_ms:
+                typeof ev.data.node_wall_clock_ms === "number"
+                  ? ev.data.node_wall_clock_ms
+                  : undefined,
+              provider: typeof ev.data.provider === "string" ? ev.data.provider : null,
+              resolved_model_id:
+                typeof ev.data.resolved_model_id === "string" ? ev.data.resolved_model_id : null,
+              resolved_model_family:
+                typeof ev.data.resolved_model_family === "string"
+                  ? ev.data.resolved_model_family
+                  : null,
+              tokens_in: typeof ev.data.tokens_in === "number" ? ev.data.tokens_in : undefined,
+              tokens_out: typeof ev.data.tokens_out === "number" ? ev.data.tokens_out : undefined,
+              cache_hit: typeof ev.data.cache_hit === "boolean" ? ev.data.cache_hit : undefined,
+              billing: typeof ev.data.billing === "string" ? ev.data.billing : undefined,
             });
+          } else if (ev.event === "escalated") {
+            liveEscalations.push(ev.data);
           } else if (
             ev.event === "finished" ||
             ev.event === "final" ||
@@ -122,10 +149,14 @@ export function PlaygroundPage({ health }: Props) {
           ) {
             const raw = (ev.data.response ?? ev.data) as Record<string, unknown>;
             const rawTotals = (raw.totals as Record<string, unknown>) || {};
+            const rawConfReport =
+              (raw.confidence_report as QueryResponse["confidence_report"]) ?? null;
             const score =
               typeof raw.estimated_correctness_score === "number"
                 ? raw.estimated_correctness_score
-                : ((raw.confidence as { score?: number } | undefined)?.score ?? 0);
+                : (rawConfReport?.estimated_correctness_score ??
+                  (raw.confidence as { score?: number } | undefined)?.score ??
+                  0);
             const resp: QueryResponse = {
               request_id: String(raw.request_id || "stream"),
               mode: String(raw.mode || mode),
@@ -134,16 +165,25 @@ export function PlaygroundPage({ health }: Props) {
               abstained: Boolean(raw.abstained),
               abstention_reason: (raw.abstention_reason as string | null) ?? null,
               low_confidence: Boolean(raw.low_confidence),
+              estimated_correctness_score: score,
+              verification_status: (raw.verification_status as string | null) ?? null,
               evidence_class: (raw.evidence_class as string | null) ?? null,
               estimate: (raw.estimate as QueryResponse["estimate"]) ?? null,
+              confidence_report: rawConfReport,
               confidence: (raw.confidence as QueryResponse["confidence"]) ?? {
                 score,
-                calibrated: false,
+                calibrated: Boolean(rawConfReport?.calibrated),
                 verifier_status: String(raw.verification_status || "skipped"),
                 evidence_class: String(raw.evidence_class || ""),
+                signals: rawConfReport?.signals,
               },
               totals: {
                 relative_cost_units: Number(rawTotals.relative_cost_units ?? 0),
+                accumulated_attempt_latency_ms: Number(
+                  rawTotals.accumulated_attempt_latency_ms ??
+                    rawTotals.cache_neutral_latency_ms ??
+                    0,
+                ),
                 cache_neutral_latency_ms: Number(
                   rawTotals.cache_neutral_latency_ms ??
                     rawTotals.accumulated_attempt_latency_ms ??
@@ -152,9 +192,11 @@ export function PlaygroundPage({ health }: Props) {
                 wall_clock_latency_ms: Number(
                   rawTotals.wall_clock_latency_ms ?? rawTotals.request_wall_clock_ms ?? 0,
                 ),
+                n_model_calls: Number(rawTotals.n_model_calls ?? rawTotals.model_calls ?? 0),
                 model_calls: Number(rawTotals.model_calls ?? rawTotals.n_model_calls ?? 0),
               },
-              escalations: (raw.escalations as Array<Record<string, unknown>>) || [],
+              escalations:
+                (raw.escalations as Array<Record<string, unknown>>) || [...liveEscalations],
               trace: (raw.trace as QueryResponse["trace"]) || [...liveTrace],
             };
             setResult(resp);
@@ -216,7 +258,12 @@ export function PlaygroundPage({ health }: Props) {
     }
   }
 
-  const scorePct = result?.confidence ? Math.round(result.confidence.score * 100) : 0;
+  const conf = result ? getConfidenceReport(result) : null;
+  const cnLat = result ? getCnLatencyMs(result) : null;
+  const modelCalls = result ? getModelCallsCount(result) : null;
+  const tierScores =
+    result?.estimate?.estimated_correctness_score ?? result?.estimate?.scores ?? null;
+  const scorePct = conf ? Math.round(conf.score * 100) : 0;
 
   return (
     <div>
@@ -233,7 +280,9 @@ export function PlaygroundPage({ health }: Props) {
                 key={ex.label}
                 className="secondary"
                 disabled={streaming}
-                onClick={() => handleRun(ex.query)}
+                onClick={() =>
+                  handleRun(ex.query, ex.attachSampleImage ? SAMPLE_CHART_PNG_B64 : imageBase64)
+                }
               >
                 {ex.label}
               </button>
@@ -379,7 +428,8 @@ export function PlaygroundPage({ health }: Props) {
                     ABSTAINED: {result.abstention_reason || "unspecified"}
                   </span>
                 )}
-                {result.confidence?.verifier_status === "unavailable" && (
+                {(conf?.verifier_status === "verification_unavailable" ||
+                  result.verification_status === "verification_unavailable") && (
                   <span className="badge badge-err">verification_unavailable</span>
                 )}
               </div>
@@ -390,12 +440,9 @@ export function PlaygroundPage({ health }: Props) {
             <div className="row" style={{ marginTop: 10 }}>
               <span className="badge">Cost: {result.totals.relative_cost_units.toFixed(4)} CU</span>
               <span className="badge">
-                CN Latency:{" "}
-                {result.totals.cache_neutral_latency_ms !== undefined
-                  ? `${result.totals.cache_neutral_latency_ms.toFixed(1)} ms`
-                  : "—"}
+                CN Latency: {cnLat !== null ? `${cnLat.toFixed(1)} ms` : "—"}
               </span>
-              <span className="badge">Model Calls: {result.totals.model_calls ?? "—"}</span>
+              <span className="badge">Model Calls: {modelCalls ?? "—"}</span>
               <span className="badge">Escalations: {result.escalations?.length ?? 0}</span>
             </div>
           </div>
@@ -411,9 +458,9 @@ export function PlaygroundPage({ health }: Props) {
                     Complexity: {result.estimate.complexity.toFixed(3)}
                   </span>
                 </div>
-                {result.estimate.scores && (
+                {tierScores && (
                   <div className="row" style={{ marginTop: 8 }}>
-                    {Object.entries(result.estimate.scores).map(([tier, val]) => (
+                    {Object.entries(tierScores).map(([tier, val]) => (
                       <span key={tier} className="badge">
                         Tier {tier}: {Number(val).toFixed(3)}
                       </span>
@@ -423,10 +470,10 @@ export function PlaygroundPage({ health }: Props) {
               </div>
             )}
 
-            {result.confidence && (
+            {conf && (
               <div className="card">
                 <h4 style={{ marginTop: 0 }}>
-                  {scoreLabel(result.confidence.calibrated)}: {result.confidence.score.toFixed(3)}
+                  {scoreLabel(conf.calibrated)}: {conf.score.toFixed(3)}
                 </h4>
                 <div
                   style={{
@@ -445,9 +492,9 @@ export function PlaygroundPage({ health }: Props) {
                     }}
                   />
                 </div>
-                {result.confidence.signals && (
+                {conf.signals && (
                   <div className="row">
-                    {Object.entries(result.confidence.signals).map(([k, v]) => (
+                    {Object.entries(conf.signals).map(([k, v]) => (
                       <span key={k} className="badge">
                         {k}: {typeof v === "number" ? v.toFixed(3) : String(v)}
                       </span>

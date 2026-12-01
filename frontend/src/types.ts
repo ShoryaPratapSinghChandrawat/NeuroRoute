@@ -4,12 +4,13 @@ export type RouteMode =
   | "fixed_medium"
   | "fixed_large"
   | "fixed_max"
-  | "static_rules"
-  | "no_escalation";
+  | "static_rules";
 
 export interface HealthResponse {
   provider_mode?: string;
   demo_enabled?: boolean;
+  artifact_status?: string;
+  independent_verifier_available?: boolean;
   tiers?: Record<string, unknown>;
   [key: string]: unknown;
 }
@@ -20,16 +21,30 @@ export interface TraceNode {
   component: string;
   status?: string;
   latency_ms?: number;
+  original_inference_latency_ms?: number;
+  node_wall_clock_ms?: number;
   cost_units?: number;
+  tokens_in?: number;
+  tokens_out?: number;
+  provider?: string | null;
+  resolved_model_id?: string | null;
+  resolved_model_family?: string | null;
+  cache_hit?: boolean;
+  billing?: string;
+  error?: string | null;
+  output?: unknown;
   detail?: Record<string, unknown>;
 }
 
 export interface ConfidenceReport {
-  score: number;
+  score?: number;
+  estimated_correctness_score?: number;
   calibrated?: boolean;
   verifier_status?: string;
+  verification_status?: string;
   evidence_class?: string;
   signals?: Record<string, unknown>;
+  abstention_reason?: string | null;
 }
 
 export interface QueryResponse {
@@ -40,19 +55,24 @@ export interface QueryResponse {
   abstained: boolean;
   abstention_reason?: string | null;
   low_confidence?: boolean;
+  estimated_correctness_score?: number;
   verification_status?: string | null;
   evidence_class?: string | null;
   estimate?: {
     complexity: number;
     risk: string;
     scores?: Record<string, number>;
+    estimated_correctness_score?: Record<string, number>;
   } | null;
   confidence?: ConfidenceReport | null;
+  confidence_report?: ConfidenceReport | null;
   totals: {
     relative_cost_units: number;
     accumulated_attempt_latency_ms?: number;
     cache_neutral_latency_ms?: number;
+    request_wall_clock_ms?: number;
     wall_clock_latency_ms?: number;
+    n_model_calls?: number;
     model_calls?: number;
     tool_calls?: number;
   };

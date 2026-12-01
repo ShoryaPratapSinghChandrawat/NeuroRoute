@@ -118,36 +118,43 @@ export function ExecutionGraph({
         {escalations.length > 0 && ` Escalation hops: ${escalations.length}.`}
       </div>
 
-      {selected && (
-        <div className="card" style={{ marginTop: 8, background: "#0f172a" }}>
-          <strong>
-            Node Detail: {selected.node_id} ({selected.type} — {selected.component})
-          </strong>
-          <div className="row" style={{ marginTop: 6 }}>
-            <span className="badge">Status: {selected.status || "done"}</span>
-            <span className="badge">
-              Provider: {String(selected.detail?.provider || "mock")}
-            </span>
-            <span className="badge">
-              Model / Family: {String(selected.detail?.model || selected.component)}
-            </span>
-            <span className="badge">
-              Tokens: {String(selected.detail?.tokens_in ?? "—")} in /{" "}
-              {String(selected.detail?.tokens_out ?? "—")} out
-            </span>
-            <span className="badge">
-              Cost: {selected.cost_units !== undefined ? `${selected.cost_units.toFixed(4)} CU` : "—"}
-            </span>
-            <span className="badge">
-              Original vs Actual Latency:{" "}
-              {selected.latency_ms !== undefined ? `${selected.latency_ms.toFixed(1)} ms` : "—"} /{" "}
-              {selected.detail?.wall_clock_ms !== undefined
-                ? `${Number(selected.detail.wall_clock_ms).toFixed(1)} ms`
-                : "—"}
-            </span>
+      {selected && (() => {
+        const provider = selected.provider ?? selected.detail?.provider ?? "local";
+        const modelText = selected.resolved_model_id
+          ? `${selected.resolved_model_id}${
+              selected.resolved_model_family ? ` (${selected.resolved_model_family})` : ""
+            }`
+          : String(selected.detail?.model || selected.component);
+        const tokIn = selected.tokens_in ?? selected.detail?.tokens_in;
+        const tokOut = selected.tokens_out ?? selected.detail?.tokens_out;
+        const origMs = selected.original_inference_latency_ms ?? selected.latency_ms;
+        const wallMs = selected.node_wall_clock_ms ?? selected.detail?.wall_clock_ms;
+
+        return (
+          <div className="card" style={{ marginTop: 8, background: "#0f172a" }}>
+            <strong>
+              Node Detail: {selected.node_id} ({selected.type} — {selected.component})
+            </strong>
+            <div className="row" style={{ marginTop: 6 }}>
+              <span className="badge">Status: {selected.status || "done"}</span>
+              <span className="badge">Provider: {String(provider)}</span>
+              <span className="badge">Model / Family: {modelText}</span>
+              <span className="badge">
+                Tokens: {tokIn !== undefined ? String(tokIn) : "—"} in /{" "}
+                {tokOut !== undefined ? String(tokOut) : "—"} out
+              </span>
+              <span className="badge">
+                Cost: {selected.cost_units !== undefined ? `${selected.cost_units.toFixed(4)} CU` : "—"}
+              </span>
+              <span className="badge">
+                Original vs Actual Latency:{" "}
+                {origMs !== undefined ? `${Number(origMs).toFixed(1)} ms` : "—"} /{" "}
+                {wallMs !== undefined ? `${Number(wallMs).toFixed(1)} ms` : "—"}
+              </span>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 }

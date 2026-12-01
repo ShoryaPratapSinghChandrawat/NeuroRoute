@@ -3,6 +3,7 @@ import { postCompare } from "../api";
 import {
   computeCnLatencyDeltaPct,
   getCnLatencyMs,
+  getConfidenceReport,
   shouldShowSimulatedVerification,
 } from "../compareHelpers";
 import { ExecutionGraph } from "../components/ExecutionGraph";
@@ -33,7 +34,8 @@ function ResultCard({
   title: string;
   resp: QueryResponse;
 }) {
-  const scoreLbl = resp.confidence?.calibrated
+  const conf = getConfidenceReport(resp);
+  const scoreLbl = conf?.calibrated
     ? "Calibrated correctness probability"
     : "Estimated correctness score";
   const showSimVerif = shouldShowSimulatedVerification(resp);
@@ -51,9 +53,9 @@ function ResultCard({
       )}
       <p style={{ whiteSpace: "pre-wrap" }}>{resp.answer}</p>
       <div className="row" style={{ marginBottom: 10 }}>
-        {resp.confidence && (
+        {conf && (
           <span className="badge">
-            {scoreLbl}: {resp.confidence.score.toFixed(3)}
+            {scoreLbl}: {conf.score.toFixed(3)}
           </span>
         )}
         <span className="badge">Cost: {resp.totals.relative_cost_units.toFixed(4)} CU</span>

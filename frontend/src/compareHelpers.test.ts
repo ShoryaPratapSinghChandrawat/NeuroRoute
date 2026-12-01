@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   computeCnLatencyDeltaPct,
   getCnLatencyMs,
+  getConfidenceReport,
+  getModelCallsCount,
   shouldShowSimulatedVerification,
 } from "./compareHelpers";
 import type { QueryResponse } from "./types";
@@ -51,5 +53,29 @@ describe("compareHelpers", () => {
     expect(getCnLatencyMs(baseline)).toBe(2000);
     expect(getCnLatencyMs(adaptive)).toBe(500);
     expect(computeCnLatencyDeltaPct(adaptive, baseline)).toBeCloseTo(75.0, 5);
+  });
+
+  it("normalizes backend confidence_report and n_model_calls", () => {
+    const resp = makeResp({
+      estimated_correctness_score: 0.91,
+      verification_status: "simulated_mock",
+      evidence_class: "independent_verified",
+      confidence_report: {
+        estimated_correctness_score: 0.91,
+        calibrated: false,
+        verification_status: "simulated_mock",
+        signals: { verifier: 0.91 },
+      },
+      totals: {
+        relative_cost_units: 0.42,
+        accumulated_attempt_latency_ms: 420,
+        n_model_calls: 2,
+      },
+    });
+    const norm = getConfidenceReport(resp);
+    expect(norm).not.toBeNull();
+    expect(norm?.score).toBe(0.91);
+    expect(norm?.verifier_status).toBe("simulated_mock");
+    expect(getModelCallsCount(resp)).toBe(2);
   });
 });
