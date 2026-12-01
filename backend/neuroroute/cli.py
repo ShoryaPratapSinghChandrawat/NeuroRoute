@@ -162,9 +162,26 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     ret.load_or_build()
     provider_mode = "live" if args.live else "mock"
 
+    if args.resume_final and (args.split != "test" or not args.final):
+        print("ERROR: --resume-final requires --split test --final.")
+        return 2
+
     if args.split == "test" and not args.final:
         print("ERROR: split=test requires --final (and is reserved for Phase 4).")
         return 2
+
+    if args.split == "test" and args.final:
+        from neuroroute.eval.preflight import run_preflight
+
+        pf = run_preflight(
+            cfg,
+            provider_mode=provider_mode,
+            max_live_calls=args.max_live_calls,
+            resume_run_id=args.resume_final,
+        )
+        if not pf["ok"]:
+            print(json.dumps({"error": "preflight_failed", "preflight": pf}, indent=2))
+            return 2
 
     if args.dry_run:
         res = asyncio.run(
@@ -338,6 +355,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--dry-run", action="store_true", default=False)
     p_eval.add_argument("--final", action="store_true", default=False)
     p_eval.add_argument("--max-live-calls", type=int, default=None)
+    p_eval.add_argument("--resume-final", type=str, default=None)
 
     p_rep = sub.add_parser("report", help="Generate summary.json, tables.md, and charts")
     p_rep.add_argument("--split", default="val", choices=["val", "test"])

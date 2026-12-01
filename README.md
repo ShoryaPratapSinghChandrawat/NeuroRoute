@@ -62,7 +62,7 @@ Numbers below are synced directly from `results/summary.json` (verified by `pyth
 | `no_escalation` | 32 | `0.312` (10/32) | `0.228` | `562.3` | `0.000` (0/32) |
 
 - **Section 8 Targets vs `fixed_max` (MOCK val):** Accuracy `-9.37pp` (MISSED), Cost `+21.91%` savings (MISSED), Latency `+27.96%` reduction (MISSED).
-- **LIVE Held-Out Test (`split=test`):** `PENDING` (requires live `GROQ_API_KEY` + `GEMINI_API_KEY`, policy tuning on `val`, freeze manifest, and one-shot locked test run).
+- **LIVE Held-Out Test (`split=test`):** `PENDING` (requires live `GROQ_API_KEY` + `GEMINI_API_KEY`, policy tuning on `val`, freeze manifest, and one-shot locked test run via `python -m neuroroute.cli eval --split test --live --final [--resume-final <run_id>]`; `preflight --resume-final <run_id>` is also retained for compatibility).
 
 ---
 

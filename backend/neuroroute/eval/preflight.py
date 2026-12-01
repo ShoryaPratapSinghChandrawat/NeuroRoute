@@ -152,3 +152,63 @@ def complete_test_lock(project_root: Path, *, provider_mode: ProviderMode) -> di
     lock["completed_at"] = datetime.now(UTC).isoformat()
     l_path.write_text(json.dumps(lock, indent=2) + "\n", encoding="utf-8")
     return lock
+
+
+def validate_and_plan_resume_final(
+    *,
+    lock_path: Path,
+    manifest_hash: str,
+    resume_run_id: str,
+    existing_records_path: Path | None,
+    candidate_ids: list[str],
+    preflight_ok: bool,
+    is_final: bool,
+) -> dict[str, Any]:
+    """Validate --resume-final <run_id> against lock, manifest hash, preflight, and completed IDs.
+
+    SPEC 12Z:
+    - Cannot bypass --final or preflight protections.
+    - Supplied run_id must match existing in-progress final lock.
+    - Manifest hash must match the locked manifest_hash.
+    - Existing completed record IDs are skipped (never duplicated).
+    """
+    if not is_final:
+        raise ValueError("--resume-final requires --final (cannot bypass final-run protections).")
+    if not preflight_ok:
+        raise ValueError("--resume-final cannot bypass preflight checks.")
+    if not lock_path.exists():
+        raise ValueError(f"Final lock not found at {lock_path}; cannot resume.")
+
+    lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    if lock.get("status") != "in_progress":
+        raise ValueError(
+            f"Final lock status is '{lock.get('status')}'; only 'in_progress' locks can be resumed."
+        )
+    if lock.get("run_id") != resume_run_id:
+        raise ValueError(
+            f"Resume run_id mismatch: lock has '{lock.get('run_id')}', got '{resume_run_id}'."
+        )
+    if lock.get("manifest_hash") != manifest_hash:
+        raise ValueError(
+            f"Manifest hash mismatch: lock has '{lock.get('manifest_hash')}', "
+            f"current manifest has '{manifest_hash}'."
+        )
+
+    completed_ids: set[str] = set()
+    if existing_records_path and existing_records_path.exists():
+        for line in existing_records_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            rid = rec.get("id") or rec.get("item_id")
+            if rid:
+                completed_ids.add(str(rid))
+
+    remaining_ids = [cid for cid in candidate_ids if cid not in completed_ids]
+    return {
+        "run_id": resume_run_id,
+        "manifest_hash": manifest_hash,
+        "completed_ids": sorted(completed_ids),
+        "remaining_ids": remaining_ids,
+    }
