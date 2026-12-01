@@ -14,10 +14,12 @@ import sys
 import uvicorn
 
 from neuroroute.baselines.fixed import run_fixed_pipeline
+from neuroroute.baselines.static_rules import run_static_rules
 from neuroroute.components.retriever import HybridRetriever
 from neuroroute.core.config import load_config
 from neuroroute.core.schemas import QueryRequest
 from neuroroute.providers.registry import ProviderRegistry
+from neuroroute.router.policy import run_adaptive
 from neuroroute.storage.db import RunStore
 
 
@@ -97,7 +99,12 @@ def _cmd_ask(args: argparse.Namespace) -> int:
     store = RunStore(cfg.project_root / "backend" / "data" / "neuroroute.db")
 
     req = QueryRequest(query=args.query, mode=args.mode)
-    resp = asyncio.run(run_fixed_pipeline(req, cfg, registry, retriever, store=store))
+    if args.mode == "adaptive":
+        resp = asyncio.run(run_adaptive(req, cfg, registry, retriever, store=store))
+    elif args.mode == "static_rules":
+        resp = asyncio.run(run_static_rules(req, cfg, registry, retriever, store=store))
+    else:
+        resp = asyncio.run(run_fixed_pipeline(req, cfg, registry, retriever, store=store))
 
     print(f"Request ID    : {resp.request_id}")
     print(f"Mode          : {resp.mode} | Provider Mode: {resp.provider_mode}")
@@ -160,8 +167,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("query", type=str)
     p_ask.add_argument(
         "--mode",
-        default="fixed_small",
-        choices=["fixed_small", "fixed_medium", "fixed_large", "fixed_max"],
+        default="adaptive",
+        choices=[
+            "adaptive",
+            "fixed_small",
+            "fixed_medium",
+            "fixed_large",
+            "fixed_max",
+            "static_rules",
+        ],
     )
 
     p_show = sub.add_parser("show-run", help="Display a stored run by request_id")

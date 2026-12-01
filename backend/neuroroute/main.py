@@ -1,21 +1,47 @@
-"""FastAPI application skeleton for NeuroRoute Phase 1 (Section 7, 11, 12AR)."""
+"""FastAPI application for NeuroRoute (Phase 1 + Phase 2: adaptive, SSE, compare, demo)."""
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel
 
+from neuroroute.api.routes_demo import run_forced_escalation_demo
+from neuroroute.api.sse import stream_from_queue
 from neuroroute.api.validation import validate_query_request
 from neuroroute.baselines.fixed import run_fixed_pipeline
+from neuroroute.baselines.static_rules import run_static_rules
 from neuroroute.components.registry import list_components
 from neuroroute.components.retriever import HybridRetriever
 from neuroroute.core.config import AppConfig, load_config
-from neuroroute.core.schemas import NeuroRouteError, QueryRequest, QueryResponse
+from neuroroute.core.schemas import (
+    NeuroRouteError,
+    PublicMode,
+    QueryRequest,
+    QueryResponse,
+)
 from neuroroute.providers.registry import ProviderRegistry
+from neuroroute.router.policy import run_adaptive
 from neuroroute.storage.db import RunStore
+
+
+class CompareRequest(BaseModel):
+    """Compare adaptive mode against one chosen baseline concurrently."""
+
+    query: str
+    baseline: PublicMode = "fixed_max"
+    image_b64: str | None = None
+    audio_b64: str | None = None
+
+
+class DemoRequest(BaseModel):
+    """Optional stream flag for forced_escalation demo (no confidence override, 12Q)."""
+
+    stream: bool = False
 
 
 def _is_loopback(request: Request) -> bool:
@@ -48,7 +74,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     )
     store = RunStore(cfg.project_root / "backend" / "data" / "neuroroute.db")
 
-    app = FastAPI(title="NeuroRoute", version="0.1.0")
+    app = FastAPI(title="NeuroRoute", version="0.2.0")
     app.state.config = cfg
     app.state.registry = registry
     app.state.retriever = retriever
@@ -69,6 +95,18 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             content={"code": exc.code.value, "message": exc.message},
         )
 
+    async def _dispatch_query(
+        req: QueryRequest,
+        event_queue: asyncio.Queue[dict[str, Any]] | None = None,
+    ) -> QueryResponse:
+        if req.mode == "adaptive":
+            return await run_adaptive(
+                req, cfg, registry, retriever, store=store, event_queue=event_queue
+            )
+        if req.mode == "static_rules":
+            return await run_static_rules(req, cfg, registry, retriever, store=store)
+        return await run_fixed_pipeline(req, cfg, registry, retriever, store=store)
+
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
         info = await registry.health_models(query_live=False)
@@ -82,18 +120,80 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     @app.post("/api/query", response_model=QueryResponse)
     async def query_endpoint(req: QueryRequest) -> QueryResponse:
         validate_query_request(req, cfg)
-        if req.mode in ("adaptive", "static_rules"):
-            raise HTTPException(
-                status_code=501,
-                detail=f"Mode '{req.mode}' is not implemented in Phase 1.",
-            )
-        return await run_fixed_pipeline(
-            req,
-            cfg,
-            registry,
-            retriever,
-            store=store,
+        return await _dispatch_query(req)
+
+    @app.post("/api/query/stream")
+    async def query_stream_endpoint(req: QueryRequest) -> StreamingResponse:
+        validate_query_request(req, cfg)
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+        async def producer() -> None:
+            try:
+                await _dispatch_query(req, event_queue=queue)  # type: ignore[arg-type]
+            except NeuroRouteError as exc:
+                await queue.put(
+                    {"event": "error", "data": {"code": exc.code.value, "message": exc.message}}
+                )
+            except Exception as exc:
+                await queue.put({"event": "error", "data": {"code": "internal", "message": str(exc)}})
+            finally:
+                await queue.put(None)
+
+        asyncio.create_task(producer())
+        return StreamingResponse(stream_from_queue(queue), media_type="text/event-stream")
+
+    @app.post("/api/compare")
+    async def compare_endpoint(req: CompareRequest) -> dict[str, Any]:
+        adaptive_req = QueryRequest(
+            query=req.query,
+            mode="adaptive",
+            image_b64=req.image_b64,
+            audio_b64=req.audio_b64,
         )
+        baseline_req = QueryRequest(
+            query=req.query,
+            mode=req.baseline,
+            image_b64=req.image_b64,
+            audio_b64=req.audio_b64,
+        )
+        validate_query_request(adaptive_req, cfg)
+        adaptive_res, baseline_res = await asyncio.gather(
+            _dispatch_query(adaptive_req),
+            _dispatch_query(baseline_req),
+        )
+        return {
+            "adaptive": adaptive_res.model_dump(),
+            "baseline": baseline_res.model_dump(),
+            "baseline_mode": req.baseline,
+        }
+
+    @app.post("/api/demo/forced_escalation")
+    async def demo_forced_escalation(
+        request: Request,
+        body: DemoRequest | None = None,
+    ) -> Any:
+        """Dev-only deterministic forced-escalation demo (12Q)."""
+        if not (cfg.debug and cfg.env == "dev" and _is_loopback(request)):
+            raise HTTPException(
+                status_code=403,
+                detail="forced_escalation demo requires NEUROROUTE_DEBUG=1, NEUROROUTE_ENV=dev, and loopback.",
+            )
+        want_stream = bool(body.stream) if body is not None else False
+        if not want_stream:
+            return await run_forced_escalation_demo(cfg, retriever, store=store)
+
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+        async def producer() -> None:
+            try:
+                await run_forced_escalation_demo(
+                    cfg, retriever, store=store, event_queue=queue  # type: ignore[arg-type]
+                )
+            finally:
+                await queue.put(None)
+
+        asyncio.create_task(producer())
+        return StreamingResponse(stream_from_queue(queue), media_type="text/event-stream")
 
     @app.get("/api/runs")
     async def get_runs(limit: int = 50) -> dict[str, Any]:
@@ -112,7 +212,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         payload: dict[str, Any] | None = None,
         x_admin_token: str | None = Header(default=None),
     ) -> JSONResponse:
-        """Guarded Phase 1 stub: rejects final/test runs even with valid admin token (12AR)."""
+        """Guarded stub: rejects final/test runs even with valid admin token (12AR)."""
         _check_admin_access(request, x_admin_token, cfg)
         body = payload or {}
         split = str(body.get("split", "")).strip().lower()
