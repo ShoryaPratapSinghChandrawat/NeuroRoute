@@ -7,6 +7,7 @@ import hashlib
 import os
 import random
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +70,27 @@ class ProviderRegistry:
         }
         self._limiters: dict[str, TokenBucketRateLimiter] = {}
         self._breakers: dict[str, CircuitBreaker] = {}
+        self._last_probe_snapshot: dict[str, Any] | None = None
+
+    @staticmethod
+    def _resolve_underlying_family(tier_cfg: ModelTierConfig) -> str:
+        """Infer underlying model family from model_id, not merely configured family label."""
+        mid = tier_cfg.model_id.strip().lower().split(":", 1)[0]
+        known_markers = (
+            ("gpt-oss", "gpt-oss"),
+            ("llama", "llama"),
+            ("qwen", "qwen"),
+            ("gemini", "gemini"),
+            ("claude", "claude"),
+            ("deepseek", "deepseek"),
+            ("mistral", "mistral"),
+            ("mixtral", "mistral"),
+            ("gemma", "gemma"),
+        )
+        for marker, fam in known_markers:
+            if marker in mid:
+                return fam
+        return mid.split("/")[-1] or tier_cfg.family.strip().lower()
 
     def record_billing_verification(self, evidence: BillingVerificationEvidence) -> None:
         """Record independently sourced billing eligibility evidence for a live model."""
@@ -502,8 +524,16 @@ class ProviderRegistry:
             status_code=503,
         )
 
-    async def health_models(self, *, query_live: bool = False) -> dict[str, Any]:
-        """Return provider and model health including billing and unknown-billing warnings (AZ)."""
+    async def health_models(
+        self,
+        *,
+        query_live: bool = False,
+        probe_ttl_s: float = 300.0,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Return separated provider, billing, probe TTL, family independence, and health states."""
+        cur_now = now or datetime.now(UTC)
+        ttl_s = max(1.0, float(probe_ttl_s))
         provider_status: dict[str, str] = {
             "mock": "active" if self.config.provider_mode == "mock" else "standby",
             "groq": "key_configured" if self._provider_has_key("groq") else "no key configured",
@@ -519,26 +549,59 @@ class ProviderRegistry:
         warnings: list[str] = []
         account_models: dict[str, list[str]] = {}
         account_key_info: dict[str, Any] = {}
+        provider_probe_ok: dict[str, bool] = {}
+        probe_timestamp: datetime | None = None
+        probe_expiry: datetime | None = None
+        probe_expired = False
 
         if query_live:
             for prov_name in ("groq", "openrouter", "gemini"):
                 if self._provider_has_key(prov_name) and prov_name in self.providers:
                     prov = self.providers[prov_name]
                     if prov_name == "openrouter" and isinstance(prov, OpenRouterProvider):
+                        key_ok = True
                         try:
                             account_key_info["openrouter"] = await prov.get_key_info()
+                            if not account_key_info["openrouter"].get("valid", True):
+                                key_ok = False
                         except Exception:
                             account_key_info["openrouter"] = {"valid": False}
+                            key_ok = False
                         try:
                             user_mods = await prov.list_user_models()
                             account_models["openrouter"] = sorted(m["id"] for m in user_mods)
+                            provider_probe_ok["openrouter"] = key_ok
                         except Exception:
                             account_models["openrouter"] = []
+                            provider_probe_ok["openrouter"] = False
                     else:
                         try:
                             account_models[prov_name] = sorted(await prov.list_models())
+                            provider_probe_ok[prov_name] = True
                         except Exception:
                             account_models[prov_name] = []
+                            provider_probe_ok[prov_name] = False
+            probe_timestamp = cur_now
+            probe_expiry = cur_now + timedelta(seconds=ttl_s)
+            self._last_probe_snapshot = {
+                "timestamp": probe_timestamp,
+                "expiry": probe_expiry,
+                "account_models": account_models,
+                "account_key_info": account_key_info,
+                "provider_probe_ok": provider_probe_ok,
+            }
+        elif self._last_probe_snapshot is not None:
+            snap = self._last_probe_snapshot
+            probe_timestamp = snap["timestamp"]
+            probe_expiry = snap["expiry"]
+            if probe_expiry <= cur_now:
+                probe_expired = True
+            else:
+                account_models = dict(snap["account_models"])
+                account_key_info = dict(snap["account_key_info"])
+                provider_probe_ok = dict(snap["provider_probe_ok"])
+
+        active_probe_valid = (probe_timestamp is not None) and (not probe_expired)
 
         for tier_name, cfg in self.config.models.tiers.items():
             if tier_name == "VIS" and not self.config.policy.features.vision:
@@ -546,8 +609,9 @@ class ProviderRegistry:
             if tier_name == "ASR" and not self.config.policy.features.asr:
                 continue
             has_key = self._provider_has_key(cfg.provider)
+            prov_ok = bool(provider_probe_ok.get(cfg.provider, False))
             accessible: bool | None = None
-            if query_live and has_key:
+            if active_probe_valid and has_key and prov_ok:
                 live_list = account_models.get(cfg.provider, [])
                 accessible = cfg.model_id in live_list
 
@@ -559,19 +623,42 @@ class ProviderRegistry:
             accessibility_status = (
                 "accessible"
                 if accessible is True
-                else ("not_accessible" if accessible is False else "unverified")
+                else (
+                    "not_accessible"
+                    if accessible is False
+                    else ("expired" if probe_expired else "unverified")
+                )
             )
-            billing_verified = cfg.billing in ("free", "paid")
-            billing_policy_eligible = cfg.billing == "free" or (
-                cfg.billing == "paid"
-                and self.config.policy.allow_paid_providers
-                and self.config.policy.max_actual_cost_usd > 0.0
-                and cfg.usd_per_1k_in is not None
-                and cfg.usd_per_1k_out is not None
+            b_ver_info = self.spend_guard.get_billing_verification(
+                cfg.provider, cfg.model_id, now=cur_now
             )
-            operational_tier_available = (
+            if cfg.billing == "free":
+                billing_verified = bool(
+                    b_ver_info.get("verified") and b_ver_info.get("verified_billing") == "free"
+                )
+                billing_policy_eligible = billing_verified
+            elif cfg.billing == "paid":
+                billing_verified = bool(
+                    cfg.usd_per_1k_in is not None
+                    and cfg.usd_per_1k_out is not None
+                    and cfg.max_input_tokens is not None
+                    and cfg.max_input_tokens > 0
+                )
+                billing_policy_eligible = bool(
+                    billing_verified
+                    and self.config.policy.allow_paid_providers
+                    and self.config.policy.max_actual_cost_usd > 0.0
+                    and self.spend_guard.shared_ledger_guaranteed
+                )
+            else:
+                billing_verified = False
+                billing_policy_eligible = False
+
+            operational_tier_available = bool(
                 has_key
-                and (accessible is True)
+                and active_probe_valid
+                and prov_ok
+                and accessible is True
                 and billing_verified
                 and billing_policy_eligible
             )
@@ -580,15 +667,23 @@ class ProviderRegistry:
                 "provider": cfg.provider,
                 "model_id": cfg.model_id,
                 "family": cfg.family,
+                "resolved_underlying_family": self._resolve_underlying_family(cfg),
                 "billing": cfg.billing,
+                "billing_status_configured": cfg.billing,
                 "capabilities": cfg.capabilities,
+                "configured": True,
                 "key_configured": has_key,
+                "credential_configured": has_key,
                 "accessible": accessible,
+                "model_accessible": accessible,
                 "accessibility_status": accessibility_status,
                 "account_status": account_status,
                 "billing_verified": billing_verified,
+                "billing_eligibility_independently_verified": billing_verified,
+                "billing_verification_source": b_ver_info.get("source"),
                 "billing_policy_eligible": billing_policy_eligible,
                 "blocked_by_billing_policy": not billing_policy_eligible,
+                "operational_probe_success": bool(active_probe_valid and prov_ok),
                 "operational_available": operational_tier_available,
             }
             models_info.append(entry)
@@ -600,6 +695,11 @@ class ProviderRegistry:
                 warnings.append(
                     f"Tier {tier_name} ({cfg.provider}/{cfg.model_id}) has billing=unknown "
                     "and is blocked until verified against provider docs/console."
+                )
+            elif cfg.billing == "free" and not billing_verified:
+                warnings.append(
+                    f"Tier {tier_name} ({cfg.provider}/{cfg.model_id}) has billing=free in YAML "
+                    "without fresh independent billing verification."
                 )
 
         # Check M-to-L model tier collision (configured live tiers)
@@ -618,6 +718,7 @@ class ProviderRegistry:
         live_v = self.config.models.tiers.get("V")
         l_entry = by_tier_entry.get("L")
         v_entry = by_tier_entry.get("V")
+        configured_ok = bool(live_l is not None and live_v is not None)
 
         live_reasons: list[str] = []
         if live_l is None or l_entry is None:
@@ -634,11 +735,24 @@ class ProviderRegistry:
             if v_entry and not v_entry["key_configured"]:
                 live_reasons.append(f"missing API key for tier V ({v_entry['provider']})")
 
-        if not query_live or not cred_ok:
+        probe_success = bool(
+            active_probe_valid
+            and cred_ok
+            and l_entry
+            and v_entry
+            and l_entry["operational_probe_success"]
+            and v_entry["operational_probe_success"]
+        )
+        if probe_expired:
+            live_reasons.append("operational probe expired")
+        elif not active_probe_valid:
+            live_reasons.append("operational probe has not been run (query_live=False)")
+        elif cred_ok and not probe_success:
+            live_reasons.append("operational provider probe failed")
+
+        if not probe_success:
             live_accessible: bool | None = None
-            access_status = "unverified"
-            if not query_live:
-                live_reasons.append("model accessibility unverified (query_live=False)")
+            access_status = "expired" if probe_expired else "unverified"
         else:
             l_acc = l_entry["accessible"] is True if l_entry else False
             v_acc = v_entry["accessible"] is True if v_entry else False
@@ -653,9 +767,9 @@ class ProviderRegistry:
             l_entry and v_entry and l_entry["billing_verified"] and v_entry["billing_verified"]
         )
         if l_entry and not l_entry["billing_verified"]:
-            live_reasons.append(f"tier L billing='{l_entry['billing']}' is unverified")
+            live_reasons.append(f"tier L billing='{l_entry['billing']}' lacks independent evidence")
         if v_entry and not v_entry["billing_verified"]:
-            live_reasons.append(f"tier V billing='{v_entry['billing']}' is unverified")
+            live_reasons.append(f"tier V billing='{v_entry['billing']}' lacks independent evidence")
 
         live_billing_eligible = bool(
             l_entry
@@ -664,50 +778,91 @@ class ProviderRegistry:
             and v_entry["billing_policy_eligible"]
         )
         if l_entry and not l_entry["billing_policy_eligible"]:
-            live_reasons.append("tier L is blocked by billing policy or missing USD bounds")
+            live_reasons.append("tier L is ineligible under billing verification/policy")
         if v_entry and not v_entry["billing_policy_eligible"]:
-            live_reasons.append("tier V is blocked by billing policy or missing USD bounds")
+            live_reasons.append("tier V is ineligible under billing verification/policy")
 
+        # Resolved underlying family independence incl. fallback chains (never trust YAML labels)
+        gen_cands: list[ModelTierConfig] = []
+        ver_cands: list[ModelTierConfig] = []
+        if live_l is not None:
+            gen_cands.append(live_l)
+            gen_cands.extend(
+                self.config.models.tiers[fb]
+                for fb in live_l.fallback_chain
+                if fb in self.config.models.tiers
+            )
+        if live_v is not None:
+            ver_cands.append(live_v)
+            ver_cands.extend(
+                self.config.models.tiers[fb]
+                for fb in live_v.fallback_chain
+                if fb in self.config.models.tiers
+            )
+        gen_fams = {self._resolve_underlying_family(c) for c in gen_cands}
+        ver_fams = {self._resolve_underlying_family(c) for c in ver_cands}
         live_families_indep = bool(
-            live_l is not None and live_v is not None and live_l.family != live_v.family
+            configured_ok and gen_fams and ver_fams and gen_fams.isdisjoint(ver_fams)
         )
-        if live_l is not None and live_v is not None and not live_families_indep:
+        if configured_ok and not live_families_indep:
+            overlap = sorted(gen_fams & ver_fams)
             live_reasons.append(
-                f"tier L and tier V share model family '{live_v.family}'"
+                "resolved generator/verifier underlying families (incl. fallbacks) overlap: "
+                f"{overlap}"
             )
 
-        live_independent_verifier = bool(
-            cred_ok
+        operational_available = bool(
+            configured_ok
+            and cred_ok
+            and probe_success
+            and (not probe_expired)
             and live_accessible is True
             and live_billing_verified
             and live_billing_eligible
             and live_families_indep
         )
 
-        mock_verifier_available = False
+        # Strict F7: mock simulation is reported separately; independent_verifier_available
+        # NEVER claims live independence in mock mode or when any live condition is missing.
+        simulated_verifier_available = False
         if self.config.provider_mode == "mock":
             m_l_cfg = self.config.models.mock_tiers.get("L")
             m_v_cfg = self.config.models.mock_tiers.get("V")
-            mock_verifier_available = bool(
+            simulated_verifier_available = bool(
                 m_l_cfg is not None
                 and m_v_cfg is not None
                 and m_l_cfg.family != m_v_cfg.family
             )
-            independent_verifier = mock_verifier_available
-        else:
-            independent_verifier = live_independent_verifier
+            live_reasons.append("running in mock provider_mode (simulated verifier only)")
+
+        independent_verifier = operational_available
 
         verifier_status = {
             "mode": "mock" if self.config.provider_mode == "mock" else "live",
+            "configured": configured_ok,
             "credential_configured": cred_ok,
             "model_accessible": live_accessible,
             "model_accessibility_status": access_status,
+            "billing_status_configured": {
+                "L": live_l.billing if live_l else None,
+                "V": live_v.billing if live_v else None,
+            },
             "billing_verified": live_billing_verified,
+            "billing_eligibility_independently_verified": live_billing_verified,
             "billing_policy_eligible": live_billing_eligible,
             "families_independent": live_families_indep,
-            "operational_available": live_independent_verifier,
-            "mock_verifier_available": mock_verifier_available,
-            "live_independent_verifier_available": live_independent_verifier,
+            "generator_verifier_families_independent": live_families_indep,
+            "resolved_generator_families": sorted(gen_fams),
+            "resolved_verifier_families": sorted(ver_fams),
+            "operational_probe_success": probe_success,
+            "operational_probe_timestamp": probe_timestamp.isoformat() if probe_timestamp else None,
+            "operational_probe_expiry": probe_expiry.isoformat() if probe_expiry else None,
+            "operational_probe_expired": probe_expired,
+            "operational_available": operational_available,
+            "mock_simulated_verifier": simulated_verifier_available,
+            "mock_verifier_available": simulated_verifier_available,
+            "simulated_verifier_available": simulated_verifier_available,
+            "live_independent_verifier_available": operational_available,
             "reasons": live_reasons,
         }
 
@@ -720,6 +875,7 @@ class ProviderRegistry:
             "account_key_info": account_key_info,
             "warnings": warnings,
             "independent_verifier_available": independent_verifier,
+            "simulated_verifier_available": simulated_verifier_available,
             "verifier_status": verifier_status,
             "artifact_status": self.config.artifact_status.value,
         }

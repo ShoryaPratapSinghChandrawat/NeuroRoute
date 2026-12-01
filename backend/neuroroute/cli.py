@@ -66,9 +66,12 @@ def _cmd_health(args: argparse.Namespace) -> int:
     print(f"Artifact      : {info['artifact_status']}")
     print(
         f"Indep. Verif. : {info['independent_verifier_available']} "
-        f"(mock={vs.get('mock_verifier_available')}, "
+        f"(simulated={vs.get('simulated_verifier_available')}, "
         f"live={vs.get('live_independent_verifier_available')}, "
+        f"probe_ok={vs.get('operational_probe_success')}, "
+        f"expired={vs.get('operational_probe_expired')}, "
         f"access={vs.get('model_accessibility_status')}, "
+        f"billing_verified={vs.get('billing_eligibility_independently_verified')}, "
         f"billing_ok={vs.get('billing_policy_eligible')})"
     )
     print("Providers:")
