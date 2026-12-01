@@ -1,0 +1,1 @@
+Bar chart Quarterly Metric #11 with values Q1=28, Q2=22, Q3=30, Q4=37. Highest value is 37 in Q4.

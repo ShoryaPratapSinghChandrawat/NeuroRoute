@@ -1,0 +1,1 @@
+Bar chart Quarterly Metric #15 with values Q1=62, Q2=64, Q3=94, Q4=38. Highest value is 94 in Q3.

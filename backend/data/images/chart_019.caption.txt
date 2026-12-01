@@ -1,0 +1,1 @@
+Bar chart Quarterly Metric #19 with values Q1=16, Q2=29, Q3=23, Q4=55. Highest value is 55 in Q4.

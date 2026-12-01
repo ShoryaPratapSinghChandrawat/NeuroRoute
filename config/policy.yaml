@@ -1,0 +1,53 @@
+# NeuroRoute Default Policy Configuration (Section 10)
+tau_route:
+  low: 0.70
+  medium: 0.80
+  high: 0.90
+
+tau_accept:
+  low: 0.70
+  medium: 0.78
+  high: 0.88
+
+tau_abstain: 0.50
+epsilon: 0.03
+tau_kb: 0.55
+self_consistency_k: 3
+
+confidence_weights:
+  verifier: 0.40
+  consistency: 0.25
+  grounding: 0.20
+  self_report: 0.05
+  logprob: 0.05
+  tool_agreement: 0.05
+
+budget:
+  max_total_nodes: 30
+  max_model_calls: 16
+  max_tool_calls: 6
+  max_escalations: 3
+  max_cost_units: 60.0
+  max_latency_ms: 20000
+
+allow_paid_providers: false
+max_actual_cost_usd: 0.0
+
+input_limits:
+  max_input_chars: 8000
+  max_image_bytes: 5242880
+  max_image_pixels: 12000000
+  max_image_side_px: 4096
+  max_audio_bytes: 10485760
+  max_audio_seconds: 60
+
+features:
+  vision: true
+  asr: false
+
+fixed_costs:
+  retrieve: 0.05
+  calculator: 0.01
+  date_math: 0.01
+  vision_per_image: 0.6
+  asr_per_second: 0.02

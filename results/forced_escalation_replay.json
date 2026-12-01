@@ -1,0 +1,346 @@
+{
+  "request_id": "demo_fa16f0528a",
+  "mode": "adaptive",
+  "answer": "[MOCK:L] Simulated L-tier answer for: Explain the trade-offs between eventual consistency and linearizability.",
+  "abstained": false,
+  "low_confidence": false,
+  "estimated_correctness_score": 0.9133,
+  "confidence_report": {
+    "estimated_correctness_score": 0.9133,
+    "signals": {
+      "verifier": 0.94,
+      "self_report": 0.7
+    },
+    "weights_used": {
+      "verifier": 0.8889,
+      "self_report": 0.1111
+    },
+    "decision": "accept",
+    "reason": "Accepted: score=0.913 >= tau_accept[medium]=0.78.",
+    "calibrated": false,
+    "verification_status": "simulated_mock",
+    "generator_resolved_family": "mock_gen",
+    "verifier_resolved_family": "mock_verifier",
+    "evidence_class": "simulated_mock_verified",
+    "abstention_reason": null
+  },
+  "estimate": {
+    "complexity": 0.45,
+    "risk": "medium",
+    "predicted_tier": "S",
+    "estimated_correctness_score": {
+      "S": 0.65,
+      "M": 0.8,
+      "L": 0.92
+    },
+    "needs_retrieval": false,
+    "needs_vision": false,
+    "needs_audio": false,
+    "tools": [],
+    "artifact_policy": "auto",
+    "artifact_status": "cold_start",
+    "rationale": [
+      "Forced-escalation dev demo starting at tier S with verifier."
+    ]
+  },
+  "plan": {
+    "plan_id": "plan_demo_0bdb1bf0",
+    "nodes": [
+      {
+        "id": "gen_1",
+        "type": "generate",
+        "component": "llm:S",
+        "params": {
+          "tier": "S"
+        },
+        "depends_on": []
+      },
+      {
+        "id": "ver_1",
+        "type": "verify",
+        "component": "llm:V",
+        "params": {
+          "verification_mode": "verify"
+        },
+        "depends_on": [
+          "gen_1"
+        ]
+      }
+    ],
+    "escalation_ladder": [
+      "M",
+      "L",
+      "L+verify"
+    ],
+    "budget": {
+      "max_total_nodes": 30,
+      "max_model_calls": 16,
+      "max_tool_calls": 6,
+      "max_escalations": 3,
+      "max_cost_units": 60.0,
+      "max_latency_ms": 20000
+    },
+    "stop_policy": {
+      "epsilon": 0.03,
+      "tau_accept": 0.78,
+      "tau_abstain": 0.5
+    },
+    "rationale": [
+      "Deterministic S -> M -> L forced escalation demo (12Q)."
+    ]
+  },
+  "trace": [
+    {
+      "node_id": "gen_1",
+      "type": "generate",
+      "component": "llm:S",
+      "status": "done",
+      "output": {
+        "answer": "[MOCK:S] Simulated S-tier answer for: Explain the trade-offs between eventual consistency and linearizability.",
+        "self_report": 0.52,
+        "prompt_version": "generate_v1"
+      },
+      "tokens_in": 112,
+      "tokens_out": 30,
+      "cost_units": 0.0202,
+      "actual_provider_cost": {
+        "amount": 0.0,
+        "currency": "USD"
+      },
+      "avoided_cost_units": 0.0,
+      "cache_hit": false,
+      "original_inference_latency_ms": 88.07,
+      "cache_lookup_latency_ms": 0.0,
+      "node_wall_clock_ms": 0.151,
+      "provider": "mock",
+      "resolved_model_id": "mock-small-v1",
+      "resolved_model_family": "mock_gen",
+      "billing": "free",
+      "attempt_id": "att_fa52ec5e3e",
+      "verifies_attempt_id": null,
+      "error": null,
+      "started_at": "2026-12-01T12:19:34.746715+00:00"
+    },
+    {
+      "node_id": "ver_1",
+      "type": "verify",
+      "component": "llm:V",
+      "status": "done",
+      "output": {
+        "verdict": "unsupported",
+        "score": 0.32,
+        "issues": [
+          "Simulated low verifier confidence on tier S."
+        ],
+        "verification_status": "simulated_mock",
+        "prompt_version": "verify_v1"
+      },
+      "tokens_in": 156,
+      "tokens_out": 12,
+      "cost_units": 0.1152,
+      "actual_provider_cost": {
+        "amount": 0.0,
+        "currency": "USD"
+      },
+      "avoided_cost_units": 0.0,
+      "cache_hit": false,
+      "original_inference_latency_ms": 148.56,
+      "cache_lookup_latency_ms": 0.0,
+      "node_wall_clock_ms": 0.11,
+      "provider": "mock",
+      "resolved_model_id": "mock-verifier-v1",
+      "resolved_model_family": "mock_verifier",
+      "billing": "free",
+      "attempt_id": null,
+      "verifies_attempt_id": "att_fa52ec5e3e",
+      "error": null,
+      "started_at": "2026-12-01T12:19:34.747285+00:00"
+    },
+    {
+      "node_id": "gen_2",
+      "type": "generate",
+      "component": "llm:M",
+      "status": "done",
+      "output": {
+        "answer": "[MOCK:M] Simulated M-tier answer for: Explain the trade-offs between eventual consistency and linearizability.",
+        "self_report": 0.66,
+        "prompt_version": "generate_v1"
+      },
+      "tokens_in": 112,
+      "tokens_out": 30,
+      "cost_units": 0.1212,
+      "actual_provider_cost": {
+        "amount": 0.0,
+        "currency": "USD"
+      },
+      "avoided_cost_units": 0.0,
+      "cache_hit": false,
+      "original_inference_latency_ms": 619.8,
+      "cache_lookup_latency_ms": 0.0,
+      "node_wall_clock_ms": 0.079,
+      "provider": "mock",
+      "resolved_model_id": "mock-medium-v1",
+      "resolved_model_family": "mock_gen",
+      "billing": "free",
+      "attempt_id": "att_7eb32147c7",
+      "verifies_attempt_id": null,
+      "error": null,
+      "started_at": "2026-12-01T12:19:34.747802+00:00"
+    },
+    {
+      "node_id": "ver_2",
+      "type": "verify",
+      "component": "llm:V",
+      "status": "done",
+      "output": {
+        "verdict": "uncertain",
+        "score": 0.52,
+        "issues": [
+          "Simulated borderline verifier confidence on tier M."
+        ],
+        "verification_status": "simulated_mock",
+        "prompt_version": "verify_v1"
+      },
+      "tokens_in": 156,
+      "tokens_out": 12,
+      "cost_units": 0.1152,
+      "actual_provider_cost": {
+        "amount": 0.0,
+        "currency": "USD"
+      },
+      "avoided_cost_units": 0.0,
+      "cache_hit": false,
+      "original_inference_latency_ms": 168.29,
+      "cache_lookup_latency_ms": 0.0,
+      "node_wall_clock_ms": 0.081,
+      "provider": "mock",
+      "resolved_model_id": "mock-verifier-v1",
+      "resolved_model_family": "mock_verifier",
+      "billing": "free",
+      "attempt_id": null,
+      "verifies_attempt_id": "att_7eb32147c7",
+      "error": null,
+      "started_at": "2026-12-01T12:19:34.748285+00:00"
+    },
+    {
+      "node_id": "gen_3",
+      "type": "generate",
+      "component": "llm:L",
+      "status": "done",
+      "output": {
+        "answer": "[MOCK:L] Simulated L-tier answer for: Explain the trade-offs between eventual consistency and linearizability.",
+        "self_report": 0.7,
+        "prompt_version": "generate_v1"
+      },
+      "tokens_in": 112,
+      "tokens_out": 30,
+      "cost_units": 0.606,
+      "actual_provider_cost": {
+        "amount": 0.0,
+        "currency": "USD"
+      },
+      "avoided_cost_units": 0.0,
+      "cache_hit": false,
+      "original_inference_latency_ms": 2306.68,
+      "cache_lookup_latency_ms": 0.0,
+      "node_wall_clock_ms": 0.086,
+      "provider": "mock",
+      "resolved_model_id": "mock-large-v1",
+      "resolved_model_family": "mock_gen",
+      "billing": "free",
+      "attempt_id": "att_cfaf5c4080",
+      "verifies_attempt_id": null,
+      "error": null,
+      "started_at": "2026-12-01T12:19:34.748942+00:00"
+    },
+    {
+      "node_id": "ver_3",
+      "type": "verify",
+      "component": "llm:V",
+      "status": "done",
+      "output": {
+        "verdict": "supported",
+        "score": 0.94,
+        "issues": [],
+        "verification_status": "simulated_mock",
+        "prompt_version": "verify_v1"
+      },
+      "tokens_in": 156,
+      "tokens_out": 12,
+      "cost_units": 0.1152,
+      "actual_provider_cost": {
+        "amount": 0.0,
+        "currency": "USD"
+      },
+      "avoided_cost_units": 0.0,
+      "cache_hit": false,
+      "original_inference_latency_ms": 311.14,
+      "cache_lookup_latency_ms": 0.0,
+      "node_wall_clock_ms": 0.084,
+      "provider": "mock",
+      "resolved_model_id": "mock-verifier-v1",
+      "resolved_model_family": "mock_verifier",
+      "billing": "free",
+      "attempt_id": null,
+      "verifies_attempt_id": "att_cfaf5c4080",
+      "error": null,
+      "started_at": "2026-12-01T12:19:34.749454+00:00"
+    }
+  ],
+  "estimated_correctness_history": [
+    0.3422,
+    0.5356,
+    0.9133
+  ],
+  "escalations": [
+    {
+      "from_tier": "S",
+      "to_tier": "M",
+      "reason": "Below threshold: score=0.342 < tau_accept[medium]=0.78.",
+      "estimated_correctness_score_before": 0.3422,
+      "added_components": []
+    },
+    {
+      "from_tier": "M",
+      "to_tier": "L",
+      "reason": "Below threshold: score=0.536 < tau_accept[medium]=0.78.",
+      "estimated_correctness_score_before": 0.5356,
+      "added_components": []
+    }
+  ],
+  "artifact_status": "cold_start",
+  "verification_status": "simulated_mock",
+  "evidence_class": "simulated_mock_verified",
+  "abstention_reason": null,
+  "totals": {
+    "relative_cost_units": 1.093,
+    "actual_provider_cost": {
+      "amount": 0.0,
+      "currency": "USD"
+    },
+    "avoided_cost_units": 0.0,
+    "request_wall_clock_ms": 3.436,
+    "attempt_critical_path_latency_ms": [
+      236.63,
+      788.09,
+      2617.82
+    ],
+    "accumulated_attempt_latency_ms": 3642.54,
+    "sum_node_wall_clock_ms": 0.591,
+    "tokens_in": 804,
+    "tokens_out": 126,
+    "n_model_calls": 6,
+    "cache_hits": 0,
+    "provider_usage": {
+      "mock": {
+        "requests": 6,
+        "tokens_in": 804,
+        "tokens_out": 126,
+        "retries": 0,
+        "fallbacks": 0,
+        "quota_remaining": {}
+      }
+    }
+  },
+  "provider_mode": "mock"
+}

@@ -1,0 +1,1 @@
+Bar chart Quarterly Metric #9 with values Q1=66, Q2=83, Q3=90, Q4=56. Highest value is 90 in Q3.

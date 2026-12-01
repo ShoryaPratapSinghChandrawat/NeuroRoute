@@ -1,0 +1,106 @@
+import { parseSseStream } from "./sseParser";
+import type {
+  CompareResponse,
+  EvalResultsResponse,
+  HealthResponse,
+  QueryResponse,
+  RouteMode,
+  RunSummary,
+  StreamEvent,
+} from "./types";
+
+async function parseJsonOrThrow<T>(res: Response): Promise<T> {
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const body = (await res.json()) as { detail?: string; message?: string };
+      msg = body.detail || body.message || msg;
+    } catch {
+      // ignore json parse failure
+    }
+    throw new Error(msg);
+  }
+  return (await res.json()) as T;
+}
+
+export async function fetchHealth(): Promise<HealthResponse> {
+  const res = await fetch("/api/health");
+  return parseJsonOrThrow<HealthResponse>(res);
+}
+
+export async function fetchEvalResults(): Promise<EvalResultsResponse> {
+  const res = await fetch("/api/eval/results");
+  return parseJsonOrThrow<EvalResultsResponse>(res);
+}
+
+export async function fetchRuns(limit = 50): Promise<{ runs: RunSummary[] }> {
+  const res = await fetch(`/api/runs?limit=${limit}`);
+  return parseJsonOrThrow<{ runs: RunSummary[] }>(res);
+}
+
+export async function fetchComponents(): Promise<{ components: Array<Record<string, unknown>> }> {
+  const res = await fetch("/api/components");
+  return parseJsonOrThrow<{ components: Array<Record<string, unknown>> }>(res);
+}
+
+export async function postCompare(
+  query: string,
+  baseline: RouteMode = "fixed_large",
+): Promise<CompareResponse> {
+  const res = await fetch("/api/compare", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ query, baseline }),
+  });
+  return parseJsonOrThrow<CompareResponse>(res);
+}
+
+export async function postForcedEscalationDemo(query: string): Promise<QueryResponse> {
+  const res = await fetch("/api/demo/forced_escalation", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ query }),
+  });
+  return parseJsonOrThrow<QueryResponse>(res);
+}
+
+/**
+ * SPEC 12J: Stream SSE over POST using fetch() + ReadableStream reader + AbortController.
+ * Never uses EventSource.
+ */
+export async function streamQuery(
+  payload: {
+    query: string;
+    mode: RouteMode;
+    image_b64?: string;
+    budget?: {
+      max_cost_units?: number;
+      max_latency_ms?: number;
+      max_escalations?: number;
+    };
+  },
+  onEvent: (ev: StreamEvent) => void,
+  signal: AbortSignal,
+): Promise<void> {
+  const res = await fetch("/api/query/stream", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  if (!res.ok) {
+    let msg = `Stream failed (HTTP ${res.status})`;
+    try {
+      const errBody = (await res.json()) as { detail?: string; message?: string };
+      msg = errBody.detail || errBody.message || msg;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  if (!res.body) {
+    throw new Error("Streaming response body unavailable.");
+  }
+
+  await parseSseStream(res.body.getReader(), onEvent, signal);
+}
