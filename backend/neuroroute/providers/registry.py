@@ -247,6 +247,17 @@ class ProviderRegistry:
 
         models_info: list[dict[str, Any]] = []
         warnings: list[str] = []
+        account_models: dict[str, list[str]] = {}
+
+        if query_live:
+            for prov_name in ("groq", "gemini"):
+                if self._provider_has_key(prov_name) and prov_name in self.providers:
+                    try:
+                        account_models[prov_name] = sorted(
+                            await self.providers[prov_name].list_models()
+                        )
+                    except Exception:
+                        account_models[prov_name] = []
 
         for tier_name, cfg in self.config.models.tiers.items():
             if tier_name == "VIS" and not self.config.policy.features.vision:
@@ -256,12 +267,14 @@ class ProviderRegistry:
             has_key = self._provider_has_key(cfg.provider)
             accessible: bool | None = None
             if query_live and has_key:
-                try:
-                    live_list = await self.providers[cfg.provider].list_models()
-                    accessible = cfg.model_id in live_list
-                except Exception:
-                    accessible = False
+                live_list = account_models.get(cfg.provider, [])
+                accessible = cfg.model_id in live_list
 
+            account_status = (
+                "AVAILABLE"
+                if accessible is True
+                else ("NOT IN ACCOUNT LIST" if accessible is False else "UNCHECKED")
+            )
             entry = {
                 "tier": tier_name,
                 "provider": cfg.provider,
@@ -271,12 +284,17 @@ class ProviderRegistry:
                 "capabilities": cfg.capabilities,
                 "key_configured": has_key,
                 "accessible": accessible,
+                "account_status": account_status,
                 "blocked_by_billing_policy": (
                     cfg.billing in ("paid", "unknown")
                     and not self.config.policy.allow_paid_providers
                 ),
             }
             models_info.append(entry)
+            if accessible is False:
+                warnings.append(
+                    f"Tier {tier_name} ({cfg.provider}/{cfg.model_id}) is NOT IN ACCOUNT LIST."
+                )
             if cfg.billing == "unknown":
                 warnings.append(
                     f"Tier {tier_name} ({cfg.provider}/{cfg.model_id}) has billing=unknown "
@@ -304,6 +322,7 @@ class ProviderRegistry:
             "mock_active": self.config.provider_mode == "mock",
             "providers": provider_status,
             "models": models_info,
+            "account_models": account_models,
             "warnings": warnings,
             "independent_verifier_available": independent_verifier,
             "artifact_status": self.config.artifact_status.value,

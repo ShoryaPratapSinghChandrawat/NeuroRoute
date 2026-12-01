@@ -71,16 +71,22 @@ def _cmd_health(args: argparse.Namespace) -> int:
         print("\nConfigured Models:")
         print(
             f"{'Tier':<5} {'Provider':<8} {'Model ID':<26} {'Family':<10} "
-            f"{'Billing':<9} {'Key':<5} {'Blocked':<7} {'Capabilities'}"
+            f"{'Billing':<9} {'Key':<5} {'Blocked':<7} {'Account':<20} {'Capabilities'}"
         )
-        print("-" * 88)
+        print("-" * 109)
         for m in info["models"]:
             caps = ",".join(m["capabilities"])
+            acct = m.get("account_status", "UNCHECKED")
             print(
                 f"{m['tier']:<5} {m['provider']:<8} {m['model_id']:<26} "
                 f"{m['family']:<10} {m['billing']:<9} {str(m['key_configured']):<5} "
-                f"{str(m['blocked_by_billing_policy']):<7} {caps}"
+                f"{str(m['blocked_by_billing_policy']):<7} {acct:<20} {caps}"
             )
+        if info.get("account_models"):
+            print("\nAccount Returned Models:")
+            for prov_name, ids in info["account_models"].items():
+                joined = ", ".join(ids) if ids else "(none returned)"
+                print(f"  - {prov_name} ({len(ids)}): {joined}")
         if info["warnings"]:
             print("\nWarnings:")
             for w in info["warnings"]:
@@ -281,35 +287,28 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
 
 
 def _cmd_smoke(args: argparse.Namespace) -> int:
-    import os
+    from neuroroute.eval.smoke import run_smoke_test
 
     cfg = load_config()
     reg = ProviderRegistry(cfg)
-    has_groq = bool(os.getenv("GROQ_API_KEY"))
-    has_gemini = bool(os.getenv("GEMINI_API_KEY"))
-    if not (has_groq and has_gemini):
-        print(
-            "LIVE SMOKE TEST: NOT RUN — missing live credentials "
-            f"(GROQ_API_KEY={'set' if has_groq else 'missing'}, "
-            f"GEMINI_API_KEY={'set' if has_gemini else 'missing'})."
-        )
-        return 0
     ret = HybridRetriever(
         cfg.project_root / "backend" / "data" / "kb_docs",
         cfg.project_root / "backend" / "data" / "index",
         cfg.retrieval,
     )
-    ret.load_or_build()
-    resp = asyncio.run(
-        run_adaptive(
-            QueryRequest(query="Hi! What is the capital of Japan?", mode="adaptive"),
+    if not args.dry_run:
+        ret.load_or_build()
+    res = asyncio.run(
+        run_smoke_test(
             cfg,
             reg,
             ret,
+            dry_run=args.dry_run,
+            max_live_calls=args.max_live_calls,
         )
     )
-    print(json.dumps({"answer": resp.answer[:120], "provider_mode": resp.provider_mode}, indent=2))
-    return 0
+    print(json.dumps(res, indent=2))
+    return 1 if res.get("status") == "FAILED_MODEL_AVAILABILITY" else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -374,7 +373,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pf.add_argument("--require-complete", action="store_true", default=False)
     p_pf.add_argument("--resume-final", type=str, default=None)
 
-    sub.add_parser("smoke", help="Run small live smoke test (reports NOT RUN if no keys)")
+    p_smoke = sub.add_parser(
+        "smoke", help="Run extended live smoke test (supports --dry-run and --max-live-calls)"
+    )
+    p_smoke.add_argument("--dry-run", action="store_true", default=False)
+    p_smoke.add_argument("--max-live-calls", type=int, default=None)
 
     return parser
 
