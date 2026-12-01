@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import pytest
 
-from neuroroute.router.estimator import estimate
+from neuroroute.router.complexity import estimate
 from neuroroute.core.config import load_config
 
 EXPECTED_HIGH_PROBES = [
