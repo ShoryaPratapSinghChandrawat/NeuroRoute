@@ -693,6 +693,34 @@ def _assign_stratified_group_splits(
     return result
 
 
+def _assign_family_groups(raw_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Group items at fact/question-family level (SPEC Section 8) so paraphrase families stay together."""
+    # Group every 2-3 related items per category into a shared question/fact family
+    cat_counters: dict[str, int] = defaultdict(int)
+    for it in raw_items:
+        cat = it["category"]
+        idx = cat_counters[cat]
+        cat_counters[cat] += 1
+        if cat == "C":
+            # Keep existing fact-level group_ids if already shared, else pair adjacent same-doc facts
+            gid = str(it["group_id"])
+            if gid.startswith("kb_plan_lite"):
+                it["group_id"] = "kb_family_lite"
+            elif gid.startswith("kb_plan_pro"):
+                it["group_id"] = "kb_family_pro"
+            elif gid.startswith("kb_plan_edge"):
+                it["group_id"] = "kb_family_edge"
+            elif gid.startswith("kb_refund"):
+                it["group_id"] = "kb_family_refund"
+            elif gid.startswith("kb_cmp_"):
+                it["group_id"] = f"kb_family_cmp_{idx % 2}"
+            else:
+                it["group_id"] = f"kb_family_{idx // 2}"
+        else:
+            it["group_id"] = f"{cat.lower()}_family_{idx // 2}"
+    return raw_items
+
+
 def build_dataset(project_root: Path, seed: int = DATASET_SEED) -> tuple[list[EvalItem], str]:
     """Build 160-item dataset, write dataset.jsonl + metadata, return (items, dataset_version)."""
     rng = random.Random(seed)
@@ -709,6 +737,7 @@ def build_dataset(project_root: Path, seed: int = DATASET_SEED) -> tuple[list[Ev
     raw_items.extend(_build_category_e())
     raw_items.extend(_build_category_f(images_dir, rng))
 
+    raw_items = _assign_family_groups(raw_items)
     items = _assign_stratified_group_splits(raw_items, seed=seed)
     jsonl_lines = [it.model_dump_json() for it in items]
     content = "\n".join(jsonl_lines) + "\n"

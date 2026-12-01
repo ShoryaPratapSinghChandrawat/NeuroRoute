@@ -252,6 +252,16 @@ def import_reviewed_labels(csv_path: Path, oracle_jsonl_path: Path) -> int:
             continue
         rec = OracleRecord.model_validate_json(line)
         if rec.record_id in reviews:
+            if rec.provider_mode == "mock":
+                raise ValueError(
+                    f"Refused label-import for mock record {rec.record_id}: "
+                    "mock rows cannot be upgraded to human_verified (12AP)."
+                )
+            if rec.split == "test":
+                raise ValueError(
+                    f"Refused label-import for test-split record {rec.record_id}: "
+                    "test split is held out."
+                )
             h_out = reviews[rec.record_id]
             new_correct: bool | None
             if h_out == "correct_answer":

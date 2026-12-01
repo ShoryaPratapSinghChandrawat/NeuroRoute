@@ -225,14 +225,21 @@ def compute_mode_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "verifier_catch_rate": ver_catch,
         "verifier_false_alarm_rate": ver_far,
         "escalation_rate": _ratio(esc_cnt, n),
+        "escalation_count": esc_cnt,
+        "unverified_count": sum(1 for r in completed if not r.get("verifier_ran")),
         "mean_cost_units": round(float(np.mean(costs)), 4) if costs else 0.0,
+        "median_cost_units": round(float(np.median(costs)), 4) if costs else 0.0,
+        "p95_cost_units": round(float(np.percentile(costs, 95)), 4) if costs else 0.0,
         "mean_cost_ci95": group_bootstrap_ci(completed, _cost_fn),
         "mean_cache_neutral_latency_ms": round(float(np.mean(cn_lat)), 2) if cn_lat else 0.0,
         "p95_cache_neutral_latency_ms": round(float(np.percentile(cn_lat, 95)), 2)
         if cn_lat
         else 0.0,
         "mean_wall_clock_latency_ms": round(float(np.mean(wc_lat)), 2) if wc_lat else 0.0,
-        "calibration": compute_ece_brier(completed),
+        "calibration": {
+            **compute_ece_brier(completed),
+            "n_abstained_excluded": abstained,
+        },
         "subgroups": subgroups,
         "tier_distribution_by_category": dict(sorted(tier_dist.items())),
     }

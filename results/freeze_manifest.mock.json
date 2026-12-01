@@ -1,0 +1,113 @@
+{
+  "schema_version": "1.0",
+  "mode": "mock_dev",
+  "created_at": "2026-12-01T08:26:35.248376+00:00",
+  "git_commit": "2a3c5ad",
+  "dataset_version": "99b699d715c3008e",
+  "test_group_hash": "f3bde3cc61aefdd5",
+  "models": {
+    "S": {
+      "provider": "groq",
+      "model_id": "llama-3.1-8b-instant",
+      "family": "llama",
+      "billing": "unknown"
+    },
+    "M": {
+      "provider": "groq",
+      "model_id": "llama-3.3-70b-versatile",
+      "family": "llama",
+      "billing": "unknown"
+    },
+    "L": {
+      "provider": "groq",
+      "model_id": "llama-3.3-70b-versatile",
+      "family": "llama",
+      "billing": "unknown"
+    },
+    "V": {
+      "provider": "gemini",
+      "model_id": "gemini-2.0-flash",
+      "family": "gemini",
+      "billing": "unknown"
+    },
+    "VIS": {
+      "provider": "gemini",
+      "model_id": "gemini-2.0-flash",
+      "family": "gemini",
+      "billing": "unknown"
+    },
+    "ASR": {
+      "provider": "groq",
+      "model_id": "whisper-large-v3-turbo",
+      "family": "whisper",
+      "billing": "unknown"
+    }
+  },
+  "retrieval": {
+    "bm25_norm_k": 6.6165,
+    "tau_kb": 0.3578,
+    "tau_kb_provisional": false
+  },
+  "file_hashes": {
+    "backend/neuroroute/__init__.py": "e3b0c44298fc1c14",
+    "backend/neuroroute/api/__init__.py": "e3b0c44298fc1c14",
+    "backend/neuroroute/api/routes_demo.py": "93c999e0af367854",
+    "backend/neuroroute/api/sse.py": "24bd0c2aea27c43c",
+    "backend/neuroroute/api/validation.py": "2d2d164f4e79a2cf",
+    "backend/neuroroute/baselines/__init__.py": "e3b0c44298fc1c14",
+    "backend/neuroroute/baselines/fixed.py": "4ae0c768c5d31e77",
+    "backend/neuroroute/baselines/static_rules.py": "3f3274f9bd006a60",
+    "backend/neuroroute/cli.py": "bc0ebfae34f8238f",
+    "backend/neuroroute/components/__init__.py": "e3b0c44298fc1c14",
+    "backend/neuroroute/components/calculator.py": "8a1ee6e58cf67ce6",
+    "backend/neuroroute/components/date_math.py": "d214185d9ce57cd5",
+    "backend/neuroroute/components/generate.py": "fad6e439b91ad4b1",
+    "backend/neuroroute/components/registry.py": "c7b20ab951e7ec9a",
+    "backend/neuroroute/components/retriever.py": "bfd88caf19f32f75",
+    "backend/neuroroute/components/verifier.py": "d7702b2363ffefca",
+    "backend/neuroroute/components/vision.py": "b65487148bcd1371",
+    "backend/neuroroute/core/__init__.py": "e3b0c44298fc1c14",
+    "backend/neuroroute/core/config.py": "b010668c1c3c4794",
+    "backend/neuroroute/core/cost.py": "826cc248d98ad3e9",
+    "backend/neuroroute/core/logging.py": "81d7495e46f897c6",
+    "backend/neuroroute/core/schemas.py": "fee53f2a84e3a3c5",
+    "backend/neuroroute/eval/__init__.py": "e3b0c44298fc1c14",
+    "backend/neuroroute/eval/dataset_builder.py": "a33bb875c90f90c6",
+    "backend/neuroroute/eval/freeze.py": "2b4f6197a6020e0c",
+    "backend/neuroroute/eval/graders.py": "83d51e174c4761f6",
+    "backend/neuroroute/eval/metrics.py": "b7b9010d4dccf3d5",
+    "backend/neuroroute/eval/oracle.py": "fe8a7c4c08013ecb",
+    "backend/neuroroute/eval/preflight.py": "5e8c97e754b07390",
+    "backend/neuroroute/eval/report.py": "4546c20513803ea0",
+    "backend/neuroroute/eval/retrieval_cal.py": "6d418014e73eaf24",
+    "backend/neuroroute/eval/run_eval.py": "5debb7209a4d6ca7",
+    "backend/neuroroute/executor/__init__.py": "e3b0c44298fc1c14",
+    "backend/neuroroute/executor/budget.py": "b8f6341661625990",
+    "backend/neuroroute/executor/confidence.py": "e15b862c7629f153",
+    "backend/neuroroute/executor/escalation.py": "6ce3c520fd6bbe62",
+    "backend/neuroroute/executor/executor.py": "27de200120fcc3d2",
+    "backend/neuroroute/executor/graph.py": "e781b29b0f93ca9a",
+    "backend/neuroroute/main.py": "c6d586ac06cb0a89",
+    "backend/neuroroute/providers/__init__.py": "e3b0c44298fc1c14",
+    "backend/neuroroute/providers/base.py": "85379261c3df8cdd",
+    "backend/neuroroute/providers/cache.py": "218b637e9b051de0",
+    "backend/neuroroute/providers/gemini.py": "479d3a29764dc5b1",
+    "backend/neuroroute/providers/groq.py": "fa81d2248dd91c14",
+    "backend/neuroroute/providers/mock.py": "64444c91b335bf8a",
+    "backend/neuroroute/providers/ratelimit.py": "2f6c2ffca0d3670e",
+    "backend/neuroroute/providers/registry.py": "63e01dfbc73e2bc7",
+    "backend/neuroroute/router/__init__.py": "e3b0c44298fc1c14",
+    "backend/neuroroute/router/complexity.py": "768352a0b1f942c0",
+    "backend/neuroroute/router/features.py": "34d9202fb51e70e9",
+    "backend/neuroroute/router/planner.py": "28199e7e711f86aa",
+    "backend/neuroroute/router/policy.py": "ef79e778d4ac3595",
+    "backend/neuroroute/storage/__init__.py": "e3b0c44298fc1c14",
+    "backend/neuroroute/storage/db.py": "c3fa46ca1fa59efc",
+    "config/models.yaml": "cc31c0fc7d4d19f0",
+    "config/policy.yaml": "85f361370f5c11c5",
+    "config/prompts/generate_v1.yaml": "43341cd82c004736",
+    "config/prompts/verify_v1.yaml": "fd58f89905a149ec",
+    "config/retrieval.yaml": "8b95f6213347a8fb"
+  },
+  "manifest_hash": "8b2b54edb3db41836f7907388dc38f58fbc242e3431f1a87abd11049e69aee64"
+}

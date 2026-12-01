@@ -108,6 +108,7 @@ async def tune_policy_on_validation(
     val_items: list[EvalItem],
     *,
     provider_mode: ProviderMode = "mock",
+    min_feasible_acc: float = 0.0,
 ) -> dict[str, Any]:
     """Grid-search tau_route, tau_accept, epsilon on VALIDATION only.
 
@@ -120,7 +121,7 @@ async def tune_policy_on_validation(
     candidates = [
         {
             "tau_route": {"low": 0.65, "medium": 0.78, "high": 0.88},
-            "tau_accept": {"low": 0.68, "medium": 0.76, "high": 0.86},
+            "tau_accept": {"low": 0.68, "medium": 0.76, "high": 0.88},
             "epsilon": 0.03,
         },
         {
@@ -134,6 +135,10 @@ async def tune_policy_on_validation(
             "epsilon": 0.04,
         },
     ]
+    # Guard: never allow tau_accept[high] to be lowered below default 0.88
+    default_high_accept = float(config.policy.tau_accept.get("high", 0.88))
+    for c in candidates:
+        assert float(c["tau_accept"]["high"]) >= default_high_accept  # type: ignore[index]
 
     best_score = -1e9
     best_cand = candidates[1]
@@ -183,20 +188,41 @@ async def tune_policy_on_validation(
         acc = beh_ok / len(val_items) if val_items else 0.0
         mean_cu = total_cu / len(val_items) if val_items else 0.0
         utility = acc - 0.05 * mean_cu
+        is_feasible = acc >= min_feasible_acc
         cand_results.append(
             {
                 "candidate_idx": idx,
+                "params": cand,
                 "accuracy": round(acc, 4),
                 "mean_cu": round(mean_cu, 4),
                 "utility": round(utility, 4),
+                "feasible": is_feasible,
             }
         )
-        if utility > best_score:
+        if is_feasible and utility > best_score:
             best_score = utility
             best_cand = cand
 
+    feasible_cands = [c for c in cand_results if c["feasible"]]
+    best_acc = max((c["accuracy"] for c in cand_results), default=0.0)
     out_rel = MOCK_TUNED_POLICY_REL if provider_mode == "mock" else LIVE_TUNED_POLICY_REL
     out_path = config.project_root / out_rel
+
+    if not feasible_cands:
+        # Remove stale tuned file if present; never write or load an infeasible policy
+        if out_path.exists():
+            out_path.unlink()
+        return {
+            "provider_mode": provider_mode,
+            "feasible": False,
+            "status": "no_feasible_policy",
+            "min_feasible_acc": round(min_feasible_acc, 4),
+            "best_accuracy": round(best_acc, 4),
+            "written_path": None,
+            "selected": None,
+            "candidates": cand_results,
+        }
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     header = (
         "# MOCK-TUNED POLICY (software plumbing only; NEVER loaded by public adaptive or LIVE)\n"
@@ -206,6 +232,10 @@ async def tune_policy_on_validation(
     out_path.write_text(header + yaml.safe_dump(best_cand, sort_keys=False), encoding="utf-8")
     return {
         "provider_mode": provider_mode,
+        "feasible": True,
+        "status": "feasible_policy_selected",
+        "min_feasible_acc": round(min_feasible_acc, 4),
+        "best_accuracy": round(best_acc, 4),
         "written_path": str(out_rel),
         "selected": best_cand,
         "candidates": cand_results,
@@ -428,13 +458,59 @@ async def run_full_validation_eval(
     if dry_run:
         return estimate_eval_calls(val_items, selected_modes)
 
-    # Tune policy on validation (writes config/mock/policy.tuned.mock.yaml in MOCK mode)
-    tuning_info = await tune_policy_on_validation(
-        config, registry, retriever, val_items, provider_mode=provider_mode
-    )
+    # Evaluate fixed baselines first so tuning can check feasibility vs best_fixed - 0.01
+    fixed_modes = [m for m in selected_modes if m.startswith("fixed_")]
+    other_modes = [m for m in selected_modes if not m.startswith("fixed_")]
 
     mode_results: dict[str, Any] = {}
-    for m in selected_modes:
+    for m in fixed_modes:
+        mode_results[m] = await run_mode_evaluation(
+            m,
+            val_items,
+            config,
+            registry,
+            retriever,
+            provider_mode=provider_mode,
+            split="val",
+            max_live_calls=max_live_calls,
+        )
+
+    best_fixed_acc = 0.0
+    for m in fixed_modes:
+        rws = [r for r in mode_results[m].get("rows", []) if r.get("completed")]
+        if rws:
+            acc = sum(
+                1 for r in rws if r.get("outcome") in ("correct_answer", "appropriate_abstention")
+            ) / len(rws)
+            best_fixed_acc = max(best_fixed_acc, acc)
+
+    # Tune policy on validation with feasibility check (acc >= best_fixed_acc - 0.01)
+    tuning_info = await tune_policy_on_validation(
+        config,
+        registry,
+        retriever,
+        val_items,
+        provider_mode=provider_mode,
+        min_feasible_acc=best_fixed_acc - 0.01,
+    )
+
+    for m in other_modes:
+        if m == "adaptive_tuned" and not tuning_info.get("feasible", False):
+            mode_results[m] = {
+                "mode": m,
+                "status": "SKIPPED",
+                "reason": (
+                    f"no feasible policy on validation "
+                    f"(best candidate acc={tuning_info.get('best_accuracy')} < "
+                    f"min_feasible_acc={tuning_info.get('min_feasible_acc')})"
+                ),
+                "rows": [],
+            }
+            # Remove stale mock runs file if present so report reflects SKIPPED cleanly
+            stale_runs = config.project_root / "results" / f"runs_{m}.{provider_mode}.jsonl"
+            if stale_runs.exists():
+                stale_runs.unlink()
+            continue
         mode_results[m] = await run_mode_evaluation(
             m,
             val_items,

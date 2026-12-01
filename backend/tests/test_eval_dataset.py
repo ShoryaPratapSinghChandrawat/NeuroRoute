@@ -27,6 +27,19 @@ def test_dataset_builder_reproducible_160_and_zero_split_leakage() -> None:
     assert train_g.isdisjoint(test_g)
     assert val_g.isdisjoint(test_g)
 
+    # Multi-item paraphrase/fact-family groups must exist (not 1 item per group)
+    g_sizes = Counter(it.group_id for it in items1)
+    assert any(sz >= 2 for sz in g_sizes.values())
+    assert len(g_sizes) < len(items1)
+
+    # Negative check: helper detects if a paraphrase family spans splits
+    leaked = list(items1)
+    leaked[0] = leaked[0].model_copy(update={"split": "test"})
+    leaked[1] = leaked[1].model_copy(update={"group_id": leaked[0].group_id, "split": "train"})
+    t_set = {it.group_id for it in leaked if it.split == "train"}
+    te_set = {it.group_id for it in leaked if it.split == "test"}
+    assert not t_set.isdisjoint(te_set)
+
     # Category F images and sidecar captions exist
     for it in items1:
         if it.category == "F":

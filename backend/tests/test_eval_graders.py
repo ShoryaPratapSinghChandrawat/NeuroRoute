@@ -135,3 +135,29 @@ def test_spot_check_and_label_import_upgrades_live_to_human_verified(tmp_path: P
     assert upgraded.provenance == "human_verified"
     assert upgraded.outcome == "correct_answer"
     assert upgraded.correct is True
+
+    # Label-import MUST refuse mock rows and test-split rows
+    mock_rec = rec.model_copy(
+        update={"provider_mode": "mock", "provenance": "mock", "record_id": None}
+    )
+    mock_rec = OracleRecord.model_validate(mock_rec.model_dump())
+    mock_path = tmp_path / "oracle_mock.jsonl"
+    mock_path.write_text(mock_rec.model_dump_json() + "\n", encoding="utf-8")
+    mock_csv = tmp_path / "mock_rev.csv"
+    with mock_csv.open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["record_id", "human_outcome"])
+        w.writeheader()
+        w.writerow({"record_id": mock_rec.record_id, "human_outcome": "correct_answer"})
+    with pytest.raises(ValueError, match="mock"):
+        import_reviewed_labels(mock_csv, mock_path)
+
+    test_rec = OracleRecord.model_validate({**rec.model_dump(), "split": "test", "record_id": None})
+    test_path = tmp_path / "oracle_test.jsonl"
+    test_path.write_text(test_rec.model_dump_json() + "\n", encoding="utf-8")
+    test_csv = tmp_path / "test_rev.csv"
+    with test_csv.open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["record_id", "human_outcome"])
+        w.writeheader()
+        w.writerow({"record_id": test_rec.record_id, "human_outcome": "correct_answer"})
+    with pytest.raises(ValueError, match="test-split"):
+        import_reviewed_labels(test_csv, test_path)

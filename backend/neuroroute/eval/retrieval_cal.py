@@ -81,6 +81,7 @@ def calibrate_retrieval(
         cfg_path = config.project_root / "config" / "retrieval.yaml"
         raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
         raw_cfg["bm25_norm_k"] = fitted_k
+        raw_cfg["bm25_norm_k_provisional"] = False
         raw_cfg["tau_kb"] = best_tau
         raw_cfg["tau_kb_provisional"] = False
         cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
