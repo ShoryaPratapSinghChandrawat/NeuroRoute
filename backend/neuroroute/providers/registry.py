@@ -283,6 +283,17 @@ class ProviderRegistry:
                     "and is blocked until verified against provider docs/console."
                 )
 
+        # Check M-to-L model tier collision (configured live tiers)
+        m_live = self.config.models.tiers.get("M")
+        l_live = self.config.models.tiers.get("L")
+        if m_live and l_live and m_live.model_id == l_live.model_id:
+            warnings.append(
+                f"Model tier collision: M and L both resolve to '{m_live.model_id}' "
+                f"({m_live.provider}/{m_live.family}); M-to-L escalation is NOT a genuine "
+                "model change and final LIVE readiness is blocked until a distinct L model "
+                "is approved and verified."
+            )
+
         # Check whether an independent verifier family is currently available
         l_cfg = self.resolve_tier_config("L")
         v_cfg = self.resolve_tier_config("V")

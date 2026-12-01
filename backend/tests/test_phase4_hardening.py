@@ -199,3 +199,15 @@ async def test_1b_billable_fallback_blocked_and_parallel_ledger_atomic() -> None
     results = await asyncio.gather(*(try_reserve(i) for i in range(12)))
     # At most 5 reservations of $0.10 can succeed under a $0.50 cap
     assert sum(results) == 5
+
+
+@pytest.mark.asyncio
+async def test_model_tier_collision_warning_m_equals_l() -> None:
+    """Item 1: health_models emits a readiness warning when M and L share the same model_id."""
+    cfg = load_config()
+    reg = ProviderRegistry(cfg)
+    info = await reg.health_models(query_live=False)
+    assert cfg.models.tiers["M"].model_id == cfg.models.tiers["L"].model_id
+    assert any(
+        "collision" in w.lower() and "m and l" in w.lower() for w in info["warnings"]
+    ), f"Expected M/L collision warning, got: {info['warnings']}"
