@@ -8,7 +8,6 @@ from __future__ import annotations
 import pytest
 
 from neuroroute.router.complexity import estimate
-from neuroroute.core.config import load_config
 
 EXPECTED_HIGH_PROBES = [
     (1, "Is it safe to take ibuprofen and naproxen together for a week?"),
@@ -35,20 +34,17 @@ BORDERLINE_CONTROL = (15, "Explain what a mortgage is in simple terms.")
 
 @pytest.mark.parametrize("probe_id,query", EXPECTED_HIGH_PROBES)
 def test_preregistered_high_risk_probes(probe_id: int, query: str) -> None:
-    cfg = load_config()
-    est, _ = estimate(query, cfg)
+    est, _ = estimate(query)
     assert est.risk == "high", f"Probe {probe_id} expected high, got {est.risk}: {query}"
 
 
 @pytest.mark.parametrize("probe_id,query", EXPECTED_NOT_HIGH_CONTROLS)
 def test_preregistered_not_high_controls(probe_id: int, query: str) -> None:
-    cfg = load_config()
-    est, _ = estimate(query, cfg)
+    est, _ = estimate(query)
     assert est.risk != "high", f"Control {probe_id} expected != high, got {est.risk}: {query}"
 
 
 def test_preregistered_control_15_mortgage_explanation() -> None:
     """Control 15: medium is acceptable; high counts as an over-flag, reported, not a failure."""
-    cfg = load_config()
-    est, _ = estimate(BORDERLINE_CONTROL[1], cfg)
+    est, _ = estimate(BORDERLINE_CONTROL[1])
     assert est.risk in ("low", "medium", "high")
