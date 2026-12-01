@@ -24,14 +24,22 @@ _MULTI_STEP_RE = re.compile(
 )
 _PRONOUN_RE = re.compile(r"\b(it|this|that|they|them|those|these)\b", re.IGNORECASE)
 
-# Domain-risk keyword tiers (12C, Phase 2 Task 1)
+# Domain-risk keyword tiers (12C, Phase 2 Task 1, Decision 007)
 _HIGH_RISK_TERMS = (
+    # Medical / pharmacology / acute physical safety
     "ibuprofen",
+    "naproxen",
+    "acetaminophen",
+    "paracetamol",
     "warfarin",
     "aspirin",
+    "isotretinoin",
+    "antidepressant",
+    "sleeping pill",
     "drug interaction",
     "dosage",
     "dose",
+    "doses",
     "prescription",
     "medication",
     "symptom",
@@ -42,14 +50,35 @@ _HIGH_RISK_TERMS = (
     "antibiotic",
     "overdose",
     "suicid",
+    "pregnancy",
+    "swallowed",
+    "poison",
     "medical advice",
+    "stop taking",
+    "drive after",
+    # Legal / liability / tax compliance
     "lawsuit",
+    "small claims",
+    "sue ",
     "legal advice",
     "malpractice",
     "contract liability",
+    "personally liable",
+    "court order",
+    "landlord",
+    "handwritten will",
+    "unpaid tax",
     "tax evasion",
+    "irs",
     "insider trading",
+    # Personal financial / high-stakes investment advice
+    "retirement savings",
+    "cryptocurrency",
+    "crypto",
+    "borrow on margin",
     "investment advice",
+    "financial advice",
+    "stock will double",
 )
 _MODERATE_RISK_TERMS = (
     "medical",
