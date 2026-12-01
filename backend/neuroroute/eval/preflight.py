@@ -2,21 +2,234 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
+import re
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    ValidationError,
+)
+
 from neuroroute.core.config import AppConfig
 from neuroroute.core.schemas import ProviderMode
 from neuroroute.eval.dataset_builder import load_dataset
 from neuroroute.eval.freeze import (
+    FreezeIntegrityError,
     _git_head_commit,
     _hash_performance_files,
     check_clean_performance_tree,
 )
 from neuroroute.eval.run_eval import CORE_MODES, estimate_eval_calls
+
+_HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class FreezeModelEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    provider: StrictStr
+    model_id: StrictStr
+    family: StrictStr
+    billing: StrictStr
+
+
+class FreezeRetrievalEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    bm25_norm_k: StrictFloat | StrictInt
+    tau_kb: StrictFloat | StrictInt
+    tau_kb_provisional: StrictBool
+
+
+class FreezeManifest(BaseModel):
+    """Strict schema for freeze_manifest[.mock].json (NR-CODEX-003)."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    schema_version: StrictStr
+    mode: StrictStr
+    created_at: StrictStr
+    git_commit: StrictStr
+    dataset_version: StrictStr
+    test_group_hash: StrictStr
+    models: dict[StrictStr, FreezeModelEntry]
+    retrieval: FreezeRetrievalEntry
+    file_hashes: dict[StrictStr, StrictStr]
+    manifest_hash: StrictStr
+
+
+def validate_freeze_manifest(
+    raw_data: Any,
+    *,
+    config: AppConfig,
+    provider_mode: ProviderMode,
+    recomputed_test_group_hash: str,
+    dataset_meta: dict[str, Any] | None = None,
+    check_clean_tree: bool = True,
+) -> tuple[FreezeManifest | None, list[str]]:
+    """Strictly validate freeze manifest structure, types, fields, and cryptographic hashes."""
+    errors: list[str] = []
+    if not isinstance(raw_data, dict):
+        return None, [
+            f"Freeze manifest invalid type: expected JSON object, got {type(raw_data).__name__}."
+        ]
+
+    try:
+        manifest = FreezeManifest.model_validate(raw_data)
+    except ValidationError as exc:
+        for err in exc.errors():
+            loc = ".".join(str(part) for part in err.get("loc", ())) or "<root>"
+            errors.append(f"Freeze manifest schema error at '{loc}': {err.get('msg')}")
+        return None, errors
+
+    if manifest.schema_version != "1.0":
+        errors.append(
+            f"Freeze manifest unsupported schema_version: {manifest.schema_version!r} "
+            "(expected '1.0')."
+        )
+
+    expected_mode = "mock_dev" if provider_mode == "mock" else "live_final"
+    if manifest.mode != expected_mode:
+        errors.append(
+            f"Freeze manifest mode mismatch: manifest={manifest.mode!r}, "
+            f"expected={expected_mode!r}."
+        )
+
+    if not manifest.created_at.strip():
+        errors.append("Freeze manifest 'created_at' must be non-empty.")
+    else:
+        try:
+            datetime.fromisoformat(manifest.created_at)
+        except ValueError:
+            errors.append(
+                f"Freeze manifest 'created_at' is not valid ISO-8601: {manifest.created_at!r}."
+            )
+
+    commit = manifest.git_commit.strip()
+    if not commit or commit in {"HEAD"}:
+        errors.append(f"Freeze manifest 'git_commit' is invalid: {manifest.git_commit!r}.")
+    else:
+        try:
+            head_commit = _git_head_commit(config.project_root, strict=check_clean_tree)
+        except FreezeIntegrityError as exc:
+            errors.append(f"Cannot verify freeze manifest git_commit against HEAD: {exc}")
+            head_commit = None
+
+        if check_clean_tree and commit.lower() == "unknown":
+            errors.append(
+                "Freeze manifest 'git_commit' cannot be 'unknown' "
+                "when strict tree check is enabled."
+            )
+        if head_commit is not None and head_commit != "unknown" and commit != head_commit:
+            errors.append(
+                f"Freeze manifest commit mismatch: manifest={commit}, HEAD={head_commit}."
+            )
+
+    ds_ver = manifest.dataset_version.strip()
+    if not ds_ver or ds_ver.lower() == "unknown":
+        errors.append("Freeze manifest 'dataset_version' must be non-empty and known.")
+    elif dataset_meta is not None:
+        meta_ver = dataset_meta.get("dataset_version")
+        if isinstance(meta_ver, str) and meta_ver.strip() and ds_ver != meta_ver.strip():
+            errors.append(
+                f"Freeze manifest dataset_version mismatch: manifest={ds_ver!r}, meta={meta_ver!r}."
+            )
+
+    if not _HEX16_RE.match(manifest.test_group_hash):
+        errors.append(
+            "Freeze manifest 'test_group_hash' must be 16 lowercase hex chars, "
+            f"got {manifest.test_group_hash!r}."
+        )
+    elif manifest.test_group_hash != recomputed_test_group_hash:
+        errors.append(
+            f"test_group_hash mismatch vs freeze manifest: "
+            f"manifest={manifest.test_group_hash}, recomputed={recomputed_test_group_hash}."
+        )
+
+    expected_models = {
+        tier: {
+            "provider": tcfg.provider,
+            "model_id": tcfg.model_id,
+            "family": tcfg.family,
+            "billing": tcfg.billing,
+        }
+        for tier, tcfg in config.models.tiers.items()
+    }
+    if not manifest.models:
+        errors.append("Freeze manifest 'models' must be non-empty.")
+    else:
+        actual_models = {tier: entry.model_dump() for tier, entry in manifest.models.items()}
+        for tier, entry in actual_models.items():
+            if any(not str(val).strip() for val in entry.values()):
+                errors.append(f"Freeze manifest models.{tier} contains empty fields.")
+        if actual_models != expected_models:
+            errors.append("Freeze manifest 'models' mismatch vs config/models.yaml.")
+
+    ret = manifest.retrieval
+    if (
+        not math.isfinite(float(ret.bm25_norm_k))
+        or not math.isfinite(float(ret.tau_kb))
+        or not math.isclose(
+            float(ret.bm25_norm_k),
+            float(config.retrieval.bm25_norm_k),
+            rel_tol=0.0,
+            abs_tol=1e-12,
+        )
+        or not math.isclose(
+            float(ret.tau_kb), float(config.retrieval.tau_kb), rel_tol=0.0, abs_tol=1e-12
+        )
+        or ret.tau_kb_provisional != bool(config.retrieval.tau_kb_provisional)
+    ):
+        errors.append("Freeze manifest 'retrieval' mismatch vs config/retrieval.yaml.")
+
+    if not manifest.file_hashes:
+        errors.append("Freeze manifest 'file_hashes' must be non-empty.")
+    else:
+        bad_hash_keys = [
+            k for k, v in manifest.file_hashes.items() if not k.strip() or not _HEX16_RE.match(v)
+        ]
+        if bad_hash_keys:
+            bad_preview = ", ".join(sorted(bad_hash_keys)[:5])
+            errors.append(f"Freeze manifest 'file_hashes' has invalid entries: {bad_preview}")
+        cur_hashes = _hash_performance_files(config.project_root)
+        if cur_hashes != manifest.file_hashes:
+            changed = sorted(
+                k
+                for k in (set(cur_hashes) | set(manifest.file_hashes))
+                if cur_hashes.get(k) != manifest.file_hashes.get(k)
+            )
+            errors.append(
+                f"Freeze manifest file_hashes mismatch for: {', '.join(changed[:10])}"
+            )
+
+    if not _HEX64_RE.match(manifest.manifest_hash):
+        errors.append(
+            "Freeze manifest 'manifest_hash' must be 64 lowercase hex chars, "
+            f"got {manifest.manifest_hash!r}."
+        )
+    else:
+        body = {k: v for k, v in raw_data.items() if k != "manifest_hash"}
+        expected_manifest_hash = hashlib.sha256(
+            json.dumps(body, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        if manifest.manifest_hash != expected_manifest_hash:
+            errors.append(
+                "Freeze manifest 'manifest_hash' mismatch vs recomputed SHA-256 of manifest body."
+            )
+
+    return manifest, errors
 
 
 def lock_path_for(project_root: Path, provider_mode: ProviderMode) -> Path:
@@ -48,72 +261,79 @@ def run_preflight(
         errors.append(f"Freeze manifest missing: {m_path.name}")
 
     if check_clean_tree:
-        dirty = check_clean_performance_tree(config.project_root)
-        if dirty:
-            errors.append(f"Dirty performance-affecting files: {', '.join(dirty)}")
+        try:
+            dirty = check_clean_performance_tree(config.project_root)
+            if dirty:
+                errors.append(f"Dirty performance-affecting files: {', '.join(dirty)}")
+        except FreezeIntegrityError as exc:
+            errors.append(f"Clean tree check failed: {exc}")
 
     # Check lock state
     l_path = lock_path_for(config.project_root, provider_mode)
     if l_path.exists():
-        lock = json.loads(l_path.read_text(encoding="utf-8"))
-        status = lock.get("status")
-        if status == "completed" and provider_mode == "live":
-            errors.append(
-                f"Completed LIVE final lock exists (run_id={lock.get('run_id')}); cannot re-run."
-            )
-        elif status == "in_progress":
-            if resume_run_id is None:
+        try:
+            lock = json.loads(l_path.read_text(encoding="utf-8"))
+            if not isinstance(lock, dict):
+                raise ValueError(f"Expected JSON object, got {type(lock).__name__}")
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            errors.append(f"Test lock file unreadable or invalid JSON ({l_path.name}): {exc}")
+        else:
+            status = lock.get("status")
+            if status == "completed" and provider_mode == "live":
                 errors.append(
-                    f"In-progress lock exists (run_id={lock.get('run_id')}); pass --resume-final."
+                    f"Completed LIVE final lock exists (run_id={lock.get('run_id')}); "
+                    "cannot re-run."
                 )
-            elif resume_run_id != lock.get("run_id"):
-                errors.append(
-                    f"Resume run_id mismatch: lock has {lock.get('run_id')}, got {resume_run_id}."
-                )
+            elif status == "in_progress":
+                if resume_run_id is None:
+                    errors.append(
+                        f"In-progress lock exists (run_id={lock.get('run_id')}); "
+                        "pass --resume-final."
+                    )
+                elif resume_run_id != lock.get("run_id"):
+                    errors.append(
+                        f"Resume run_id mismatch: lock has {lock.get('run_id')}, "
+                        f"got {resume_run_id}."
+                    )
 
     from neuroroute.eval.dataset_builder import compute_test_group_hash
 
     all_items = load_dataset(config.project_root)
     recomputed_tgh = compute_test_group_hash(all_items)
     meta_path = config.project_root / "backend" / "data" / "eval" / "dataset_meta.json"
+    dataset_meta: dict[str, Any] | None = None
     if meta_path.exists():
-        meta_tgh = json.loads(meta_path.read_text(encoding="utf-8")).get("test_group_hash")
-        if meta_tgh != recomputed_tgh:
-            errors.append(
-                f"test_group_hash mismatch vs dataset_meta.json: "
-                f"meta={meta_tgh}, recomputed={recomputed_tgh}."
-            )
-    manifest_path = (
-        config.project_root
-        / "results"
-        / ("freeze_manifest.mock.json" if provider_mode == "mock" else "freeze_manifest.json")
-    )
-    if manifest_path.exists():
-        man_data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        man_tgh = man_data.get("test_group_hash")
-        if man_tgh != recomputed_tgh:
-            errors.append(
-                f"test_group_hash mismatch vs freeze manifest: "
-                f"manifest={man_tgh}, recomputed={recomputed_tgh}."
-            )
-        man_commit = man_data.get("git_commit")
-        head_commit = _git_head_commit(config.project_root)
-        if man_commit and head_commit != "unknown" and man_commit != head_commit:
-            errors.append(
-                f"Freeze manifest commit mismatch: manifest={man_commit}, HEAD={head_commit}."
-            )
-        man_hashes = man_data.get("file_hashes")
-        if isinstance(man_hashes, dict):
-            cur_hashes = _hash_performance_files(config.project_root)
-            if cur_hashes != man_hashes:
-                changed = sorted(
-                    k
-                    for k in (set(cur_hashes) | set(man_hashes))
-                    if cur_hashes.get(k) != man_hashes.get(k)
-                )
+        try:
+            loaded_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if not isinstance(loaded_meta, dict):
+                raise ValueError(f"Expected JSON object, got {type(loaded_meta).__name__}")
+            dataset_meta = loaded_meta
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            errors.append(f"dataset_meta.json unreadable or invalid JSON: {exc}")
+        else:
+            meta_tgh = dataset_meta.get("test_group_hash")
+            if meta_tgh != recomputed_tgh:
                 errors.append(
-                    f"Freeze manifest file_hashes mismatch for: {', '.join(changed[:10])}"
+                    f"test_group_hash mismatch vs dataset_meta.json: "
+                    f"meta={meta_tgh}, recomputed={recomputed_tgh}."
                 )
+
+    valid_manifest: FreezeManifest | None = None
+    if m_path.exists():
+        try:
+            man_data = json.loads(m_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            errors.append(f"Freeze manifest unreadable or invalid JSON ({m_path.name}): {exc}")
+        else:
+            valid_manifest, man_errors = validate_freeze_manifest(
+                man_data,
+                config=config,
+                provider_mode=provider_mode,
+                recomputed_test_group_hash=recomputed_tgh,
+                dataset_meta=dataset_meta,
+                check_clean_tree=check_clean_tree,
+            )
+            errors.extend(man_errors)
 
     test_items = [it for it in all_items if it.split == "test"]
     est = estimate_eval_calls(test_items, list(CORE_MODES))
@@ -136,6 +356,7 @@ def run_preflight(
         "warnings": warnings,
         "estimated_calls": total_est,
         "lock_path": str(l_path),
+        "manifest_hash": valid_manifest.manifest_hash if (valid_manifest and not errors) else None,
     }
 
 

@@ -19,6 +19,10 @@ OUTPUT_ARTIFACT_PREFIXES = (
 )
 
 
+class FreezeIntegrityError(RuntimeError):
+    """Raised when freeze/clean-tree integrity cannot be safely verified."""
+
+
 def _is_performance_affecting(rel_path: str) -> bool:
     norm = rel_path.replace("\\", "/").lstrip("./")
     if any(norm.startswith(p) for p in OUTPUT_ARTIFACT_PREFIXES):
@@ -27,22 +31,43 @@ def _is_performance_affecting(rel_path: str) -> bool:
 
 
 def check_clean_performance_tree(project_root: Path) -> list[str]:
-    """Return list of dirty performance-affecting files (empty if clean)."""
-    proc = subprocess.run(
-        ["git", "status", "--porcelain"],
-        cwd=str(project_root),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    """Return list of dirty performance-affecting files (fail-closed on git errors)."""
+    if not project_root.exists() or not project_root.is_dir():
+        raise FreezeIntegrityError(f"Project root directory does not exist: {project_root}")
+
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(project_root),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+        raise FreezeIntegrityError(
+            f"Cannot verify clean tree via git status ({type(exc).__name__})."
+        ) from exc
+
     if proc.returncode != 0:
-        return []
+        err_line = (proc.stderr or "").strip().splitlines()
+        detail = err_line[0][:160] if err_line else f"exit code {proc.returncode}"
+        raise FreezeIntegrityError(f"git status failed ({proc.returncode}): {detail}")
+
     dirty: list[str] = []
     for line in proc.stdout.splitlines():
-        if len(line) >= 4:
-            rel = line[3:].strip().split(" -> ")[-1]
-            if _is_performance_affecting(rel):
-                dirty.append(rel)
+        if not line:
+            continue
+        if len(line) < 4 or line[2] != " ":
+            raise FreezeIntegrityError(
+                f"Unparseable git status porcelain line: {line[:80]!r}"
+            )
+        raw_path = line[3:].strip()
+        if not raw_path:
+            raise FreezeIntegrityError(f"Empty path in git status line: {line[:80]!r}")
+        candidates = [part.strip().strip('"') for part in raw_path.split(" -> ")]
+        if any(_is_performance_affecting(path) for path in candidates):
+            dirty.append(candidates[-1])
     return dirty
 
 
@@ -69,15 +94,36 @@ def _hash_performance_files(project_root: Path) -> dict[str, str]:
     return hashes
 
 
-def _git_head_commit(project_root: Path) -> str:
-    proc = subprocess.run(
-        ["git", "rev-parse", "--short", "HEAD"],
-        cwd=str(project_root),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return proc.stdout.strip() if proc.returncode == 0 else "unknown"
+def _git_head_commit(project_root: Path, *, strict: bool = False) -> str:
+    if not project_root.exists() or not project_root.is_dir():
+        if strict:
+            raise FreezeIntegrityError(f"Project root directory does not exist: {project_root}")
+        return "unknown"
+
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(project_root),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+        if strict:
+            raise FreezeIntegrityError(
+                f"Cannot resolve git HEAD commit ({type(exc).__name__})."
+            ) from exc
+        return "unknown"
+
+    commit = proc.stdout.strip()
+    if proc.returncode != 0 or not commit:
+        if strict:
+            err_line = (proc.stderr or "").strip().splitlines()
+            detail = err_line[0][:160] if err_line else f"exit code {proc.returncode}"
+            raise FreezeIntegrityError(f"git rev-parse HEAD failed ({proc.returncode}): {detail}")
+        return "unknown"
+    return commit
 
 
 def create_freeze_manifest(
@@ -94,9 +140,11 @@ def create_freeze_manifest(
     if not allow_dirty:
         dirty = check_clean_performance_tree(config.project_root)
         if dirty:
-            raise RuntimeError(
+            raise FreezeIntegrityError(
                 f"Cannot freeze: dirty performance-affecting files: {', '.join(dirty)}"
             )
+
+    git_commit = _git_head_commit(config.project_root, strict=not allow_dirty)
 
     meta_path = config.project_root / "backend" / "data" / "eval" / "dataset_meta.json"
     ds_meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
@@ -119,7 +167,7 @@ def create_freeze_manifest(
         "schema_version": "1.0",
         "mode": "mock_dev" if mock else "live_final",
         "created_at": datetime.now(UTC).isoformat(),
-        "git_commit": _git_head_commit(config.project_root),
+        "git_commit": git_commit,
         "dataset_version": ds_meta.get("dataset_version", "unknown"),
         "test_group_hash": live_test_group_hash,
         "models": models_sanitized,

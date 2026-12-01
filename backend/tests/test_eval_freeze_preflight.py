@@ -224,3 +224,178 @@ def test_preflight_rejects_post_freeze_file_mutation_and_normalizes_crlf(tmp_pat
 
     # Sanity: manifest JSON still exists and is untouched
     assert json.loads((root / "results" / "freeze_manifest.json").read_text(encoding="utf-8"))
+
+
+def _init_git_repo(root: Path) -> None:
+    import subprocess
+
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "config", "user.email", "t@t.com"], cwd=root, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=root, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, check=True)
+
+
+def _rehash_manifest(man: dict) -> dict:
+    import hashlib
+    import json
+
+    body = {k: v for k, v in man.items() if k != "manifest_hash"}
+    return {
+        **body,
+        "manifest_hash": hashlib.sha256(
+            json.dumps(body, sort_keys=True).encode("utf-8")
+        ).hexdigest(),
+    }
+
+
+def test_freeze_and_preflight_fail_closed_on_git_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NR-CODEX-002: missing/failing/timing-out/corrupt git must fail closed."""
+    import subprocess
+
+    from neuroroute.eval.freeze import FreezeIntegrityError, check_clean_performance_tree
+
+    root = _copy_minimal_repo(tmp_path)
+    cfg = load_config(project_root=root)
+
+    # 1. Non-git directory -> returncode != 0 -> raises FreezeIntegrityError, no manifest written
+    with pytest.raises(FreezeIntegrityError, match="git status failed"):
+        check_clean_performance_tree(root)
+    with pytest.raises(FreezeIntegrityError):
+        create_freeze_manifest(cfg, mock=False, allow_dirty=False)
+    assert not (root / "results" / "freeze_manifest.json").exists()
+
+    # 2. Missing git binary -> FileNotFoundError -> FreezeIntegrityError
+    def _raise_fnf(*args, **kwargs):
+        raise FileNotFoundError("git not found")
+
+    monkeypatch.setattr(subprocess, "run", _raise_fnf)
+    with pytest.raises(FreezeIntegrityError, match="FileNotFoundError"):
+        check_clean_performance_tree(root)
+
+    # 3. OSError -> FreezeIntegrityError
+    def _raise_oserror(*args, **kwargs):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(subprocess, "run", _raise_oserror)
+    with pytest.raises(FreezeIntegrityError, match="OSError"):
+        check_clean_performance_tree(root)
+
+    # 4. TimeoutExpired -> FreezeIntegrityError
+    def _raise_timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=["git", "status"], timeout=15)
+
+    monkeypatch.setattr(subprocess, "run", _raise_timeout)
+    with pytest.raises(FreezeIntegrityError, match="TimeoutExpired"):
+        check_clean_performance_tree(root)
+
+    # 5. Corrupt / unparseable porcelain output -> FreezeIntegrityError
+    def _corrupt_proc(*args, **kwargs):
+        return subprocess.CompletedProcess(
+            args=["git", "status", "--porcelain"],
+            returncode=0,
+            stdout="CORRUPT_UNPARSEABLE_LINE\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _corrupt_proc)
+    with pytest.raises(FreezeIntegrityError, match="Unparseable git status"):
+        check_clean_performance_tree(root)
+
+    # 6. run_preflight with check_clean_tree=True captures FreezeIntegrityError cleanly without lock
+    pf = run_preflight(cfg, provider_mode="live", check_clean_tree=True)
+    assert pf["ok"] is False
+    assert any("Clean tree check failed" in err for err in pf["errors"])
+    assert not lock_path_for(root, "live").exists()
+
+
+def test_preflight_strict_manifest_validation_rejects_malformed_and_tampered(
+    tmp_path: Path,
+) -> None:
+    """NR-CODEX-003: strict FreezeManifest validation checks all 10 fields and hashes."""
+    import json
+
+    root = _copy_minimal_repo(tmp_path)
+    _init_git_repo(root)
+    cfg = load_config(project_root=root)
+
+    # Valid clean live freeze passes strict preflight (including check_clean_tree=True)
+    fm = create_freeze_manifest(cfg, mock=False, allow_dirty=False)
+    manifest_path = Path(fm["path"])
+    base_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    pf_ok = run_preflight(cfg, provider_mode="live", check_clean_tree=True)
+    assert pf_ok["ok"] is True, pf_ok["errors"]
+    assert pf_ok["manifest_hash"] == base_manifest["manifest_hash"]
+
+    # Corrupt JSON in manifest -> structured error, ok=False, no lock created
+    manifest_path.write_text("{not valid json", encoding="utf-8")
+    pf_json = run_preflight(cfg, provider_mode="live", check_clean_tree=True)
+    assert pf_json["ok"] is False
+    assert any("invalid JSON" in e for e in pf_json["errors"])
+    assert not lock_path_for(root, "live").exists()
+
+    # Non-object JSON ([]) -> ok=False
+    manifest_path.write_text("[]", encoding="utf-8")
+    assert run_preflight(cfg, provider_mode="live", check_clean_tree=True)["ok"] is False
+
+    # Missing every required field one by one
+    required_fields = [
+        "schema_version",
+        "mode",
+        "created_at",
+        "git_commit",
+        "dataset_version",
+        "test_group_hash",
+        "models",
+        "retrieval",
+        "file_hashes",
+        "manifest_hash",
+    ]
+    for field in required_fields:
+        mutated = dict(base_manifest)
+        mutated.pop(field)
+        manifest_path.write_text(json.dumps(mutated), encoding="utf-8")
+        pf = run_preflight(cfg, provider_mode="live", check_clean_tree=True)
+        assert pf["ok"] is False, f"Expected missing '{field}' to fail"
+
+        # Null required field must also fail
+        mutated_null = dict(base_manifest)
+        mutated_null[field] = None
+        manifest_path.write_text(json.dumps(mutated_null), encoding="utf-8")
+        pf_null = run_preflight(cfg, provider_mode="live", check_clean_tree=True)
+        assert pf_null["ok"] is False, f"Expected null '{field}' to fail"
+
+    # Extra unknown field forbidden
+    extra = _rehash_manifest({**base_manifest, "unexpected": "bad"})
+    manifest_path.write_text(json.dumps(extra), encoding="utf-8")
+    assert run_preflight(cfg, provider_mode="live", check_clean_tree=True)["ok"] is False
+
+    # Wrong schema_version, mode, created_at, git_commit='unknown', mismatched commit
+    bad_cases = [
+        _rehash_manifest({**base_manifest, "schema_version": "2.0"}),
+        _rehash_manifest({**base_manifest, "mode": "mock_dev"}),
+        _rehash_manifest({**base_manifest, "created_at": "not-an-iso-timestamp"}),
+        _rehash_manifest({**base_manifest, "git_commit": "unknown"}),
+        _rehash_manifest({**base_manifest, "git_commit": "deadbeef"}),
+        _rehash_manifest({**base_manifest, "dataset_version": ""}),
+        _rehash_manifest(
+            {
+                **base_manifest,
+                "retrieval": {**base_manifest["retrieval"], "bm25_norm_k": True},
+            }
+        ),
+        _rehash_manifest(
+            {
+                **base_manifest,
+                "file_hashes": dict(list(base_manifest["file_hashes"].items())[:-1]),
+            }
+        ),
+        {**base_manifest, "manifest_hash": "0" * 64},
+    ]
+    for idx, case in enumerate(bad_cases):
+        manifest_path.write_text(json.dumps(case), encoding="utf-8")
+        pf_case = run_preflight(cfg, provider_mode="live", check_clean_tree=True)
+        assert pf_case["ok"] is False, f"Case {idx} should fail strict manifest check"
+        assert not lock_path_for(root, "live").exists()
