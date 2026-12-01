@@ -752,8 +752,7 @@ def build_dataset(project_root: Path, seed: int = DATASET_SEED) -> tuple[list[Ev
     for it in items:
         cat_split[it.category][it.split] += 1
 
-    test_groups = sorted({it.group_id for it in items if it.split == "test"})
-    test_group_hash = hashlib.sha256(json.dumps(test_groups).encode("utf-8")).hexdigest()[:16]
+    test_group_hash = compute_test_group_hash(items)
 
     meta = {
         "dataset_version": dataset_version,
@@ -766,6 +765,12 @@ def build_dataset(project_root: Path, seed: int = DATASET_SEED) -> tuple[list[Ev
     }
     (eval_dir / "dataset_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     return items, dataset_version
+
+
+def compute_test_group_hash(items: list[EvalItem]) -> str:
+    """Canonical test-group hash: sha256('\\n'.join(sorted(unique test group_ids)))[:16]."""
+    test_groups = sorted({it.group_id for it in items if it.split == "test"})
+    return hashlib.sha256("\n".join(test_groups).encode("utf-8")).hexdigest()[:16]
 
 
 def load_dataset(project_root: Path, split: SplitName | None = None) -> list[EvalItem]:

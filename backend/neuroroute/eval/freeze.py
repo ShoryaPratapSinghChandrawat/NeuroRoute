@@ -101,13 +101,17 @@ def create_freeze_manifest(
         for tier, tcfg in config.models.tiers.items()
     }
 
+    from neuroroute.eval.dataset_builder import compute_test_group_hash, load_dataset
+
+    live_test_group_hash = compute_test_group_hash(load_dataset(config.project_root))
+
     manifest_body: dict[str, Any] = {
         "schema_version": "1.0",
         "mode": "mock_dev" if mock else "live_final",
         "created_at": datetime.now(UTC).isoformat(),
         "git_commit": _git_head_commit(config.project_root),
         "dataset_version": ds_meta.get("dataset_version", "unknown"),
-        "test_group_hash": ds_meta.get("test_group_hash", "unknown"),
+        "test_group_hash": live_test_group_hash,
         "models": models_sanitized,
         "retrieval": {
             "bm25_norm_k": config.retrieval.bm25_norm_k,

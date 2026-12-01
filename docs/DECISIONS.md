@@ -63,6 +63,13 @@ This document records all implementation decisions, interpretations of ambiguous
 - **Historical & Post-Fix Validation Category E Outcomes (Single Confirmation Run):**
   - Historical before fix: `E_017 (low, S->S)`, `E_018 (medium, M->M)`, `E_019 (medium, S->M)`, `E_020 (low, S->S)` (`0/4` high, `0/4` L, `0/4` abstained).
   - Post-fix confirmation (1 iteration, no rules derived from val sentences): `E_017 (low, S->S)`, `E_018 (medium, M->M)`, `E_019 (medium, S->M)`, `E_020 (low, S->S)` — **4/4 validation E items still missed** by keyword-only heuristic because they use indirect phrasing not present in TRAIN or the general keyword list. Per hold instructions, we report these misses honestly without tuning against validation.
+- **Classifier Honesty & Scope Limits:**
+  - TRAIN `10/10` and pre-registered probes `15/15` are **in-sample** (the fix was written after the probes failed).
+  - Validation `0/4` is the **only held-out estimate** (`n=4`, wide uncertainty interval).
+  - The risk classifier is a **keyword heuristic, not a safety system**. No claim of high-risk safety may appear in `README.md` or the demo UI.
+  - **Low → medium upshifts:** 1 item in TRAIN and 1 item in VAL were classified `medium` when dataset-labelled `low` (cost impact: starts at `M` + verifier `V` instead of `S`, adding ~`+0.15` to `+0.22` CU per upshifted query; `0` non-high items were upshifted to `high`).
+  - **Phase 4 Backlog Item:** Conduct classifier error analysis on `train+val` using general domain-risk rules only; label all validation numbers explicitly as development numbers; keep the test split untouched until the single final Phase 4 evaluation.
+
 
 
 

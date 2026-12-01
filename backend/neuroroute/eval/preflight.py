@@ -67,7 +67,32 @@ def run_preflight(
                     f"Resume run_id mismatch: lock has {lock.get('run_id')}, got {resume_run_id}."
                 )
 
-    test_items = load_dataset(config.project_root, split="test")
+    from neuroroute.eval.dataset_builder import compute_test_group_hash
+
+    all_items = load_dataset(config.project_root)
+    recomputed_tgh = compute_test_group_hash(all_items)
+    meta_path = config.project_root / "backend" / "data" / "eval" / "dataset_meta.json"
+    if meta_path.exists():
+        meta_tgh = json.loads(meta_path.read_text(encoding="utf-8")).get("test_group_hash")
+        if meta_tgh != recomputed_tgh:
+            errors.append(
+                f"test_group_hash mismatch vs dataset_meta.json: "
+                f"meta={meta_tgh}, recomputed={recomputed_tgh}."
+            )
+    manifest_path = (
+        config.project_root
+        / "results"
+        / ("freeze_manifest.mock.json" if provider_mode == "mock" else "freeze_manifest.json")
+    )
+    if manifest_path.exists():
+        man_tgh = json.loads(manifest_path.read_text(encoding="utf-8")).get("test_group_hash")
+        if man_tgh != recomputed_tgh:
+            errors.append(
+                f"test_group_hash mismatch vs freeze manifest: "
+                f"manifest={man_tgh}, recomputed={recomputed_tgh}."
+            )
+
+    test_items = [it for it in all_items if it.split == "test"]
     est = estimate_eval_calls(test_items, list(CORE_MODES))
     total_est = int(est["total_estimated_calls"])
 

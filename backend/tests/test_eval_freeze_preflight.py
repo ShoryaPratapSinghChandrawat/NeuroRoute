@@ -118,3 +118,41 @@ async def test_api_eval_run_rejects_test_split_and_final_even_with_admin_token()
             headers={"X-Admin-Token": "secret-admin"},
         )
         assert r_final.status_code == 403
+
+
+def test_test_group_hash_sensitivity_and_preflight_mismatch(tmp_path: Path) -> None:
+    """Changing or moving a test group changes compute_test_group_hash; preflight fails mismatch."""
+    import json
+
+    from neuroroute.eval.dataset_builder import compute_test_group_hash, load_dataset
+
+    cfg = load_config()
+    items = load_dataset(cfg.project_root)
+    h_orig = compute_test_group_hash(items)
+
+    # Mutate one test item's group_id -> hash must change
+    mutated = [it.model_copy(deep=True) for it in items]
+    first_test = next(it for it in mutated if it.split == "test")
+    orig_gid = first_test.group_id
+    first_test.group_id = "mutated_group_id_999"
+    assert compute_test_group_hash(mutated) != h_orig
+
+    # Move an entire test group to val -> hash must change
+    moved = [it.model_copy(deep=True) for it in items]
+    for it in moved:
+        if it.group_id == orig_gid:
+            it.split = "val"
+    assert compute_test_group_hash(moved) != h_orig
+
+    # Preflight must fail when dataset_meta.json has a mismatched test_group_hash
+    meta_path = cfg.project_root / "backend" / "data" / "eval" / "dataset_meta.json"
+    orig_meta_text = meta_path.read_text(encoding="utf-8")
+    try:
+        bad_meta = json.loads(orig_meta_text)
+        bad_meta["test_group_hash"] = "0000000000000000"
+        meta_path.write_text(json.dumps(bad_meta, indent=2) + "\n", encoding="utf-8")
+        pf = run_preflight(cfg, provider_mode="mock")
+        assert pf["ok"] is False
+        assert any("test_group_hash mismatch" in e for e in pf["errors"])
+    finally:
+        meta_path.write_text(orig_meta_text, encoding="utf-8")

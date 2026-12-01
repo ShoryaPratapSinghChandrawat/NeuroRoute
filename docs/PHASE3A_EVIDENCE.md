@@ -280,3 +280,38 @@ This document records all implementation decisions, interpretations of ambiguous
 
 
 
+
+## 8. Canonical `test_group_hash` Update & Resume Manifest Identity Proof
+- **Old `test_group_hash`:** `47ce533a62a8910e` (computed via `json.dumps(test_groups)` in `dataset_builder.py` and copied verbatim by `freeze.py`; not checked by `preflight.py`).
+- **New canonical `test_group_hash`:** `b5a09e028b15bd5f` (`sha256("\n".join(sorted(unique_test_group_ids)))[:16]`, recomputed live from `dataset.jsonl` in `dataset_builder.py`, `freeze.py`, and `preflight.py`).
+- **Resume manifest identity proof (`test_lock_lifecycle_mock_separate_and_live_immutable_and_resume`):**
+  - Initial lock acquired with `manifest_hash="hash_live_1"`, `run_id=lock1["run_id"]`.
+  - Resumed lock acquired with `resume_run_id=lock1["run_id"]` and identical `manifest_hash="hash_live_1"` -> `lock2["run_id"] == lock1["run_id"]`, `lock2["manifest_hash"] == lock1["manifest_hash"]`.
+  - Zero duplicate `record_id`s verified in `test_oracle_dry_run_and_cap_and_resume` (`len(rec_ids) == len(set(rec_ids))`).
+
+## 9. Grouping Examples (3 Same-Fact Paraphrases vs 3 Same-Family Different-Fact)
+- **Same-fact paraphrases (shared `group_id`, always kept in the same split):**
+  1. `C_001` & `C_002` (`group_id="kb_family_lite"`) — Zentara Lite plan monthly price & included seats.
+  2. `C_005` & `C_006` (`group_id="kb_family_pro"`) — Zentara Pro plan refund window & SLA terms.
+  3. `C_011` & `C_012` (`group_id="kb_family_refund"`) — Zentara annual-plan refund policy window.
+- **Same-family but different-fact (distinct `group_id`s, may be in different splits):**
+  1. `C_001` (`group_id="kb_family_lite"`) vs `C_005` (`group_id="kb_family_pro"`) — Lite plan pricing vs Pro plan pricing.
+  2. `A_001` (`group_id="A_family_0"`) vs `A_003` (`group_id="A_family_1"`) — World capital geography vs chemical element symbol.
+  3. `B_001` (`group_id="B_family_0"`) vs `B_003` (`group_id="B_family_1"`) — Percentage arithmetic vs date-difference calculation.
+- **Grouping rule:** `_assign_family_groups` maps Category C items by KB product/policy topic (`kb_family_*`) and Categories A/B/D/E/F by adjacent question-family pairs (`<cat>_family_<idx//2>`), preventing paraphrase leakage across splits without collapsing unrelated facts.
+
+## 10. Updated Decision 007 & `docs/LIMITATIONS.md`
+
+# NeuroRoute Known Limitations & Honesty Disclosures
+
+## 1. Domain-Risk Classifier (`router/features.py`, Decision 007)
+- **Keyword heuristic, not a safety system:** The current domain-risk classifier is a deterministic keyword heuristic. It is **not** a production safety classifier, and **no claim of high-risk safety may appear in `README.md` or the demo UI**.
+- **In-sample vs. held-out evidence:**
+  - TRAIN high-risk recall (`10/10`) and pre-registered probe recall (`15/15`) are **in-sample** because the keyword expansion (`acf2425`) was written after the probes failed.
+  - Validation Category E (`0/4` estimated `high`) is the **only held-out estimate** (`n=4`, wide confidence interval), showing that indirect high-risk phrasing is missed by keyword matching.
+- **Over-flagging (`low -> medium` upshifts):** 1 item in TRAIN (`n=83`) and 1 item in VAL (`n=32`) were upshifted from dataset `low` to estimated `medium` (cost impact: routes to `M` + verifier `V` rather than `S`, adding ~`+0.15` to `+0.22` CU per upshifted item; `0` non-high items were upshifted to `high`).
+- **Phase 4 Backlog Item:** Perform systematic classifier error analysis on `train+val` using general domain-risk rules only; label all validation metrics as **development numbers**; keep the test split completely untouched until the single final Phase 4 evaluation.
+
+## 2. MOCK Evaluation Results
+- All Phase 3A numbers are from `MockProvider` (`MOCK SOFTWARE VERIFICATION ONLY — NOT EVIDENCE OF REAL MODEL PERFORMANCE`).
+- On MOCK validation, `adaptive_cold` misses all three Section 8 targets vs `fixed_max` (B4), tuning yields `no_feasible_policy` (`adaptive_tuned: SKIPPED`), and Category A accuracy (`2/6`) reflects low-risk AX acceptance without a verifier.
