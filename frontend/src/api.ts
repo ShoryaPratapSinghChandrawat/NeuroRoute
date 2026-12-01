@@ -45,12 +45,12 @@ export async function fetchComponents(): Promise<{ components: Array<Record<stri
 
 export async function postCompare(
   query: string,
-  baselineMode: RouteMode = "fixed_large",
+  baseline: RouteMode = "fixed_large",
 ): Promise<CompareResponse> {
   const res = await fetch("/api/compare", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ query, baseline_mode: baselineMode }),
+    body: JSON.stringify({ query, baseline }),
   });
   return parseJsonOrThrow<CompareResponse>(res);
 }
@@ -72,8 +72,7 @@ export async function streamQuery(
   payload: {
     query: string;
     mode: RouteMode;
-    image_base64?: string;
-    image_mime_type?: string;
+    image_b64?: string;
     budget?: {
       max_cost_units?: number;
       max_latency_ms?: number;

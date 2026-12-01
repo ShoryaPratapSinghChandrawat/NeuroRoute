@@ -38,7 +38,6 @@ export function PlaygroundPage({ health }: Props) {
   const [maxEsc, setMaxEsc] = useState(2);
 
   const [imageBase64, setImageBase64] = useState<string | undefined>(undefined);
-  const [imageMime, setImageMime] = useState<string | undefined>(undefined);
   const [imageName, setImageName] = useState<string>("");
 
   const [streaming, setStreaming] = useState(false);
@@ -53,7 +52,6 @@ export function PlaygroundPage({ health }: Props) {
   function handleImageUpload(file: File | null) {
     if (!file) {
       setImageBase64(undefined);
-      setImageMime(undefined);
       setImageName("");
       return;
     }
@@ -62,7 +60,6 @@ export function PlaygroundPage({ health }: Props) {
       const dataUrl = String(reader.result || "");
       const idx = dataUrl.indexOf(",");
       setImageBase64(idx >= 0 ? dataUrl.slice(idx + 1) : dataUrl);
-      setImageMime(file.type || "image/png");
       setImageName(file.name);
     };
     reader.readAsDataURL(file);
@@ -90,8 +87,7 @@ export function PlaygroundPage({ health }: Props) {
         {
           query: q,
           mode,
-          image_base64: imageBase64,
-          image_mime_type: imageMime,
+          image_b64: imageBase64,
           budget: {
             max_cost_units: maxCost,
             max_latency_ms: maxLatency,

@@ -137,7 +137,10 @@ export function ComparePage({ health }: Props) {
           <select
             style={{ maxWidth: 220 }}
             value={baseline}
-            onChange={(e) => setBaseline(e.target.value as RouteMode)}
+            onChange={(e) => {
+              setBaseline(e.target.value as RouteMode);
+              setData(null);
+            }}
           >
             {BASELINES.map((b) => (
               <option key={b} value={b}>
