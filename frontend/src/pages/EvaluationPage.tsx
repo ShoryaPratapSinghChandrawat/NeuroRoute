@@ -130,6 +130,31 @@ export function EvaluationPage() {
         )}
       </div>
 
+      <div className="card">
+        <h3 style={{ marginTop: 0 }}>Ablation &amp; Calibration Highlights</h3>
+        <div className="row">
+          {data.modes?.adaptive_cold && data.modes?.no_escalation && (
+            <span className="badge">
+              Escalation ablation (adaptive_cold vs no_escalation):{" "}
+              {data.modes.adaptive_cold.behavioural_accuracy.display} vs{" "}
+              {data.modes.no_escalation.behavioural_accuracy.display}
+            </span>
+          )}
+          <span className="badge">
+            Savings vs fixed_large:{" "}
+            {data.cost_savings_adaptive_cold?.vs_fixed_large_pct !== undefined
+              ? `${data.cost_savings_adaptive_cold.vs_fixed_large_pct.toFixed(2)}%`
+              : "N/A"}
+          </span>
+          <span className="badge">
+            Savings vs fixed_max:{" "}
+            {data.cost_savings_adaptive_cold?.vs_fixed_max_pct !== undefined
+              ? `${data.cost_savings_adaptive_cold.vs_fixed_max_pct.toFixed(2)}%`
+              : "N/A"}
+          </span>
+        </div>
+      </div>
+
       {data.charts && data.charts.length > 0 && (
         <div className="card">
           <h3 style={{ marginTop: 0 }}>Evaluation Charts ({data.charts.length})</h3>

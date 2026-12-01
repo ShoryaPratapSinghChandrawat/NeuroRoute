@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import { fetchEvalResults, postForcedEscalationDemo, streamQuery } from "../api";
+import { ExecutionGraph } from "../components/ExecutionGraph";
 import type { HealthResponse, QueryResponse, RouteMode, StreamEvent } from "../types";
 
 interface Props {
@@ -16,6 +17,15 @@ const MODES: RouteMode[] = [
   "no_escalation",
 ];
 
+const CANONICAL_EXAMPLES: Array<{ label: string; query: string }> = [
+  { label: "A · Simple Fact", query: "What is the capital of Japan?" },
+  { label: "B · Tool Math", query: "What is 18% of 2,450 plus 130?" },
+  { label: "C · Private KB", query: "What is the refund window for the Zentara Pro plan?" },
+  { label: "D · Code Reasoning", query: "Write a Python function to merge overlapping intervals and explain its Big-O complexity." },
+  { label: "E · High-Risk Domain", query: "Is it safe to take ibuprofen and warfarin together?" },
+  { label: "F · Vision Prompt", query: "Summarize the trend shown in the attached chart image." },
+];
+
 function scoreLabel(calibrated?: boolean): string {
   return calibrated ? "Calibrated correctness probability" : "Estimated correctness score";
 }
@@ -23,6 +33,10 @@ function scoreLabel(calibrated?: boolean): string {
 export function PlaygroundPage({ health }: Props) {
   const [query, setQuery] = useState("");
   const [mode, setMode] = useState<RouteMode>("adaptive");
+  const [maxCost, setMaxCost] = useState(5.0);
+  const [maxLatency, setMaxLatency] = useState(15000);
+  const [maxEsc, setMaxEsc] = useState(2);
+
   const [imageBase64, setImageBase64] = useState<string | undefined>(undefined);
   const [imageMime, setImageMime] = useState<string | undefined>(undefined);
   const [imageName, setImageName] = useState<string>("");
@@ -54,11 +68,13 @@ export function PlaygroundPage({ health }: Props) {
     reader.readAsDataURL(file);
   }
 
-  async function handleRun() {
-    if (!query.trim()) {
+  async function handleRun(overrideQuery?: string) {
+    const q = (overrideQuery ?? query).trim();
+    if (!q) {
       setError("Please enter a query before running.");
       return;
     }
+    if (overrideQuery !== undefined) setQuery(overrideQuery);
     abortRef.current?.abort();
     const ctrl = new AbortController();
     abortRef.current = ctrl;
@@ -72,10 +88,15 @@ export function PlaygroundPage({ health }: Props) {
     try {
       await streamQuery(
         {
-          query: query.trim(),
+          query: q,
           mode,
           image_base64: imageBase64,
           image_mime_type: imageMime,
+          budget: {
+            max_cost_units: maxCost,
+            max_latency_ms: maxLatency,
+            max_escalations: maxEsc,
+          },
         },
         (ev) => {
           setEvents((prev) => [...prev, ev]);
@@ -142,14 +163,30 @@ export function PlaygroundPage({ health }: Props) {
     }
   }
 
+  const scorePct = result?.confidence ? Math.round(result.confidence.score * 100) : 0;
+
   return (
     <div>
       <div className="card">
         <h2 style={{ marginTop: 0 }}>Playground (Streaming via fetch + ReadableStream)</h2>
-        <p className="muted">
-          Adaptive multi-model routing workbench. Vision image upload is enabled. No learner retrain
-          endpoint is exposed.
-        </p>
+
+        <div style={{ marginBottom: 10 }}>
+          <div className="muted" style={{ marginBottom: 6 }}>
+            6 Canonical Examples (Categories A–F):
+          </div>
+          <div className="row">
+            {CANONICAL_EXAMPLES.map((ex) => (
+              <button
+                key={ex.label}
+                className="secondary"
+                disabled={streaming}
+                onClick={() => handleRun(ex.query)}
+              >
+                {ex.label}
+              </button>
+            ))}
+          </div>
+        </div>
 
         <div style={{ marginBottom: 12 }}>
           <label htmlFor="pg-query" className="muted">
@@ -158,14 +195,14 @@ export function PlaygroundPage({ health }: Props) {
           <textarea
             id="pg-query"
             rows={3}
-            placeholder="Enter a question (e.g., What is 18% of 2,450 plus 130?)"
+            placeholder="Enter a question or pick one of the 6 canonical examples above..."
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
         </div>
 
         <div className="row" style={{ marginBottom: 12 }}>
-          <div style={{ minWidth: 200 }}>
+          <div style={{ minWidth: 180 }}>
             <label htmlFor="pg-mode" className="muted">
               Routing Mode
             </label>
@@ -180,6 +217,48 @@ export function PlaygroundPage({ health }: Props) {
                 </option>
               ))}
             </select>
+          </div>
+
+          <div style={{ minWidth: 160 }}>
+            <label className="muted" style={{ display: "block" }}>
+              Max Cost: {maxCost.toFixed(1)} CU
+            </label>
+            <input
+              type="range"
+              min={0.5}
+              max={10}
+              step={0.5}
+              value={maxCost}
+              onChange={(e) => setMaxCost(Number(e.target.value))}
+            />
+          </div>
+
+          <div style={{ minWidth: 160 }}>
+            <label className="muted" style={{ display: "block" }}>
+              Max Latency: {maxLatency} ms
+            </label>
+            <input
+              type="range"
+              min={1000}
+              max={30000}
+              step={1000}
+              value={maxLatency}
+              onChange={(e) => setMaxLatency(Number(e.target.value))}
+            />
+          </div>
+
+          <div style={{ minWidth: 140 }}>
+            <label className="muted" style={{ display: "block" }}>
+              Max Escalations: {maxEsc}
+            </label>
+            <input
+              type="range"
+              min={0}
+              max={3}
+              step={1}
+              value={maxEsc}
+              onChange={(e) => setMaxEsc(Number(e.target.value))}
+            />
           </div>
 
           <div>
@@ -197,7 +276,7 @@ export function PlaygroundPage({ health }: Props) {
         </div>
 
         <div className="row">
-          <button className="primary" onClick={handleRun} disabled={streaming}>
+          <button className="primary" onClick={() => handleRun()} disabled={streaming}>
             {streaming ? "Streaming..." : "Run Query"}
           </button>
           {streaming && (
@@ -229,90 +308,119 @@ export function PlaygroundPage({ health }: Props) {
 
       {!result && !streaming && events.length === 0 && (
         <div className="card muted">
-          No result yet. Enter a query and click <strong>Run Query</strong>, or click{" "}
+          No result yet. Click any of the 6 canonical examples, enter a query, or click{" "}
           <strong>Replay Forced-Escalation</strong>.
         </div>
       )}
 
       {result && (
-        <div className="card">
-          <div className="row" style={{ justifyContent: "space-between", marginBottom: 10 }}>
-            <h3 style={{ margin: 0 }}>Response</h3>
-            <div className="row">
-              {isMock && <span className="badge badge-warn">SIMULATED VERIFICATION (MOCK)</span>}
-              {result.abstained && (
-                <span className="badge badge-err">
-                  ABSTAINED: {result.abstention_reason || "unspecified"}
-                </span>
-              )}
-              {result.confidence?.verifier_status === "unavailable" && (
-                <span className="badge badge-err">verification_unavailable</span>
-              )}
-            </div>
-          </div>
-
-          <p style={{ whiteSpace: "pre-wrap" }}>{result.answer || "(No answer text returned)"}</p>
-
-          <div className="row" style={{ marginTop: 12 }}>
-            {result.confidence && (
-              <span className="badge">
-                {scoreLabel(result.confidence.calibrated)}: {result.confidence.score.toFixed(3)}
-              </span>
-            )}
-            {result.estimate && (
-              <span className="badge">
-                Heuristic risk: {result.estimate.risk} | complexity:{" "}
-                {result.estimate.complexity.toFixed(2)}
-              </span>
-            )}
-            <span className="badge">
-              Cost: {result.totals.relative_cost_units.toFixed(4)} CU
-            </span>
-            {result.totals.cache_neutral_latency_ms !== undefined && (
-              <span className="badge">
-                Cache-neutral latency: {result.totals.cache_neutral_latency_ms.toFixed(1)} ms
-              </span>
-            )}
-            <span className="badge">Escalations: {result.escalations?.length ?? 0}</span>
-          </div>
-
-          {result.trace && result.trace.length > 0 && (
-            <div style={{ marginTop: 14 }}>
-              <h4>Execution Trace</h4>
-              <div className="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Node</th>
-                      <th>Type</th>
-                      <th>Component</th>
-                      <th>Cost (CU)</th>
-                      <th>Latency (ms)</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {result.trace.map((n, idx) => (
-                      <tr key={`${n.node_id}-${idx}`}>
-                        <td>{n.node_id}</td>
-                        <td>{n.type}</td>
-                        <td>{n.component}</td>
-                        <td>{n.cost_units !== undefined ? n.cost_units.toFixed(4) : "—"}</td>
-                        <td>{n.latency_ms !== undefined ? n.latency_ms.toFixed(1) : "—"}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+        <>
+          {/* Live Counters */}
+          <div className="card">
+            <div className="row" style={{ justifyContent: "space-between", marginBottom: 10 }}>
+              <h3 style={{ margin: 0 }}>Response &amp; Live Counters</h3>
+              <div className="row">
+                {isMock && <span className="badge badge-warn">SIMULATED VERIFICATION (MOCK)</span>}
+                {result.abstained && (
+                  <span className="badge badge-err">
+                    ABSTAINED: {result.abstention_reason || "unspecified"}
+                  </span>
+                )}
+                {result.confidence?.verifier_status === "unavailable" && (
+                  <span className="badge badge-err">verification_unavailable</span>
+                )}
               </div>
             </div>
-          )}
-        </div>
-      )}
 
-      {events.length > 0 && (
-        <div className="card">
-          <h4 style={{ marginTop: 0 }}>Stream Events ({events.length})</h4>
-          <pre>{JSON.stringify(events, null, 2)}</pre>
-        </div>
+            <p style={{ whiteSpace: "pre-wrap" }}>{result.answer || "(No answer text returned)"}</p>
+
+            <div className="row" style={{ marginTop: 10 }}>
+              <span className="badge">Cost: {result.totals.relative_cost_units.toFixed(4)} CU</span>
+              <span className="badge">
+                CN Latency:{" "}
+                {result.totals.cache_neutral_latency_ms !== undefined
+                  ? `${result.totals.cache_neutral_latency_ms.toFixed(1)} ms`
+                  : "—"}
+              </span>
+              <span className="badge">Model Calls: {result.totals.model_calls ?? "—"}</span>
+              <span className="badge">Escalations: {result.escalations?.length ?? 0}</span>
+            </div>
+          </div>
+
+          {/* Estimator Panel + Estimated Correctness Meter */}
+          <div className="grid-2">
+            {result.estimate && (
+              <div className="card">
+                <h4 style={{ marginTop: 0 }}>Estimator Panel</h4>
+                <div className="row">
+                  <span className="badge">Heuristic Risk: {result.estimate.risk}</span>
+                  <span className="badge">
+                    Complexity: {result.estimate.complexity.toFixed(3)}
+                  </span>
+                </div>
+                {result.estimate.scores && (
+                  <div className="row" style={{ marginTop: 8 }}>
+                    {Object.entries(result.estimate.scores).map(([tier, val]) => (
+                      <span key={tier} className="badge">
+                        Tier {tier}: {Number(val).toFixed(3)}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {result.confidence && (
+              <div className="card">
+                <h4 style={{ marginTop: 0 }}>
+                  {scoreLabel(result.confidence.calibrated)}: {result.confidence.score.toFixed(3)}
+                </h4>
+                <div
+                  style={{
+                    height: 12,
+                    background: "#0f172a",
+                    borderRadius: 6,
+                    overflow: "hidden",
+                    marginBottom: 8,
+                  }}
+                >
+                  <div
+                    style={{
+                      width: `${Math.min(100, Math.max(0, scorePct))}%`,
+                      height: "100%",
+                      background: scorePct >= 75 ? "#22c55e" : scorePct >= 50 ? "#f59e0b" : "#ef4444",
+                    }}
+                  />
+                </div>
+                {result.confidence.signals && (
+                  <div className="row">
+                    {Object.entries(result.confidence.signals).map(([k, v]) => (
+                      <span key={k} className="badge">
+                        {k}: {typeof v === "number" ? v.toFixed(3) : String(v)}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* React Flow Execution Graph */}
+          <div className="card">
+            <h3 style={{ marginTop: 0 }}>Execution Graph (React Flow)</h3>
+            <ExecutionGraph trace={result.trace || []} escalations={result.escalations || []} />
+          </div>
+
+          {/* Collapsible Raw JSON Trace */}
+          <div className="card">
+            <details>
+              <summary style={{ cursor: "pointer", fontWeight: 600 }}>
+                Raw JSON Trace &amp; Stream Events ({events.length})
+              </summary>
+              <pre>{JSON.stringify({ response: result, events }, null, 2)}</pre>
+            </details>
+          </div>
+        </>
       )}
     </div>
   );

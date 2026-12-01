@@ -1,3 +1,4 @@
+import { parseSseStream } from "./sseParser";
 import type {
   CompareResponse,
   EvalResultsResponse,
@@ -73,6 +74,11 @@ export async function streamQuery(
     mode: RouteMode;
     image_base64?: string;
     image_mime_type?: string;
+    budget?: {
+      max_cost_units?: number;
+      max_latency_ms?: number;
+      max_escalations?: number;
+    };
   },
   onEvent: (ev: StreamEvent) => void,
   signal: AbortSignal,
@@ -97,36 +103,5 @@ export async function streamQuery(
     throw new Error("Streaming response body unavailable.");
   }
 
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder("utf-8");
-  let buffer = "";
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-
-    const parts = buffer.split("\n\n");
-    buffer = parts.pop() ?? "";
-
-    for (const rawBlock of parts) {
-      let eventName = "message";
-      const dataLines: string[] = [];
-      for (const line of rawBlock.split("\n")) {
-        if (line.startsWith("event:")) {
-          eventName = line.slice(6).trim();
-        } else if (line.startsWith("data:")) {
-          dataLines.push(line.slice(5).trim());
-        }
-      }
-      if (dataLines.length > 0) {
-        const rawData = dataLines.join("\n");
-        try {
-          onEvent({ event: eventName, data: JSON.parse(rawData) as Record<string, unknown> });
-        } catch {
-          onEvent({ event: eventName, data: { raw: rawData } });
-        }
-      }
-    }
-  }
+  await parseSseStream(res.body.getReader(), onEvent, signal);
 }

@@ -165,3 +165,46 @@ async def test_decompression_bomb_and_invalid_base64(app_with_token) -> None:
         assert r_bad_b64.status_code == 400
         assert r_bad_b64.json()["code"] == "invalid_media"
         assert "Traceback" not in r_bad_b64.text
+
+
+@pytest.mark.asyncio
+async def test_eval_results_and_charts_security(app_with_token) -> None:
+    """Verify /api/eval/results hygiene & /api/eval/charts path-traversal rejection."""
+    transport = httpx.ASGITransport(app=app_with_token)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. /api/eval/results returns val-only summary with no gold answers and SKIPPED from file
+        r_res = await client.get("/api/eval/results")
+        assert r_res.status_code == 200
+        data = r_res.json()
+        assert data["split"] == "val"
+        assert data["split"] != "test"
+        raw_text = r_res.text.lower()
+        assert '"gold"' not in raw_text
+        assert data["adaptive_tuned"]["status"] == "SKIPPED"
+        assert data["adaptive_trained"]["status"] == "SKIPPED"
+        assert data["adaptive_tuned"].get("reason")
+        assert data["adaptive_trained"].get("reason")
+
+        # 2. Path traversal, encoded traversal, absolute path, and non-png rejected
+        for bad in (
+            "../summary.json",
+            "%2e%2e/summary.json",
+            "%2e%2e%2fsummary.json",
+            "/etc/passwd",
+            "01_pareto_cost_vs_accuracy.jpg",
+            "summary.json",
+        ):
+            r_bad = await client.get(f"/api/eval/charts/{bad}")
+            assert r_bad.status_code in (
+                400,
+                404,
+            ), f"Expected 400/404 for {bad}, got {r_bad.status_code}"
+
+        # 3. Unknown .png -> 404
+        r_unk = await client.get("/api/eval/charts/nonexistent_chart_999.png")
+        assert r_unk.status_code == 404
+
+        # 4. Valid .png -> 200 image/png
+        r_ok = await client.get("/api/eval/charts/01_pareto_cost_vs_accuracy.png")
+        assert r_ok.status_code == 200
+        assert r_ok.headers["content-type"].startswith("image/png")

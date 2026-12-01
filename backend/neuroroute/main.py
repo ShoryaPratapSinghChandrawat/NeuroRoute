@@ -223,35 +223,31 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         if not summary_path.exists():
             raise HTTPException(status_code=404, detail="Evaluation summary not found.")
         data = json.loads(summary_path.read_text(encoding="utf-8"))
-        # Expose adaptive_tuned status explicitly for UI transparency
-        if "adaptive_tuned" not in data:
-            tuned_exists = (cfg.project_root / "config" / "policy.tuned.yaml").exists() or (
-                cfg.project_root / "config" / "mock" / "policy.tuned.mock.yaml"
-            ).exists()
-            data["adaptive_tuned"] = (
-                {"status": "COMPLETED"}
-                if tuned_exists
-                else {
-                    "status": "SKIPPED",
-                    "reason": "no feasible policy on validation (accuracy < best_fixed - 0.01)",
-                }
-            )
+        if data.get("split") == "test":
+            raise HTTPException(status_code=403, detail="Test-split metrics are not exposed.")
         replay_path = cfg.project_root / "results" / "forced_escalation_replay.json"
         if replay_path.exists():
             data["forced_escalation_replay"] = json.loads(replay_path.read_text(encoding="utf-8"))
         return data
 
-    @app.get("/api/eval/charts/{filename}")
+    @app.get("/api/eval/charts/{filename:path}")
     async def eval_chart(filename: str) -> Any:
-        """Serve generated evaluation PNG chart safely by basename."""
-        from pathlib import Path as _Path
+        """Serve generated evaluation PNG chart safely; rejects traversal and non-PNGs."""
 
         from fastapi.responses import FileResponse
 
-        safe_name = _Path(filename).name
-        if not safe_name.endswith(".png"):
-            raise HTTPException(status_code=400, detail="Only .png charts are served.")
-        chart_path = cfg.project_root / "results" / "charts" / safe_name
+        if (
+            ".." in filename
+            or "/" in filename
+            or "\\" in filename
+            or filename.startswith(".")
+            or not filename.endswith(".png")
+        ):
+            raise HTTPException(status_code=400, detail="Invalid chart filename.")
+        charts_dir = (cfg.project_root / "results" / "charts").resolve()
+        chart_path = (charts_dir / filename).resolve()
+        if chart_path.parent != charts_dir:
+            raise HTTPException(status_code=400, detail="Path traversal rejected.")
         if not chart_path.exists():
             raise HTTPException(status_code=404, detail="Chart not found.")
         return FileResponse(chart_path, media_type="image/png")

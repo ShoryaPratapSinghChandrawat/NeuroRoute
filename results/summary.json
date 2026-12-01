@@ -1612,6 +1612,10 @@
       }
     }
   },
+  "adaptive_tuned": {
+    "status": "SKIPPED",
+    "reason": "no feasible policy on validation (best candidate < best_fixed - 0.01)"
+  },
   "adaptive_trained": {
     "status": "SKIPPED",
     "reason": "no trusted trained artifact (optional SHOULD learner deferred)"

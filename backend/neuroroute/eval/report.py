@@ -273,6 +273,14 @@ def generate_report(
         "section_8_targets_assessment": targets_status,
         "cost_savings_adaptive_cold": savings,
         "modes": mode_metrics,
+        "adaptive_tuned": (
+            {"status": "COMPLETED"}
+            if "adaptive_tuned" in mode_metrics
+            else {
+                "status": "SKIPPED",
+                "reason": "no feasible policy on validation (best candidate < best_fixed - 0.01)",
+            }
+        ),
         "adaptive_trained": {
             "status": "SKIPPED",
             "reason": "no trusted trained artifact (optional SHOULD learner deferred)",

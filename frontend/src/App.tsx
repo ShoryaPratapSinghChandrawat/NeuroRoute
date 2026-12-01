@@ -28,7 +28,15 @@ export function App() {
       </div>
 
       <header className="topbar">
-        <div className="brand">NeuroRoute</div>
+        <div className="row">
+          <div className="brand">NeuroRoute</div>
+          <span className="badge badge-warn">
+            Mode: {String(health?.provider_mode || "mock").toUpperCase()}
+          </span>
+          <span className="badge">
+            Artifact: {String(health?.artifact_status || "cold")}
+          </span>
+        </div>
         <nav className="nav" aria-label="Primary navigation">
           <button
             className={tab === "playground" ? "active" : ""}

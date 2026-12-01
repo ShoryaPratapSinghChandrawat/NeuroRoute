@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { postCompare } from "../api";
+import { ExecutionGraph } from "../components/ExecutionGraph";
 import type { CompareResponse, HealthResponse, QueryResponse, RouteMode } from "../types";
 
 interface Props {
@@ -12,6 +13,12 @@ const BASELINES: RouteMode[] = [
   "fixed_medium",
   "fixed_small",
   "static_rules",
+];
+
+const COMPARE_PRESETS: Array<{ label: string; query: string }> = [
+  { label: "1 · Simple Fact", query: "What is the capital of Japan?" },
+  { label: "2 · Tool Math", query: "What is 18% of 2,450 plus 130?" },
+  { label: "3 · Private KB", query: "What is the refund window for the Zentara Pro plan?" },
 ];
 
 function ResultCard({
@@ -38,7 +45,7 @@ function ResultCard({
         </div>
       )}
       <p style={{ whiteSpace: "pre-wrap" }}>{resp.answer}</p>
-      <div className="row">
+      <div className="row" style={{ marginBottom: 10 }}>
         {resp.confidence && (
           <span className="badge">
             {scoreLbl}: {resp.confidence.score.toFixed(3)}
@@ -52,6 +59,7 @@ function ResultCard({
         )}
         <span className="badge">Escalations: {resp.escalations?.length ?? 0}</span>
       </div>
+      <ExecutionGraph trace={resp.trace || []} escalations={resp.escalations || []} height={210} />
     </div>
   );
 }
@@ -65,15 +73,17 @@ export function ComparePage({ health }: Props) {
 
   const isMock = (health?.provider_mode || "mock") === "mock";
 
-  async function handleCompare() {
-    if (!query.trim()) {
+  async function handleCompare(overrideQuery?: string) {
+    const q = (overrideQuery ?? query).trim();
+    if (!q) {
       setError("Please enter a query to compare.");
       return;
     }
+    if (overrideQuery !== undefined) setQuery(overrideQuery);
     setLoading(true);
     setError(null);
     try {
-      const res = await postCompare(query.trim(), baseline);
+      const res = await postCompare(q, baseline);
       setData(res);
     } catch (err) {
       setError((err as Error).message || "Comparison failed.");
@@ -82,10 +92,39 @@ export function ComparePage({ health }: Props) {
     }
   }
 
+  const costSavingsPct =
+    data && data.baseline.totals.relative_cost_units > 0
+      ? ((data.baseline.totals.relative_cost_units - data.adaptive.totals.relative_cost_units) /
+          data.baseline.totals.relative_cost_units) *
+        100
+      : null;
+
+  const latSavingsPct =
+    data &&
+    data.baseline.totals.cache_neutral_latency_ms &&
+    data.adaptive.totals.cache_neutral_latency_ms !== undefined
+      ? ((data.baseline.totals.cache_neutral_latency_ms -
+          data.adaptive.totals.cache_neutral_latency_ms) /
+          data.baseline.totals.cache_neutral_latency_ms) *
+        100
+      : null;
+
   return (
     <div>
       <div className="card">
         <h2 style={{ marginTop: 0 }}>Compare Adaptive vs Baseline</h2>
+        <div className="row" style={{ marginBottom: 10 }}>
+          {COMPARE_PRESETS.map((p) => (
+            <button
+              key={p.label}
+              className="secondary"
+              disabled={loading}
+              onClick={() => handleCompare(p.query)}
+            >
+              {p.label}
+            </button>
+          ))}
+        </div>
         <div style={{ marginBottom: 12 }}>
           <textarea
             rows={3}
@@ -106,7 +145,7 @@ export function ComparePage({ health }: Props) {
               </option>
             ))}
           </select>
-          <button className="primary" onClick={handleCompare} disabled={loading}>
+          <button className="primary" onClick={() => handleCompare()} disabled={loading}>
             {loading ? "Comparing..." : "Run Comparison"}
           </button>
         </div>
@@ -116,15 +155,26 @@ export function ComparePage({ health }: Props) {
 
       {!data && !loading && (
         <div className="card muted">
-          No comparison yet. Enter a query and click <strong>Run Comparison</strong>.
+          No comparison yet. Pick a preset or enter a query and click <strong>Run Comparison</strong>.
         </div>
       )}
 
       {data && (
-        <div className="grid-2">
-          <ResultCard title="Adaptive" resp={data.adaptive} isMock={isMock} />
-          <ResultCard title={`Baseline (${baseline})`} resp={data.baseline} isMock={isMock} />
-        </div>
+        <>
+          <div className="card">
+            <strong>Savings Summary (Adaptive vs {baseline}): </strong>
+            <span className="badge">
+              Cost delta: {costSavingsPct !== null ? `${costSavingsPct >= 0 ? "+" : ""}${costSavingsPct.toFixed(1)}% saved` : "N/A"}
+            </span>{" "}
+            <span className="badge">
+              CN Latency delta: {latSavingsPct !== null ? `${latSavingsPct >= 0 ? "+" : ""}${latSavingsPct.toFixed(1)}% faster` : "N/A"}
+            </span>
+          </div>
+          <div className="grid-2">
+            <ResultCard title="Adaptive" resp={data.adaptive} isMock={isMock} />
+            <ResultCard title={`Baseline (${baseline})`} resp={data.baseline} isMock={isMock} />
+          </div>
+        </>
       )}
     </div>
   );
