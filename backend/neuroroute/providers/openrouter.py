@@ -12,11 +12,12 @@ import httpx
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential_jitter
 
 from neuroroute.core.schemas import ActualProviderCost, ErrorCode, NeuroRouteError
-from neuroroute.providers.base import GenerationRequest, GenerationResult, LLMProvider
-
-
-class _TransientOpenRouterError(Exception):
-    """Transient 429/5xx error eligible for bounded retry."""
+from neuroroute.providers.base import (
+    GenerationRequest,
+    GenerationResult,
+    LLMProvider,
+    ProviderTransientError,
+)
 
 
 def classify_openrouter_pricing(pricing: dict[str, Any] | None) -> str:
@@ -105,29 +106,56 @@ class OpenRouterProvider(LLMProvider):
                 status_code=404,
             )
         if resp.status_code == 429:
-            raise _TransientOpenRouterError("OpenRouter rate limit (429)")
+            raise ProviderTransientError("OpenRouter rate limit (429)")
         if resp.status_code >= 500:
-            raise _TransientOpenRouterError(f"OpenRouter server error ({resp.status_code})")
-        resp.raise_for_status()
+            raise ProviderTransientError(f"OpenRouter server error ({resp.status_code})")
+        if resp.status_code >= 400:
+            raise NeuroRouteError(
+                ErrorCode.RATE_LIMITED,
+                f"OpenRouter request rejected ({resp.status_code}).",
+                status_code=resp.status_code,
+            )
 
     async def list_models(self) -> list[str]:
         """List global OpenRouter model catalogue (does NOT prove account entitlement)."""
         if not self.is_configured:
             return []
-        async with self._client() as client:
-            resp = await client.get(f"{self.base_url}/models", headers=self._headers())
-            self._raise_for_status(resp)
-            data = resp.json()
+        try:
+            async with self._client() as client:
+                resp = await client.get(f"{self.base_url}/models", headers=self._headers())
+                self._raise_for_status(resp)
+                data = resp.json()
+        except NeuroRouteError:
+            raise
+        except ProviderTransientError as exc:
+            raise NeuroRouteError(ErrorCode.RATE_LIMITED, str(exc), status_code=503) from exc
+        except httpx.HTTPError as exc:
+            raise NeuroRouteError(
+                ErrorCode.RATE_LIMITED,
+                f"OpenRouter model listing failed ({type(exc).__name__}).",
+                status_code=503,
+            ) from exc
         return [m["id"] for m in data.get("data", []) if isinstance(m, dict) and "id" in m]
 
     async def list_user_models(self) -> list[dict[str, Any]]:
         """List models available after account preferences/guardrails (GET /models/user)."""
         if not self.is_configured:
             return []
-        async with self._client() as client:
-            resp = await client.get(f"{self.base_url}/models/user", headers=self._headers())
-            self._raise_for_status(resp)
-            data = resp.json()
+        try:
+            async with self._client() as client:
+                resp = await client.get(f"{self.base_url}/models/user", headers=self._headers())
+                self._raise_for_status(resp)
+                data = resp.json()
+        except NeuroRouteError:
+            raise
+        except ProviderTransientError as exc:
+            raise NeuroRouteError(ErrorCode.RATE_LIMITED, str(exc), status_code=503) from exc
+        except httpx.HTTPError as exc:
+            raise NeuroRouteError(
+                ErrorCode.RATE_LIMITED,
+                f"OpenRouter account model listing failed ({type(exc).__name__}).",
+                status_code=503,
+            ) from exc
         out: list[dict[str, Any]] = []
         for m in data.get("data", []):
             if not isinstance(m, dict) or "id" not in m:
@@ -160,49 +188,38 @@ class OpenRouterProvider(LLMProvider):
                 "limit_remaining": payload.get("limit_remaining"),
                 "is_free_tier": payload.get("is_free_tier"),
             }
-        except NeuroRouteError as exc:
-            return {"valid": False, "reason": exc.message}
+        except (NeuroRouteError, ProviderTransientError) as exc:
+            return {"valid": False, "reason": str(exc)}
+        except httpx.HTTPError as exc:
+            return {"valid": False, "reason": f"Network error ({type(exc).__name__})"}
+
+    async def _post_chat_once(self, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            async with self._client() as client:
+                resp = await client.post(
+                    f"{self.base_url}/chat/completions",
+                    headers=self._headers(),
+                    json=payload,
+                )
+        except httpx.HTTPError as exc:
+            raise ProviderTransientError(
+                f"OpenRouter network error ({type(exc).__name__})"
+            ) from exc
+        self._raise_for_status(resp)
+        return resp.json()
 
     @retry(
-        retry=retry_if_exception_type(_TransientOpenRouterError),
+        retry=retry_if_exception_type(ProviderTransientError),
         stop=stop_after_attempt(3),
         wait=wait_exponential_jitter(initial=0.2, max=4.0),
         reraise=True,
     )
     async def _post_chat(self, payload: dict[str, Any]) -> dict[str, Any]:
-        async with self._client() as client:
-            resp = await client.post(
-                f"{self.base_url}/chat/completions",
-                headers=self._headers(),
-                json=payload,
-            )
-        self._raise_for_status(resp)
-        return resp.json()
+        return await self._post_chat_once(payload)
 
-    async def generate(self, req: GenerationRequest) -> GenerationResult:
-        if not self.is_configured:
-            raise NeuroRouteError(
-                ErrorCode.RATE_LIMITED,
-                "OPENROUTER_API_KEY is not configured.",
-                status_code=503,
-            )
-        payload: dict[str, Any] = {
-            "model": req.model_id,
-            "messages": req.messages,
-            "temperature": req.temperature,
-            "max_tokens": req.max_tokens,
-        }
-        t0 = time.perf_counter()
-        try:
-            data = await self._post_chat(payload)
-        except _TransientOpenRouterError as exc:
-            raise NeuroRouteError(
-                ErrorCode.RATE_LIMITED,
-                f"OpenRouter transient failure after retries: {exc}",
-                status_code=503,
-            ) from exc
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-
+    def _parse_response(
+        self, req: GenerationRequest, data: dict[str, Any], elapsed_ms: float
+    ) -> GenerationResult:
         choice = (data.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
         # Never expose separate reasoning field in user-facing answer
@@ -239,6 +256,50 @@ class OpenRouterProvider(LLMProvider):
             actual_provider_cost=actual_cost,
             model_revision=data.get("system_fingerprint"),
         )
+
+    async def generate_once(self, req: GenerationRequest) -> GenerationResult:
+        """Execute one generation attempt (raises ProviderTransientError on 429/5xx)."""
+        if not self.is_configured:
+            raise NeuroRouteError(
+                ErrorCode.RATE_LIMITED,
+                "OPENROUTER_API_KEY is not configured.",
+                status_code=503,
+            )
+        payload: dict[str, Any] = {
+            "model": req.model_id,
+            "messages": req.messages,
+            "temperature": req.temperature,
+            "max_tokens": req.max_tokens,
+        }
+        t0 = time.perf_counter()
+        data = await self._post_chat_once(payload)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return self._parse_response(req, data, elapsed_ms)
+
+    async def generate(self, req: GenerationRequest) -> GenerationResult:
+        if not self.is_configured:
+            raise NeuroRouteError(
+                ErrorCode.RATE_LIMITED,
+                "OPENROUTER_API_KEY is not configured.",
+                status_code=503,
+            )
+        payload: dict[str, Any] = {
+            "model": req.model_id,
+            "messages": req.messages,
+            "temperature": req.temperature,
+            "max_tokens": req.max_tokens,
+        }
+        t0 = time.perf_counter()
+        try:
+            data = await self._post_chat(payload)
+        except ProviderTransientError as exc:
+            raise NeuroRouteError(
+                ErrorCode.RATE_LIMITED,
+                f"OpenRouter transient failure after retries: {exc}",
+                status_code=503,
+            ) from exc
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return self._parse_response(req, data, elapsed_ms)
 
     async def stream_generate(self, req: GenerationRequest) -> AsyncIterator[str]:
         """Stream chat completion content deltas (never yielding separate reasoning fields)."""

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import os
+import random
 from typing import Any
 
 from neuroroute.core.config import AppConfig, ModelTierConfig
@@ -18,6 +21,7 @@ from neuroroute.providers.base import (
     LLMProvider,
     PaidSpendGuard,
     ProviderCallLedger,
+    ProviderTransientError,
 )
 from neuroroute.providers.cache import ResponseCache
 from neuroroute.providers.gemini import GeminiProvider
@@ -145,15 +149,18 @@ class ProviderRegistry:
             if provider is None:
                 continue
 
-            # Paid-spend guard BEFORE cache/dispatch for live models
-            reserved_usd = await self.spend_guard.check_and_reserve(
+            # Paid-spend guard check before cache lookup (never serves blocked live tiers)
+            reserved_pre = await self.spend_guard.check_and_reserve(
                 cand.provider, cand.model_id, cand.billing
             )
+            await self.spend_guard.reconcile(reserved_pre, 0.0)
 
             params: dict[str, Any] = {
                 "temperature": req.temperature,
                 "max_tokens": req.max_tokens,
             }
+            if req.image_b64 is not None:
+                params["image_sha256"] = hashlib.sha256(req.image_b64.encode("utf-8")).hexdigest()
             if req.scenario_context is not None:
                 params["scenario_context"] = req.scenario_context.model_dump()
             cached, lookup_ms = self.cache.get(
@@ -164,7 +171,6 @@ class ProviderRegistry:
                 namespace=req.cache_namespace,
             )
             if cached is not None:
-                await self.spend_guard.reconcile(reserved_usd, 0.0)
                 return GenerationResult(
                     text=cached["text"],
                     tokens_in=cached["tokens_in"],
@@ -182,12 +188,7 @@ class ProviderRegistry:
 
             breaker = self._get_breaker(f"{cand.provider}:{cand.model_id}")
             if breaker.is_open():
-                await self.spend_guard.reconcile(reserved_usd, 0.0)
                 continue
-
-            await self.ledger.reserve_call(cand.provider, is_fallback=is_fallback)
-            limiter = self._get_limiter(f"{cand.provider}:{cand.model_id}", cand.rate_limits.rpm)
-            await limiter.acquire()
 
             cand_req = req.model_copy(
                 update={
@@ -197,39 +198,76 @@ class ProviderRegistry:
                     "billing": cand.billing,
                 }
             )
-            try:
-                res = await provider.generate(cand_req)
-                breaker.record_success()
-                await self.ledger.record_tokens(cand.provider, res.tokens_in, res.tokens_out)
-                actual_usd = res.actual_provider_cost.amount if res.actual_provider_cost else 0.0
-                await self.spend_guard.reconcile(reserved_usd, actual_usd)
+            limiter = self._get_limiter(f"{cand.provider}:{cand.model_id}", cand.rate_limits.rpm)
+            max_attempts = 1 if cand.provider == "mock" else 3
+            gen_once = getattr(provider, "generate_once", None)
 
-                cost_units = CostMeter.llm_cost_units(res.tokens_in, res.tokens_out, cand)
-                self.cache.put(
-                    cand.provider,
-                    cand.model_id,
-                    req.messages,
-                    params,
-                    req.cache_namespace,
-                    resolved_model_family=res.resolved_model_family,
-                    billing=res.billing,
-                    text=res.text,
-                    tokens_in=res.tokens_in,
-                    tokens_out=res.tokens_out,
-                    original_inference_latency_ms=res.original_inference_latency_ms,
-                    cost_units=cost_units,
+            for attempt in range(max_attempts):
+                is_retry = attempt > 0
+                reserved_usd = await self.spend_guard.check_and_reserve(
+                    cand.provider, cand.model_id, cand.billing
                 )
-                return res
-            except NeuroRouteError as exc:
-                await self.spend_guard.reconcile(reserved_usd, 0.0)
-                if exc.code == ErrorCode.PAID_PROVIDER_BLOCKED:
+                try:
+                    await self.ledger.reserve_call(
+                        cand.provider, is_retry=is_retry, is_fallback=is_fallback
+                    )
+                except Exception:
+                    await self.spend_guard.reconcile(reserved_usd, 0.0)
                     raise
-                breaker.record_failure()
-                last_err = exc
-            except Exception as exc:
-                await self.spend_guard.reconcile(reserved_usd, 0.0)
-                breaker.record_failure()
-                last_err = exc
+
+                await limiter.acquire()
+                try:
+                    if callable(gen_once):
+                        res = await gen_once(cand_req)
+                    else:
+                        res = await provider.generate(cand_req)
+                    breaker.record_success()
+                    await self.ledger.record_tokens(cand.provider, res.tokens_in, res.tokens_out)
+                    actual_usd = (
+                        res.actual_provider_cost.amount if res.actual_provider_cost else 0.0
+                    )
+                    await self.spend_guard.reconcile(reserved_usd, actual_usd)
+
+                    cost_units = CostMeter.llm_cost_units(res.tokens_in, res.tokens_out, cand)
+                    self.cache.put(
+                        cand.provider,
+                        cand.model_id,
+                        req.messages,
+                        params,
+                        req.cache_namespace,
+                        resolved_model_family=res.resolved_model_family,
+                        billing=res.billing,
+                        text=res.text,
+                        tokens_in=res.tokens_in,
+                        tokens_out=res.tokens_out,
+                        original_inference_latency_ms=res.original_inference_latency_ms,
+                        cost_units=cost_units,
+                    )
+                    return res
+                except ProviderTransientError as exc:
+                    await self.spend_guard.reconcile(reserved_usd, 0.0)
+                    last_err = NeuroRouteError(
+                        ErrorCode.RATE_LIMITED,
+                        f"{cand.provider} transient failure: {exc}",
+                        status_code=503,
+                    )
+                    if attempt + 1 < max_attempts:
+                        backoff = min(4.0, 0.2 * (2**attempt)) + random.uniform(0.0, 0.1)
+                        await asyncio.sleep(backoff)
+                        continue
+                    breaker.record_failure()
+                except NeuroRouteError as exc:
+                    await self.spend_guard.reconcile(reserved_usd, 0.0)
+                    if exc.code in (ErrorCode.PAID_PROVIDER_BLOCKED, ErrorCode.BUDGET_EXHAUSTED):
+                        raise
+                    breaker.record_failure()
+                    last_err = exc
+                    break
+                except Exception as exc:
+                    await self.spend_guard.reconcile(reserved_usd, 0.0)
+                    breaker.record_failure()
+                    last_err = exc
+                    break
 
         if isinstance(last_err, NeuroRouteError):
             raise last_err
@@ -331,9 +369,29 @@ class ProviderRegistry:
             )
 
         # Check whether an independent verifier family is currently available
-        l_cfg = self.resolve_tier_config("L")
-        v_cfg = self.resolve_tier_config("V")
-        independent_verifier = l_cfg.family != v_cfg.family
+        if self.config.provider_mode == "mock":
+            l_cfg = self.resolve_tier_config("L")
+            v_cfg = self.resolve_tier_config("V")
+            independent_verifier = l_cfg.family != v_cfg.family
+        else:
+            live_l = self.config.models.tiers.get("L")
+            live_v = self.config.models.tiers.get("V")
+            if (
+                live_l is not None
+                and live_v is not None
+                and self._provider_has_key(live_l.provider)
+                and self._provider_has_key(live_v.provider)
+                and live_l.family != live_v.family
+            ):
+                if query_live:
+                    independent_verifier = (
+                        live_l.model_id in account_models.get(live_l.provider, [])
+                        and live_v.model_id in account_models.get(live_v.provider, [])
+                    )
+                else:
+                    independent_verifier = True
+            else:
+                independent_verifier = False
 
         return {
             "provider_mode": self.config.provider_mode,

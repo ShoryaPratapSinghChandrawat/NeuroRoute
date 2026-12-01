@@ -19,6 +19,10 @@ from neuroroute.core.schemas import (
 )
 
 
+class ProviderTransientError(Exception):
+    """Transient 429/5xx/network error eligible for bounded retry."""
+
+
 class GenerationRequest(BaseModel):
     """Normalized request to an LLMProvider."""
 
