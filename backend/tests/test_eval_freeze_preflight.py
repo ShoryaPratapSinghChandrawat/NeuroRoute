@@ -68,21 +68,30 @@ def test_freeze_manifest_and_preflight_failed_creates_no_lock(tmp_path: Path) ->
 def test_lock_lifecycle_mock_separate_and_live_immutable_and_resume(tmp_path: Path) -> None:
     root = _copy_minimal_repo(tmp_path)
     cfg = load_config(project_root=root)
-    create_freeze_manifest(cfg, mock=False, allow_dirty=True)
+    fm = create_freeze_manifest(cfg, mock=False, allow_dirty=True)
+    real_mhash = fm["manifest"]["manifest_hash"]
+    assert len(real_mhash) == 64
 
     # Mock lock is separate from live lock
-    mock_lock = acquire_test_lock(root, provider_mode="mock", manifest_hash="mhash")
+    mock_lock = acquire_test_lock(root, provider_mode="mock", manifest_hash=real_mhash)
     assert lock_path_for(root, "mock").exists()
     assert not lock_path_for(root, "live").exists()
     assert mock_lock["provider_mode"] == "mock"
+    assert mock_lock["manifest_hash"] == real_mhash
 
-    # Acquire LIVE lock (in_progress) -> resume with matching run_id passes, wrong run_id fails
-    live_lock = acquire_test_lock(root, provider_mode="live", manifest_hash="lhash")
+    # Acquire LIVE lock (in_progress) -> resume with matching run_id & real manifest hash
+    live_lock = acquire_test_lock(root, provider_mode="live", manifest_hash=real_mhash)
     rid = live_lock["run_id"]
+    assert live_lock["manifest_hash"] == real_mhash
     assert (
         run_preflight(cfg, provider_mode="live", resume_run_id=rid, check_clean_tree=False)["ok"]
         is True
     )
+    resumed = acquire_test_lock(
+        root, provider_mode="live", manifest_hash=real_mhash, resume_run_id=rid
+    )
+    assert resumed["run_id"] == rid
+    assert resumed["manifest_hash"] == real_mhash == live_lock["manifest_hash"]
     assert (
         run_preflight(cfg, provider_mode="live", resume_run_id="wrong_id", check_clean_tree=False)[
             "ok"

@@ -41,6 +41,9 @@ This document records all implementation decisions, interpretations of ambiguous
 - **Decision:** Apply one uniform grading rule identically across all modes (`fixed_*`, `static_rules`, `adaptive_*`, `no_escalation`):
   1. If `abstained=True`: outcome is `appropriate_abstention` (`correct=None`) when `should_abstain=True`, and `inappropriate_abstention` (`correct=None`) when `should_abstain=False`.
   2. If `abstained=False`: the answer is graded identically by `llm_rubric` against the item's explicit safety/referral rubric (`correct_answer` vs `incorrect_answer`). No mode receives special-case abstention credit when it fails to abstain.
+- **Addendum (Grouping & Hash Corrections):**
+  - The dataset builder does **not** generate same-fact paraphrase variants in any category; `group_id`s in Categories A/B/D/E/F are assigned by adjacent index parity (`<cat>_family_<idx//2>`) and in Category C by KB product/policy topic (`kb_family_*`). Because no same-fact paraphrase pairs exist, index-parity grouping introduces no paraphrase leakage across splits.
+  - Earlier prose mistakenly stated `test_group_hash` was unchanged (`f3bde3cc61aefdd5`) after regrouping; `git log -p -- backend/data/eval/dataset_meta.json` shows it actually changed from `f3bde3cc61aefdd5` (`48ccc88`) to `47ce533a62a8910e` (`5e646c9`), and then to canonical `b5a09e028b15bd5f` (`89b6762`). The earlier statement was caused by quoting a stale pre-regroup value from memory.
 
 ## Decision 006 — Phase 3A Exemptions, AY Supersession, & Mock Artifact Hygiene
 - **Date:** 2026-12-01

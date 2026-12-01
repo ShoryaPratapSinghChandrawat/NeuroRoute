@@ -2,12 +2,13 @@
 
 > **MOCK SOFTWARE VERIFICATION ONLY — NOT EVIDENCE OF REAL MODEL PERFORMANCE**
 
-**Section 8 Targets Assessment (vs `fixed_max` / B4):** SECTION 8 TARGETS MISSED on MOCK validation: adaptive_cold beh_acc=0.594 vs fixed_large=0.594 (delta=+0.000), mean_cost=0.580 vs fixed_large=0.481 (savings=-20.66% vs fixed_large, +21.91% vs fixed_max).
+*Provenance: generated from a `mock` validation run (`split=val`, `n=32`). Routing Efficiency = `behavioural_accuracy / mean_cost_units`.*
 
-- **Section 8 Target 1 (Accuracy vs B4 `fixed_max`):** within 1 percentage point of `fixed_max` — **MISSED** on MOCK validation.
-- **Section 8 Target 2 (Cost savings vs B4 `fixed_max`):** >= 40% cost reduction vs `fixed_max` — **MISSED** on MOCK validation.
-- **Section 8 Target 3 (Latency reduction vs B4 `fixed_max`):** >= 30% mean cache-neutral latency reduction vs `fixed_max` — **MISSED** on MOCK validation.
-- **Savings summary (`adaptive_cold`):** vs `fixed_large` = `-20.66%`, vs `fixed_max` = `+21.91%`.
+**Section 8 Targets Assessment (vs `fixed_max` / B4):** vs `fixed_max` (B4): Target 1 (within 2pp acc)=MISSED (-9.37pp), Target 2 (>=40% cost savings)=MISSED (+21.91%), Target 3 (>=30% latency savings)=MISSED (+27.96%).
+
+- **Section 8 Target 1 (Accuracy vs B4 `fixed_max`, SPEC Section 8):** within 2 percentage points of `fixed_max` — measured `0.594` vs `0.688` (`-9.37pp`) → **MISSED**.
+- **Section 8 Target 2 (Cost savings vs B4 `fixed_max`):** >= 40% cost reduction vs `fixed_max` — measured `+21.91%` (vs `fixed_large`: `-20.66%`) → **MISSED**.
+- **Section 8 Target 3 (Latency reduction vs B4 `fixed_max`):** >= 30% mean cache-neutral latency reduction vs `fixed_max` — measured `1475.8ms` vs `2048.7ms` (`+27.96%`) → **MISSED**.
 
 ## Main Comparison Table (Cache-Neutral Latency vs Wall-Clock Reported Separately)
 

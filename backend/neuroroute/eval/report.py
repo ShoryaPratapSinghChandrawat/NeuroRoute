@@ -285,17 +285,35 @@ def generate_report(
     )
 
     # Build results/tables.md
+    ac_m = mode_metrics.get("adaptive_cold", {})
+    fm_m = mode_metrics.get("fixed_max", {})
+    fm_acc = (fm_m.get("behavioural_accuracy") or {}).get("value") or 0.0
+    acc_delta_pp = (ac_acc - fm_acc) * 100.0
+    t1_pass = acc_delta_pp >= -2.0
+    cost_sav_fm = savings.get("vs_fixed_max_pct", 0.0)
+    t2_pass = cost_sav_fm >= 40.0
+    ac_lat = float(ac_m.get("mean_cache_neutral_latency_ms") or 0.0)
+    fm_lat = float(fm_m.get("mean_cache_neutral_latency_ms") or 0.0)
+    lat_sav_fm = ((fm_lat - ac_lat) / fm_lat * 100.0) if fm_lat > 0 else 0.0
+    t3_pass = lat_sav_fm >= 30.0
+    targets_headline = (
+        f"vs `fixed_max` (B4): Target 1 (within 2pp acc)={'PASS' if t1_pass else 'MISSED'} "
+        f"({acc_delta_pp:+.2f}pp), Target 2 (>=40% cost savings)={'PASS' if t2_pass else 'MISSED'} "
+        f"({cost_sav_fm:+.2f}%), Target 3 (>=30% latency savings)={'PASS' if t3_pass else 'MISSED'} "
+        f"({lat_sav_fm:+.2f}%)."
+    )
     lines = [
         f"# NeuroRoute Evaluation Report — **{banner}**",
         "",
         f"> **{summary['banner']}**",
         "",
-        f"**Section 8 Targets Assessment (vs `fixed_max` / B4):** {targets_status}",
+        f"*Provenance: generated from a `{provider_mode}` validation run (`split={split}`, `n={ac_m.get('n_completed', 0)}`). Routing Efficiency = `behavioural_accuracy / mean_cost_units`.*",
         "",
-        "- **Section 8 Target 1 (Accuracy vs B4 `fixed_max`):** within 1 percentage point of `fixed_max` — **MISSED** on MOCK validation.",
-        "- **Section 8 Target 2 (Cost savings vs B4 `fixed_max`):** >= 40% cost reduction vs `fixed_max` — **MISSED** on MOCK validation.",
-        "- **Section 8 Target 3 (Latency reduction vs B4 `fixed_max`):** >= 30% mean cache-neutral latency reduction vs `fixed_max` — **MISSED** on MOCK validation.",
-        f"- **Savings summary (`adaptive_cold`):** vs `fixed_large` = `{savings.get('vs_fixed_large_pct', 0.0):+.2f}%`, vs `fixed_max` = `{savings.get('vs_fixed_max_pct', 0.0):+.2f}%`.",
+        f"**Section 8 Targets Assessment (vs `fixed_max` / B4):** {targets_headline}",
+        "",
+        f"- **Section 8 Target 1 (Accuracy vs B4 `fixed_max`, SPEC Section 8):** within 2 percentage points of `fixed_max` — measured `{ac_acc:.3f}` vs `{fm_acc:.3f}` (`{acc_delta_pp:+.2f}pp`) → **{'PASS' if t1_pass else 'MISSED'}**.",
+        f"- **Section 8 Target 2 (Cost savings vs B4 `fixed_max`):** >= 40% cost reduction vs `fixed_max` — measured `{cost_sav_fm:+.2f}%` (vs `fixed_large`: `{savings.get('vs_fixed_large_pct', 0.0):+.2f}%`) → **{'PASS' if t2_pass else 'MISSED'}**.",
+        f"- **Section 8 Target 3 (Latency reduction vs B4 `fixed_max`):** >= 30% mean cache-neutral latency reduction vs `fixed_max` — measured `{ac_lat:.1f}ms` vs `{fm_lat:.1f}ms` (`{lat_sav_fm:+.2f}%`) → **{'PASS' if t3_pass else 'MISSED'}**.",
         "",
         "## Main Comparison Table (Cache-Neutral Latency vs Wall-Clock Reported Separately)",
         "",
