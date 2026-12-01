@@ -23,6 +23,7 @@ from neuroroute.providers.cache import ResponseCache
 from neuroroute.providers.gemini import GeminiProvider
 from neuroroute.providers.groq import GroqProvider
 from neuroroute.providers.mock import MockProvider
+from neuroroute.providers.openrouter import OpenRouterProvider
 from neuroroute.providers.ratelimit import CircuitBreaker, TokenBucketRateLimiter
 
 
@@ -49,6 +50,7 @@ class ProviderRegistry:
         self.providers: dict[str, LLMProvider] = {
             "mock": mock_provider or MockProvider(),
             "groq": GroqProvider(),
+            "openrouter": OpenRouterProvider(),
             "gemini": GeminiProvider(),
         }
         self._limiters: dict[str, TokenBucketRateLimiter] = {}
@@ -69,6 +71,8 @@ class ProviderRegistry:
             return True
         if provider_name == "groq":
             return bool(os.getenv("GROQ_API_KEY", "").strip())
+        if provider_name == "openrouter":
+            return bool(os.getenv("OPENROUTER_API_KEY", "").strip())
         if provider_name == "gemini":
             return bool(os.getenv("GEMINI_API_KEY", "").strip())
         return False
@@ -240,6 +244,9 @@ class ProviderRegistry:
         provider_status: dict[str, str] = {
             "mock": "active" if self.config.provider_mode == "mock" else "standby",
             "groq": "key_configured" if self._provider_has_key("groq") else "no key configured",
+            "openrouter": (
+                "key_configured" if self._provider_has_key("openrouter") else "no key configured"
+            ),
             "gemini": (
                 "key_configured" if self._provider_has_key("gemini") else "no key configured"
             ),
@@ -248,16 +255,27 @@ class ProviderRegistry:
         models_info: list[dict[str, Any]] = []
         warnings: list[str] = []
         account_models: dict[str, list[str]] = {}
+        account_key_info: dict[str, Any] = {}
 
         if query_live:
-            for prov_name in ("groq", "gemini"):
+            for prov_name in ("groq", "openrouter", "gemini"):
                 if self._provider_has_key(prov_name) and prov_name in self.providers:
-                    try:
-                        account_models[prov_name] = sorted(
-                            await self.providers[prov_name].list_models()
-                        )
-                    except Exception:
-                        account_models[prov_name] = []
+                    prov = self.providers[prov_name]
+                    if prov_name == "openrouter" and isinstance(prov, OpenRouterProvider):
+                        try:
+                            account_key_info["openrouter"] = await prov.get_key_info()
+                        except Exception:
+                            account_key_info["openrouter"] = {"valid": False}
+                        try:
+                            user_mods = await prov.list_user_models()
+                            account_models["openrouter"] = sorted(m["id"] for m in user_mods)
+                        except Exception:
+                            account_models["openrouter"] = []
+                    else:
+                        try:
+                            account_models[prov_name] = sorted(await prov.list_models())
+                        except Exception:
+                            account_models[prov_name] = []
 
         for tier_name, cfg in self.config.models.tiers.items():
             if tier_name == "VIS" and not self.config.policy.features.vision:
@@ -323,6 +341,7 @@ class ProviderRegistry:
             "providers": provider_status,
             "models": models_info,
             "account_models": account_models,
+            "account_key_info": account_key_info,
             "warnings": warnings,
             "independent_verifier_available": independent_verifier,
             "artifact_status": self.config.artifact_status.value,

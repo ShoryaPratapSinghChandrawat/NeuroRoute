@@ -1,0 +1,276 @@
+"""OpenRouterProvider using official OpenAI-compatible API (https://openrouter.ai/api/v1)."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from collections.abc import AsyncIterator
+from typing import Any
+
+import httpx
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential_jitter
+
+from neuroroute.core.schemas import ActualProviderCost, ErrorCode, NeuroRouteError
+from neuroroute.providers.base import GenerationRequest, GenerationResult, LLMProvider
+
+
+class _TransientOpenRouterError(Exception):
+    """Transient 429/5xx error eligible for bounded retry."""
+
+
+def classify_openrouter_pricing(pricing: dict[str, Any] | None) -> str:
+    """Classify OpenRouter model pricing dict into 'free', 'paid', or 'unknown'.
+
+    NOTE: This is informational only and must NEVER auto-set billing: free in models.yaml.
+    """
+    if not isinstance(pricing, dict):
+        return "unknown"
+    prompt_raw = pricing.get("prompt")
+    comp_raw = pricing.get("completion")
+    if prompt_raw is None or comp_raw is None:
+        return "unknown"
+    try:
+        p_val = float(prompt_raw)
+        c_val = float(comp_raw)
+    except (TypeError, ValueError):
+        return "unknown"
+    if p_val < 0 or c_val < 0:
+        return "unknown"
+    if p_val == 0.0 and c_val == 0.0:
+        return "free"
+    return "paid"
+
+
+class OpenRouterProvider(LLMProvider):
+    """OpenRouter OpenAI-compatible chat completions provider."""
+
+    name = "openrouter"
+    supports_vision = True
+    supports_logprobs = False
+    base_url = "https://openrouter.ai/api/v1"
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        timeout_s: float = 30.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.api_key = (
+            api_key if api_key is not None else os.getenv("OPENROUTER_API_KEY", "")
+        ).strip()
+        self.timeout_s = timeout_s
+        self._transport = transport
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.api_key)
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "X-Title": "NeuroRoute",
+        }
+
+    def _client(self) -> httpx.AsyncClient:
+        kwargs: dict[str, Any] = {"timeout": self.timeout_s}
+        if self._transport is not None:
+            kwargs["transport"] = self._transport
+        return httpx.AsyncClient(**kwargs)
+
+    def _raise_for_status(self, resp: httpx.Response) -> None:
+        if resp.status_code == 401:
+            raise NeuroRouteError(
+                ErrorCode.RATE_LIMITED,
+                "OpenRouter authentication failed (401). Check OPENROUTER_API_KEY.",
+                status_code=401,
+            )
+        if resp.status_code == 402:
+            raise NeuroRouteError(
+                ErrorCode.PAID_PROVIDER_BLOCKED,
+                "OpenRouter insufficient credits / payment required (402).",
+                status_code=402,
+            )
+        if resp.status_code == 403:
+            raise NeuroRouteError(
+                ErrorCode.RATE_LIMITED,
+                "OpenRouter access forbidden (403).",
+                status_code=403,
+            )
+        if resp.status_code == 404:
+            raise NeuroRouteError(
+                ErrorCode.RATE_LIMITED,
+                "OpenRouter model or endpoint not found (404).",
+                status_code=404,
+            )
+        if resp.status_code == 429:
+            raise _TransientOpenRouterError("OpenRouter rate limit (429)")
+        if resp.status_code >= 500:
+            raise _TransientOpenRouterError(f"OpenRouter server error ({resp.status_code})")
+        resp.raise_for_status()
+
+    async def list_models(self) -> list[str]:
+        """List global OpenRouter model catalogue (does NOT prove account entitlement)."""
+        if not self.is_configured:
+            return []
+        async with self._client() as client:
+            resp = await client.get(f"{self.base_url}/models", headers=self._headers())
+            self._raise_for_status(resp)
+            data = resp.json()
+        return [m["id"] for m in data.get("data", []) if isinstance(m, dict) and "id" in m]
+
+    async def list_user_models(self) -> list[dict[str, Any]]:
+        """List models available after account preferences/guardrails (GET /models/user)."""
+        if not self.is_configured:
+            return []
+        async with self._client() as client:
+            resp = await client.get(f"{self.base_url}/models/user", headers=self._headers())
+            self._raise_for_status(resp)
+            data = resp.json()
+        out: list[dict[str, Any]] = []
+        for m in data.get("data", []):
+            if not isinstance(m, dict) or "id" not in m:
+                continue
+            pricing = m.get("pricing") if isinstance(m.get("pricing"), dict) else None
+            out.append(
+                {
+                    "id": m["id"],
+                    "pricing": pricing,
+                    "pricing_class": classify_openrouter_pricing(pricing),
+                }
+            )
+        return out
+
+    async def get_key_info(self) -> dict[str, Any]:
+        """Inspect API key validity, usage, and remaining limits (GET /key). Never returns key."""
+        if not self.is_configured:
+            return {"valid": False, "reason": "OPENROUTER_API_KEY not configured"}
+        try:
+            async with self._client() as client:
+                resp = await client.get(f"{self.base_url}/key", headers=self._headers())
+                if resp.status_code == 401:
+                    return {"valid": False, "reason": "invalid_api_key"}
+                self._raise_for_status(resp)
+                payload = resp.json().get("data", {})
+            return {
+                "valid": True,
+                "usage": payload.get("usage"),
+                "limit": payload.get("limit"),
+                "limit_remaining": payload.get("limit_remaining"),
+                "is_free_tier": payload.get("is_free_tier"),
+            }
+        except NeuroRouteError as exc:
+            return {"valid": False, "reason": exc.message}
+
+    @retry(
+        retry=retry_if_exception_type(_TransientOpenRouterError),
+        stop=stop_after_attempt(3),
+        wait=wait_exponential_jitter(initial=0.2, max=4.0),
+        reraise=True,
+    )
+    async def _post_chat(self, payload: dict[str, Any]) -> dict[str, Any]:
+        async with self._client() as client:
+            resp = await client.post(
+                f"{self.base_url}/chat/completions",
+                headers=self._headers(),
+                json=payload,
+            )
+        self._raise_for_status(resp)
+        return resp.json()
+
+    async def generate(self, req: GenerationRequest) -> GenerationResult:
+        if not self.is_configured:
+            raise NeuroRouteError(
+                ErrorCode.RATE_LIMITED,
+                "OPENROUTER_API_KEY is not configured.",
+                status_code=503,
+            )
+        payload: dict[str, Any] = {
+            "model": req.model_id,
+            "messages": req.messages,
+            "temperature": req.temperature,
+            "max_tokens": req.max_tokens,
+        }
+        t0 = time.perf_counter()
+        try:
+            data = await self._post_chat(payload)
+        except _TransientOpenRouterError as exc:
+            raise NeuroRouteError(
+                ErrorCode.RATE_LIMITED,
+                f"OpenRouter transient failure after retries: {exc}",
+                status_code=503,
+            ) from exc
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        choice = (data.get("choices") or [{}])[0]
+        msg = choice.get("message") or {}
+        # Never expose separate reasoning field in user-facing answer
+        text = msg.get("content") or ""
+        usage = data.get("usage") or {}
+        tokens_in = int(usage.get("prompt_tokens", 0) or 0)
+        comp_tokens = int(usage.get("completion_tokens", 0) or 0)
+        comp_details = usage.get("completion_tokens_details") or {}
+        reasoning_tokens = int(comp_details.get("reasoning_tokens", 0) or 0)
+        # Ensure reasoning tokens are included in tokens_out accounting
+        tokens_out = max(comp_tokens, reasoning_tokens)
+        resolved_model = data.get("model") or req.model_id
+
+        actual_cost: ActualProviderCost | None = None
+        if usage.get("cost") is not None:
+            try:
+                actual_cost = ActualProviderCost(amount=float(usage["cost"]), currency="USD")
+            except (TypeError, ValueError):
+                actual_cost = None
+
+        return GenerationResult(
+            text=text,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+            latency_ms=elapsed_ms,
+            original_inference_latency_ms=elapsed_ms,
+            cache_lookup_latency_ms=0.0,
+            cache_hit=False,
+            raw=data,
+            provider="openrouter",
+            resolved_model_id=resolved_model,
+            resolved_model_family=req.family,
+            billing=req.billing,
+            actual_provider_cost=actual_cost,
+            model_revision=data.get("system_fingerprint"),
+        )
+
+    async def stream_generate(self, req: GenerationRequest) -> AsyncIterator[str]:
+        """Stream chat completion content deltas (never yielding separate reasoning fields)."""
+        if not self.is_configured:
+            raise NeuroRouteError(
+                ErrorCode.RATE_LIMITED,
+                "OPENROUTER_API_KEY is not configured.",
+                status_code=503,
+            )
+        payload: dict[str, Any] = {
+            "model": req.model_id,
+            "messages": req.messages,
+            "temperature": req.temperature,
+            "max_tokens": req.max_tokens,
+            "stream": True,
+        }
+        async with self._client() as client:
+            async with client.stream(
+                "POST",
+                f"{self.base_url}/chat/completions",
+                headers=self._headers(),
+                json=payload,
+            ) as resp:
+                self._raise_for_status(resp)
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    raw = line[len("data:") :].strip()
+                    if not raw or raw == "[DONE]":
+                        continue
+                    chunk = json.loads(raw)
+                    delta = ((chunk.get("choices") or [{}])[0]).get("delta") or {}
+                    content = delta.get("content")
+                    if content:
+                        yield content

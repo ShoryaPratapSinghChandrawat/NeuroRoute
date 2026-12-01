@@ -90,6 +90,26 @@ def build_smoke_plan(config: AppConfig, *, max_live_calls: int | None = None) ->
     }
 
 
+_PROVIDER_ENV_VARS: dict[str, str] = {
+    "groq": "GROQ_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+}
+
+
+def required_live_providers(config: AppConfig) -> list[str]:
+    """Return sorted unique live providers referenced by active tiers in models.yaml."""
+    provs: set[str] = set()
+    for t, c in config.models.tiers.items():
+        if t == "ASR" and not config.policy.features.asr:
+            continue
+        if t == "VIS" and not config.policy.features.vision:
+            continue
+        if c.provider != "mock":
+            provs.add(c.provider)
+    return sorted(provs)
+
+
 async def run_smoke_test(
     config: AppConfig,
     registry: ProviderRegistry,
@@ -98,20 +118,26 @@ async def run_smoke_test(
     dry_run: bool = False,
     max_live_calls: int | None = None,
 ) -> dict[str, Any]:
-    """Run the extended LIVE smoke test with fail-before-generation model-list guard."""
+    """Run the extended LIVE smoke test with provider-aware credential & model-list guards."""
     if dry_run:
         return build_smoke_plan(config, max_live_calls=max_live_calls)
 
-    has_groq = bool(os.getenv("GROQ_API_KEY"))
-    has_gemini = bool(os.getenv("GEMINI_API_KEY"))
-    if not (has_groq and has_gemini):
+    req_provs = required_live_providers(config)
+    missing_envs = [
+        _PROVIDER_ENV_VARS.get(p, f"{p.upper()}_API_KEY")
+        for p in req_provs
+        if not os.getenv(_PROVIDER_ENV_VARS.get(p, f"{p.upper()}_API_KEY"), "").strip()
+    ]
+    if missing_envs:
+        parts = []
+        for p in req_provs:
+            env_name = _PROVIDER_ENV_VARS.get(p, f"{p.upper()}_API_KEY")
+            parts.append(f"{env_name}={'missing' if env_name in missing_envs else 'set'}")
+        status_str = ", ".join(parts)
         return {
             "status": "NOT_RUN",
-            "reason": (
-                "missing live credentials "
-                f"(GROQ_API_KEY={'set' if has_groq else 'missing'}, "
-                f"GEMINI_API_KEY={'set' if has_gemini else 'missing'})"
-            ),
+            "required_providers": req_provs,
+            "reason": f"missing live credentials ({status_str})",
         }
 
     # Fail before generation if any configured model_id is not in the account's returned list
