@@ -327,9 +327,11 @@ async def run_mode_evaluation(
     incomplete = 0
 
     def _flush_rows() -> None:
+        from neuroroute.eval.preflight import atomic_write_text
+
         all_rows = rows + incomplete_rows
         if all_rows:
-            out_path.write_text("\n".join(json.dumps(r) for r in all_rows) + "\n", encoding="utf-8")
+            atomic_write_text(out_path, "\n".join(json.dumps(r) for r in all_rows) + "\n")
 
     try:
         for it in items:
@@ -654,6 +656,52 @@ async def run_full_validation_eval(
     }
 
 
+def verify_final_report_artifacts(
+    results_dir: Path,
+    test_items: list[EvalItem],
+    mode_results: dict[str, Any],
+    *,
+    provider_mode: ProviderMode,
+    charts: list[str],
+) -> None:
+    """Verify report JSON, tables markdown, charts, and mode JSONL files before lock completion."""
+    summary_path = results_dir / "summary.json"
+    tables_path = results_dir / "tables.md"
+    if not summary_path.is_file() or summary_path.stat().st_size == 0:
+        raise RuntimeError(f"Final report artifact verification failed: missing {summary_path}")
+    if not tables_path.is_file() or not tables_path.read_text(encoding="utf-8").strip():
+        raise RuntimeError(f"Final report artifact verification failed: missing {tables_path}")
+
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    if not isinstance(summary, dict) or summary.get("split") != "test":
+        raise RuntimeError("Final report summary.json must be a dict with split='test'.")
+    if summary.get("provider_mode") != provider_mode:
+        raise RuntimeError("Final report summary.json provider_mode mismatch.")
+    if len(charts) < 8:
+        raise RuntimeError(f"Expected 8 generated charts, got {len(charts)}.")
+    for ch in charts:
+        cp = Path(ch)
+        if not cp.is_file() or cp.stat().st_size == 0:
+            raise RuntimeError(f"Final report chart missing or empty: {cp}")
+
+    expected_ids = {it.id for it in test_items}
+    for mode, m_res in mode_results.items():
+        if m_res.get("status") != "COMPLETED":
+            continue
+        p = results_dir / f"runs_{mode}.{provider_mode}.jsonl"
+        if not p.is_file():
+            raise RuntimeError(f"Missing mode JSONL artifact: {p}")
+        lines = [ln.strip() for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        seen: list[str] = []
+        for ln in lines:
+            rec = json.loads(ln)
+            if rec.get("completed") is not True:
+                raise RuntimeError(f"Incomplete record in completed mode {mode}: {rec.get('id')}")
+            seen.append(str(rec.get("id") or ""))
+        if len(seen) != len(set(seen)) or set(seen) != expected_ids:
+            raise RuntimeError(f"Mode {mode} completed record IDs mismatch or contain duplicates.")
+
+
 async def run_final_test_eval(
     config: AppConfig,
     registry: ProviderRegistry,
@@ -668,14 +716,16 @@ async def run_final_test_eval(
     modes: list[str] | None = None,
     results_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Dedicated SPEC 12Z / NR-CODEX-001 final-test evaluation lifecycle.
+    """Dedicated SPEC 12Z / F1 final-test evaluation lifecycle with OS exclusive guard.
 
     NEVER calls calibrate_retrieval, tune_policy_on_validation, run_oracle,
     or run_full_validation_eval. Only operates on split='test'.
     """
     from neuroroute.eval.preflight import (
+        ExclusiveProcessGuard,
         acquire_test_lock,
         complete_test_lock,
+        guard_path_for,
         lock_path_for,
         run_preflight,
         validate_and_plan_resume_final,
@@ -700,7 +750,7 @@ async def run_final_test_eval(
             "charts": [],
         }
 
-    test_items = load_dataset(config.project_root, split="test")
+    test_items = load_dataset(config.project_root, split="test", allow_build=False)
     selected_modes = list(modes or CORE_MODES)
     trusted_router_path = (
         config.project_root / "backend" / "data" / "models" / "trusted" / "router.joblib"
@@ -723,101 +773,132 @@ async def run_final_test_eval(
             "preflight": pf,
         }
 
-    manifest_hash = str(pf.get("manifest_hash") or "")
-    target_results_dir = (
-        results_dir
-        if results_dir is not None
-        else (config.project_root / "results" / f"final_{provider_mode}")
-    )
-    target_results_dir.mkdir(parents=True, exist_ok=True)
-
-    lock = acquire_test_lock(
-        config.project_root,
-        provider_mode=provider_mode,
-        manifest_hash=manifest_hash,
-        resume_run_id=resume_run_id,
-    )
-    if max_live_calls is not None:
-        registry.ledger = ProviderCallLedger(max_calls=max_live_calls)
-
-    mode_results: dict[str, Any] = {}
-    candidate_ids = [it.id for it in test_items]
-    total_calls_used = 0
-    lock_path = lock_path_for(config.project_root, provider_mode)
-
-    for m in active_modes:
-        existing_path = target_results_dir / f"runs_{m}.{provider_mode}.jsonl"
-        resume_rows: list[dict[str, Any]] | None = None
-        if resume_run_id is not None:
-            plan = validate_and_plan_resume_final(
-                lock_path=lock_path,
-                manifest_hash=manifest_hash,
-                resume_run_id=resume_run_id,
-                existing_records_path=existing_path if existing_path.exists() else None,
-                candidate_ids=candidate_ids,
-                preflight_ok=True,
-                is_final=True,
-            )
-            completed_id_set = set(plan["completed_ids"])
-            if existing_path.exists() and completed_id_set:
-                loaded_by_id: dict[str, dict[str, Any]] = {}
-                for raw_ln in existing_path.read_text(encoding="utf-8").splitlines():
-                    ln = raw_ln.strip()
-                    if not ln:
-                        continue
-                    rec = json.loads(ln)
-                    rid = str(rec.get("id") or rec.get("item_id") or "")
-                    if rid in completed_id_set and rec.get("completed") is not False:
-                        loaded_by_id[rid] = rec
-                resume_rows = [loaded_by_id[cid] for cid in candidate_ids if cid in loaded_by_id]
-
-        remaining_calls = (
-            max(0, max_live_calls - total_calls_used) if max_live_calls is not None else None
-        )
-        m_res = await run_mode_evaluation(
-            m,
-            test_items,
+    guard_path = guard_path_for(config.project_root, provider_mode)
+    with ExclusiveProcessGuard(guard_path):
+        # Revalidate preflight inside the exclusive guard to eliminate check-then-act races
+        pf = run_preflight(
             config,
-            registry,
-            retriever,
             provider_mode=provider_mode,
-            split="test",
-            max_live_calls=remaining_calls,
-            results_dir=target_results_dir,
-            resume_completed_rows=resume_rows,
+            max_live_calls=max_live_calls,
+            require_complete=require_complete,
+            resume_run_id=resume_run_id,
+            check_clean_tree=check_clean_tree,
         )
-        total_calls_used += int(m_res.get("calls_used", 0))
-        mode_results[m] = m_res
+        if not pf["ok"]:
+            return {
+                "split": "test",
+                "provider_mode": provider_mode,
+                "status": "PREFLIGHT_FAILED",
+                "preflight": pf,
+                "modes": {},
+                "charts": [],
+            }
 
-    if not include_trained and "adaptive_trained" not in mode_results:
-        mode_results["adaptive_trained"] = {
-            "mode": "adaptive_trained",
-            "status": "SKIPPED",
-            "reason": "no trusted trained artifact (optional SHOULD learner deferred)",
-            "completed": 0,
-            "incomplete": 0,
-            "calls_used": 0,
-            "rows": [],
-        }
+        manifest_hash = str(pf.get("manifest_hash") or "")
+        target_results_dir = (
+            results_dir
+            if results_dir is not None
+            else (config.project_root / "results" / f"final_{provider_mode}")
+        )
+        target_results_dir.mkdir(parents=True, exist_ok=True)
 
-    all_complete = all(
-        r.get("status") in ("COMPLETED", "SKIPPED") and int(r.get("incomplete", 0)) == 0
-        for r in mode_results.values()
-    )
-    if all_complete:
-        lock = complete_test_lock(config.project_root, provider_mode=provider_mode)
-        rep = generate_report(
+        lock = acquire_test_lock(
             config.project_root,
             provider_mode=provider_mode,
-            split="test",
-            results_dir=target_results_dir,
+            manifest_hash=manifest_hash,
+            resume_run_id=resume_run_id,
         )
-        charts = rep["charts"]
-        overall_status = "COMPLETED"
-    else:
-        lock = json.loads(lock_path.read_text(encoding="utf-8"))
-        charts = []
-        overall_status = "PARTIAL"
+        if max_live_calls is not None:
+            registry.ledger = ProviderCallLedger(max_calls=max_live_calls)
+
+        mode_results: dict[str, Any] = {}
+        candidate_ids = [it.id for it in test_items]
+        total_calls_used = 0
+        lock_path = lock_path_for(config.project_root, provider_mode)
+
+        for m in active_modes:
+            existing_path = target_results_dir / f"runs_{m}.{provider_mode}.jsonl"
+            resume_rows: list[dict[str, Any]] | None = None
+            if resume_run_id is not None:
+                plan = validate_and_plan_resume_final(
+                    lock_path=lock_path,
+                    manifest_hash=manifest_hash,
+                    resume_run_id=resume_run_id,
+                    existing_records_path=existing_path if existing_path.exists() else None,
+                    candidate_ids=candidate_ids,
+                    preflight_ok=True,
+                    is_final=True,
+                )
+                completed_id_set = set(plan["completed_ids"])
+                if existing_path.exists() and completed_id_set:
+                    loaded_by_id: dict[str, dict[str, Any]] = {}
+                    for raw_ln in existing_path.read_text(encoding="utf-8").splitlines():
+                        ln = raw_ln.strip()
+                        if not ln:
+                            continue
+                        rec = json.loads(ln)
+                        rid = str(rec.get("id") or rec.get("item_id") or "")
+                        if rid in completed_id_set and rec.get("completed") is not False:
+                            loaded_by_id[rid] = rec
+                    resume_rows = [
+                        loaded_by_id[cid] for cid in candidate_ids if cid in loaded_by_id
+                    ]
+
+            remaining_calls = (
+                max(0, max_live_calls - total_calls_used) if max_live_calls is not None else None
+            )
+            m_res = await run_mode_evaluation(
+                m,
+                test_items,
+                config,
+                registry,
+                retriever,
+                provider_mode=provider_mode,
+                split="test",
+                max_live_calls=remaining_calls,
+                results_dir=target_results_dir,
+                resume_completed_rows=resume_rows,
+            )
+            total_calls_used += int(m_res.get("calls_used", 0))
+            mode_results[m] = m_res
+
+        if not include_trained and "adaptive_trained" not in mode_results:
+            mode_results["adaptive_trained"] = {
+                "mode": "adaptive_trained",
+                "status": "SKIPPED",
+                "reason": "no trusted trained artifact (optional SHOULD learner deferred)",
+                "completed": 0,
+                "incomplete": 0,
+                "calls_used": 0,
+                "rows": [],
+            }
+
+        all_complete = all(
+            r.get("status") in ("COMPLETED", "SKIPPED") and int(r.get("incomplete", 0)) == 0
+            for r in mode_results.values()
+        )
+        if all_complete:
+            # Generate and verify ALL final report artifacts BEFORE completing the final lock
+            rep = generate_report(
+                config.project_root,
+                provider_mode=provider_mode,
+                split="test",
+                results_dir=target_results_dir,
+            )
+            charts = rep["charts"]
+            verify_final_report_artifacts(
+                target_results_dir,
+                test_items,
+                mode_results,
+                provider_mode=provider_mode,
+                charts=charts,
+            )
+            lock = complete_test_lock(config.project_root, provider_mode=provider_mode)
+            overall_status = "COMPLETED"
+        else:
+            lock = json.loads(lock_path.read_text(encoding="utf-8"))
+            charts = []
+            overall_status = "PARTIAL"
 
     return {
         "split": "test",

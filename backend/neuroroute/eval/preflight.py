@@ -5,8 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
+import tempfile
+import threading
 import uuid
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -261,6 +265,129 @@ def lock_path_for(project_root: Path, provider_mode: ProviderMode) -> Path:
     return project_root / "results" / fname
 
 
+def guard_path_for(project_root: Path, provider_mode: ProviderMode) -> Path:
+    """Dedicated OS-level interprocess guard file for MOCK vs LIVE final test."""
+    fname = "test_run_lock.mock.guard" if provider_mode == "mock" else "test_run_lock.guard"
+    return project_root / "results" / fname
+
+
+class LockContentionError(RuntimeError):
+    """Raised when an exclusive final-test lock is already held by another process."""
+
+
+_IN_PROC_LOCK_MAP: dict[str, threading.Lock] = {}
+_IN_PROC_LOCK_MUTEX = threading.Lock()
+
+
+def _in_process_lock(key: str) -> threading.Lock:
+    with _IN_PROC_LOCK_MUTEX:
+        if key not in _IN_PROC_LOCK_MAP:
+            _IN_PROC_LOCK_MAP[key] = threading.Lock()
+        return _IN_PROC_LOCK_MAP[key]
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    """Atomically write UTF-8 text to disk via same-directory temp file + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            with suppress(OSError):
+                Path(tmp_path).unlink()
+        raise
+
+
+def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    """Atomically write pretty-printed JSON object with trailing newline."""
+    atomic_write_text(path, json.dumps(data, indent=2) + "\n")
+
+
+class ExclusiveProcessGuard:
+    """Cross-process & intra-process non-blocking OS exclusive file lock (Windows & POSIX)."""
+
+    def __init__(self, guard_path: Path) -> None:
+        self.guard_path = guard_path.resolve()
+        self._thread_lock = _in_process_lock(str(self.guard_path))
+        self._thread_held = False
+        self._fd: int | None = None
+
+    def __enter__(self) -> ExclusiveProcessGuard:
+        if not self._thread_lock.acquire(blocking=False):
+            raise LockContentionError(
+                f"Final evaluation lock already active in this process ({self.guard_path.name})."
+            )
+        self._thread_held = True
+        try:
+            self.guard_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(self.guard_path), os.O_CREAT | os.O_RDWR, 0o666)
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    if os.fstat(fd).st_size == 0:
+                        os.write(fd, b"1")
+                        os.fsync(fd)
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                with suppress(OSError):
+                    os.close(fd)
+                raise LockContentionError(
+                    f"Exclusive final-evaluation lock is held by another process "
+                    f"({self.guard_path.name})."
+                ) from exc
+            self._fd = fd
+            return self
+        except BaseException:
+            if self._thread_held:
+                self._thread_held = False
+                self._thread_lock.release()
+            raise
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        try:
+            if self._fd is not None:
+                fd = self._fd
+                self._fd = None
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        with suppress(OSError):
+                            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        with suppress(OSError):
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    with suppress(OSError):
+                        os.close(fd)
+        finally:
+            if self._thread_held:
+                self._thread_held = False
+                self._thread_lock.release()
+
+
 def manifest_path_for(project_root: Path, provider_mode: ProviderMode) -> Path:
     fname = "freeze_manifest.mock.json" if provider_mode == "mock" else "freeze_manifest.json"
     return project_root / "results" / fname
@@ -415,14 +542,29 @@ def acquire_test_lock(
     manifest_hash: str,
     resume_run_id: str | None = None,
 ) -> dict[str, Any]:
-    """Create or resume a test-run lock (only called AFTER preflight succeeds)."""
+    """Create or resume a test-run lock atomically (only called AFTER preflight succeeds)."""
     l_path = lock_path_for(project_root, provider_mode)
     l_path.parent.mkdir(parents=True, exist_ok=True)
     if l_path.exists():
         existing = json.loads(l_path.read_text(encoding="utf-8"))
         if existing.get("status") == "completed" and provider_mode == "live":
             raise RuntimeError("Completed LIVE final test lock is immutable and cannot be re-run.")
-        if resume_run_id and existing.get("run_id") == resume_run_id:
+        if existing.get("status") == "in_progress":
+            if resume_run_id is None:
+                raise RuntimeError(
+                    f"In-progress lock exists (run_id={existing.get('run_id')}); "
+                    "pass --resume-final."
+                )
+            if existing.get("run_id") != resume_run_id:
+                raise RuntimeError(
+                    f"Resume run_id mismatch: lock has {existing.get('run_id')}, "
+                    f"got {resume_run_id}."
+                )
+            if existing.get("manifest_hash") != manifest_hash:
+                raise RuntimeError(
+                    f"Manifest hash mismatch on lock: lock={existing.get('manifest_hash')}, "
+                    f"current={manifest_hash}."
+                )
             return existing
     lock = {
         "run_id": resume_run_id or f"run_{uuid.uuid4().hex[:10]}",
@@ -432,17 +574,17 @@ def acquire_test_lock(
         "started_at": datetime.now(UTC).isoformat(),
         "completed_at": None,
     }
-    l_path.write_text(json.dumps(lock, indent=2) + "\n", encoding="utf-8")
+    atomic_write_json(l_path, lock)
     return lock
 
 
 def complete_test_lock(project_root: Path, *, provider_mode: ProviderMode) -> dict[str, Any]:
-    """Mark an existing test-run lock as completed."""
+    """Atomically mark an existing test-run lock as completed."""
     l_path = lock_path_for(project_root, provider_mode)
     lock = json.loads(l_path.read_text(encoding="utf-8"))
     lock["status"] = "completed"
     lock["completed_at"] = datetime.now(UTC).isoformat()
-    l_path.write_text(json.dumps(lock, indent=2) + "\n", encoding="utf-8")
+    atomic_write_json(l_path, lock)
     return lock
 
 

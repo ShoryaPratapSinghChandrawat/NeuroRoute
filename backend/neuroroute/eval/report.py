@@ -314,6 +314,7 @@ def generate_report(
     # Build results/tables.md
     ac_m = mode_metrics.get("adaptive_cold", {})
     fm_m = mode_metrics.get("fixed_max", {})
+    ac_acc = (ac_m.get("behavioural_accuracy") or {}).get("value") or 0.0
     fm_acc = (fm_m.get("behavioural_accuracy") or {}).get("value") or 0.0
     acc_delta_pp = (ac_acc - fm_acc) * 100.0
     t1_pass = acc_delta_pp >= -2.0

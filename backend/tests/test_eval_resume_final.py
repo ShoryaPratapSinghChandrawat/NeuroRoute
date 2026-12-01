@@ -356,3 +356,289 @@ def test_final_test_cli_lifecycle_isolated_dry_run_partial_and_resume(
     )
     complete_test_lock(root, provider_mode="live")
     assert cli_mod.main(["eval", "--split", "test", "--final", "--live"]) == 2
+
+
+def test_f1_cross_process_locking_concurrent_resume_crash_and_report_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F1: OS cross-process exclusive guard, concurrent resume block, crash release, report gate."""
+    import asyncio
+    import os
+    import subprocess
+    import sys
+    import time
+
+    import neuroroute.eval.preflight as pf_mod
+    import neuroroute.eval.report as report_mod
+    import neuroroute.eval.run_eval as run_eval_mod
+    from neuroroute.components.retriever import HybridRetriever
+    from neuroroute.core.config import load_config
+    from neuroroute.eval.freeze import create_freeze_manifest
+    from neuroroute.eval.preflight import lock_path_for
+    from neuroroute.providers.registry import ProviderRegistry
+
+    root = _make_synthetic_final_repo(tmp_path)
+    cfg = load_config(project_root=root)
+    create_freeze_manifest(cfg, mock=True, allow_dirty=False)
+
+    backend_dir = str(Path(__file__).resolve().parents[1])
+    env = {
+        **os.environ,
+        "PYTHONPATH": backend_dir,
+        "NEUROROUTE_ROOT": str(root),
+        "NEUROROUTE_PROVIDER_MODE": "mock",
+    }
+
+    # Helper child script that acquires final eval and waits at a barrier file during mode eval
+    child_code = """
+import asyncio, os, pathlib, time
+import neuroroute.eval.run_eval as re_mod
+from neuroroute.core.config import load_config
+from neuroroute.providers.registry import ProviderRegistry
+from neuroroute.components.retriever import HybridRetriever
+
+cfg = load_config()
+reg = ProviderRegistry(cfg)
+ret = HybridRetriever(
+    cfg.project_root / 'backend/data/kb_docs',
+    cfg.project_root / 'backend/data/index',
+    cfg.retrieval,
+)
+ret.load_or_build()
+ready_file = pathlib.Path(os.environ['READY_FILE'])
+go_file = pathlib.Path(os.environ['GO_FILE'])
+resume_id = os.environ.get('RESUME_ID') or None
+orig_eval = re_mod.run_mode_evaluation
+
+async def gated_mode(*args, **kwargs):
+    ready_file.write_text('ready', encoding='utf-8')
+    deadline = time.time() + 15
+    while not go_file.exists() and time.time() < deadline:
+        await asyncio.sleep(0.05)
+    return await orig_eval(*args, **kwargs)
+
+re_mod.run_mode_evaluation = gated_mode
+res = asyncio.run(re_mod.run_final_test_eval(
+    cfg, reg, ret, provider_mode='mock', modes=['fixed_small'], resume_run_id=resume_id
+))
+print(res['status'])
+"""
+
+    def _wait_ready(p: Path) -> None:
+        deadline = time.time() + 15.0
+        while not p.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        assert p.exists(), f"Timed out waiting for child process signal {p}"
+
+    # 1. Two independent processes cannot start the same final evaluation simultaneously
+    ready1 = tmp_path / "ready1"
+    go1 = tmp_path / "go1"
+    p1 = subprocess.Popen(
+        [sys.executable, "-c", child_code],
+        env={**env, "READY_FILE": str(ready1), "GO_FILE": str(go1)},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        _wait_ready(ready1)
+        # Competing process 2 must fail immediately due to exclusive lock / in-progress state
+        p2 = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "neuroroute.cli",
+                "eval",
+                "--split",
+                "test",
+                "--final",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert p2.returncode == 2
+        go1.write_text("go", encoding="utf-8")
+        out1, err1 = p1.communicate(timeout=20)
+        assert p1.returncode == 0, f"p1 failed: {err1}"
+        assert "COMPLETED" in out1
+    finally:
+        if p1.poll() is None:
+            p1.kill()
+            p1.wait()
+
+    # Reset mock lock/results for resume & crash tests (leave live lock untouched)
+    mock_lock_p = lock_path_for(root, "mock")
+    final_dir = root / "results" / "final_mock"
+    if mock_lock_p.exists():
+        mock_lock_p.unlink()
+    for jf in final_dir.glob("runs_*.jsonl"):
+        jf.unlink()
+
+    # 2. Create partial in_progress run (--max-live-calls 1) via CLI subprocess
+    partial_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "neuroroute.cli",
+            "eval",
+            "--split",
+            "test",
+            "--final",
+            "--max-live-calls",
+            "1",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert partial_proc.returncode == 0, partial_proc.stderr
+    run_id = json.loads(mock_lock_p.read_text(encoding="utf-8"))["run_id"]
+
+    # 3. Concurrent resume attempts: Process A resumes & pauses, Process B cannot also resume
+    ready_r = tmp_path / "ready_r"
+    go_r = tmp_path / "go_r"
+    pa = subprocess.Popen(
+        [sys.executable, "-c", child_code],
+        env={**env, "READY_FILE": str(ready_r), "GO_FILE": str(go_r), "RESUME_ID": run_id},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        _wait_ready(ready_r)
+        pb = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "neuroroute.cli",
+                "eval",
+                "--split",
+                "test",
+                "--final",
+                "--resume-final",
+                run_id,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert pb.returncode == 2
+        go_r.write_text("go", encoding="utf-8")
+        out_a, err_a = pa.communicate(timeout=20)
+        assert pa.returncode == 0, f"pa failed: {err_a}"
+        assert "COMPLETED" in out_a
+    finally:
+        if pa.poll() is None:
+            pa.kill()
+            pa.wait()
+
+    # Verify zero duplicate records after resumed completion
+    runs_small_path = final_dir / "runs_fixed_small.mock.jsonl"
+    recs = [
+        json.loads(ln)
+        for ln in runs_small_path.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert [r["id"] for r in recs] == ["SYN_TE_1", "SYN_TE_2"]
+
+    # 4. Process crash (kill) releases OS exclusive guard automatically so resume works cleanly
+    mock_lock_p.unlink()
+    for jf in final_dir.glob("runs_*.jsonl"):
+        jf.unlink()
+    ready_c = tmp_path / "ready_c"
+    go_c = tmp_path / "go_c"
+    pc = subprocess.Popen(
+        [sys.executable, "-c", child_code],
+        env={**env, "READY_FILE": str(ready_c), "GO_FILE": str(go_c)},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    _wait_ready(ready_c)
+    pc.kill()
+    pc.wait(timeout=10)
+    crash_run_id = json.loads(mock_lock_p.read_text(encoding="utf-8"))["run_id"]
+    # Resume immediately in fresh process -> must NOT hang or fail with stale lock
+    res_after_crash = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "neuroroute.cli",
+            "eval",
+            "--split",
+            "test",
+            "--final",
+            "--resume-final",
+            crash_run_id,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res_after_crash.returncode == 0, res_after_crash.stderr
+    assert json.loads(mock_lock_p.read_text(encoding="utf-8"))["status"] == "completed"
+
+    # 5. Report failure leaves lock in_progress; successful report happens BEFORE complete_test_lock
+    mock_lock_p.unlink()
+    monkeypatch.setenv("NEUROROUTE_ROOT", str(root))
+    monkeypatch.setenv("NEUROROUTE_PROVIDER_MODE", "mock")
+    reg = ProviderRegistry(cfg)
+    ret = HybridRetriever(
+        root / "backend/data/kb_docs", root / "backend/data/index", cfg.retrieval
+    )
+    ret.load_or_build()
+
+    def _report_boom(*args, **kwargs):
+        raise RuntimeError("report write failed")
+
+    monkeypatch.setattr(report_mod, "generate_report", _report_boom)
+    with pytest.raises(RuntimeError, match="report write failed"):
+        asyncio.run(
+            run_eval_mod.run_final_test_eval(
+                cfg, reg, ret, provider_mode="mock", modes=["fixed_small"]
+            )
+        )
+    lock_after_rep_err = json.loads(mock_lock_p.read_text(encoding="utf-8"))
+    assert lock_after_rep_err["status"] == "in_progress"
+    assert lock_after_rep_err["completed_at"] is None
+    res_run_id = lock_after_rep_err["run_id"]
+
+    # Verify exact ordering: generate_report -> verify -> complete_test_lock
+    monkeypatch.undo()
+    monkeypatch.setenv("NEUROROUTE_ROOT", str(root))
+    monkeypatch.setenv("NEUROROUTE_PROVIDER_MODE", "mock")
+    events: list[str] = []
+    orig_gen = report_mod.generate_report
+    orig_complete = pf_mod.complete_test_lock
+
+    def _tracked_gen(*args, **kwargs):
+        events.append("generate_report")
+        return orig_gen(*args, **kwargs)
+
+    def _tracked_complete(*args, **kwargs):
+        events.append("complete_test_lock")
+        return orig_complete(*args, **kwargs)
+
+    monkeypatch.setattr(report_mod, "generate_report", _tracked_gen)
+    monkeypatch.setattr(pf_mod, "complete_test_lock", _tracked_complete)
+    done = asyncio.run(
+        run_eval_mod.run_final_test_eval(
+            cfg,
+            reg,
+            ret,
+            provider_mode="mock",
+            modes=["fixed_small"],
+            resume_run_id=res_run_id,
+        )
+    )
+    assert done["status"] == "COMPLETED"
+    assert events == ["generate_report", "complete_test_lock"]
+
+    # Live lock file was never created during mock tests
+    assert not lock_path_for(root, "live").exists()
+

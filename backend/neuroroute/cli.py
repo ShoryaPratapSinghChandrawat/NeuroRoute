@@ -184,20 +184,25 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         return 2
 
     if args.split == "test" and args.final:
+        from neuroroute.eval.preflight import LockContentionError
         from neuroroute.eval.run_eval import run_final_test_eval
 
-        res = asyncio.run(
-            run_final_test_eval(
-                cfg,
-                reg,
-                ret,
-                provider_mode=provider_mode,
-                dry_run=args.dry_run,
-                max_live_calls=args.max_live_calls,
-                require_complete=args.require_complete,
-                resume_run_id=args.resume_final,
+        try:
+            res = asyncio.run(
+                run_final_test_eval(
+                    cfg,
+                    reg,
+                    ret,
+                    provider_mode=provider_mode,
+                    dry_run=args.dry_run,
+                    max_live_calls=args.max_live_calls,
+                    require_complete=args.require_complete,
+                    resume_run_id=args.resume_final,
+                )
             )
-        )
+        except LockContentionError as exc:
+            print(json.dumps({"error": "lock_contention", "message": str(exc)}, indent=2))
+            return 2
         if res.get("status") == "PREFLIGHT_FAILED":
             print(
                 json.dumps(
