@@ -1,0 +1,120 @@
+"""Tests for Phase 3A Milestone 7: freeze manifest, preflight, lock lifecycle, and API guard."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import httpx
+import pytest
+from neuroroute.core.config import load_config
+from neuroroute.eval.freeze import create_freeze_manifest
+from neuroroute.eval.preflight import (
+    acquire_test_lock,
+    complete_test_lock,
+    lock_path_for,
+    run_preflight,
+)
+from neuroroute.main import create_app
+
+
+def _copy_minimal_repo(tmp_path: Path) -> Path:
+    base = load_config().project_root
+    (tmp_path / "config" / "prompts").mkdir(parents=True)
+    for fn in ("models.yaml", "policy.yaml", "retrieval.yaml"):
+        (tmp_path / "config" / fn).write_text(
+            (base / "config" / fn).read_text(encoding="utf-8"), encoding="utf-8"
+        )
+    for pf in (base / "config" / "prompts").glob("*.yaml"):
+        (tmp_path / "config" / "prompts" / pf.name).write_text(
+            pf.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+    (tmp_path / "backend" / "data" / "eval").mkdir(parents=True)
+    for fn in ("dataset.jsonl", "dataset_meta.json"):
+        (tmp_path / "backend" / "data" / "eval" / fn).write_text(
+            (base / "backend" / "data" / "eval" / fn).read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+    return tmp_path
+
+
+def test_freeze_manifest_and_preflight_failed_creates_no_lock(tmp_path: Path) -> None:
+    root = _copy_minimal_repo(tmp_path)
+    cfg = load_config(project_root=root)
+
+    # Preflight fails when manifest is missing and creates NO lock
+    pf_fail = run_preflight(cfg, provider_mode="live", check_clean_tree=False)
+    assert pf_fail["ok"] is False
+    assert not lock_path_for(root, "live").exists()
+
+    # Create mock freeze manifest -> writes freeze_manifest.mock.json, NOT freeze_manifest.json
+    res = create_freeze_manifest(cfg, mock=True, allow_dirty=True)
+    assert res["path"].endswith("freeze_manifest.mock.json")
+    assert not (root / "results" / "freeze_manifest.json").exists()
+    assert res["manifest"]["manifest_hash"]
+
+    # Preflight with deliberate cap below estimate succeeds with warning; --require-complete rejects
+    pf_cap = run_preflight(
+        cfg, provider_mode="mock", max_live_calls=10, require_complete=False, check_clean_tree=False
+    )
+    assert pf_cap["ok"] is True
+    assert pf_cap["warnings"]
+
+    pf_req = run_preflight(
+        cfg, provider_mode="mock", max_live_calls=10, require_complete=True, check_clean_tree=False
+    )
+    assert pf_req["ok"] is False
+
+
+def test_lock_lifecycle_mock_separate_and_live_immutable_and_resume(tmp_path: Path) -> None:
+    root = _copy_minimal_repo(tmp_path)
+    cfg = load_config(project_root=root)
+    create_freeze_manifest(cfg, mock=False, allow_dirty=True)
+
+    # Mock lock is separate from live lock
+    mock_lock = acquire_test_lock(root, provider_mode="mock", manifest_hash="mhash")
+    assert lock_path_for(root, "mock").exists()
+    assert not lock_path_for(root, "live").exists()
+    assert mock_lock["provider_mode"] == "mock"
+
+    # Acquire LIVE lock (in_progress) -> resume with matching run_id passes, wrong run_id fails
+    live_lock = acquire_test_lock(root, provider_mode="live", manifest_hash="lhash")
+    rid = live_lock["run_id"]
+    assert (
+        run_preflight(cfg, provider_mode="live", resume_run_id=rid, check_clean_tree=False)["ok"]
+        is True
+    )
+    assert (
+        run_preflight(cfg, provider_mode="live", resume_run_id="wrong_id", check_clean_tree=False)[
+            "ok"
+        ]
+        is False
+    )
+
+    # Complete LIVE lock -> immutable; cannot be re-run
+    complete_test_lock(root, provider_mode="live")
+    assert run_preflight(cfg, provider_mode="live", check_clean_tree=False)["ok"] is False
+    with pytest.raises(RuntimeError, match="immutable"):
+        acquire_test_lock(root, provider_mode="live", manifest_hash="lhash")
+
+
+@pytest.mark.asyncio
+async def test_api_eval_run_rejects_test_split_and_final_even_with_admin_token() -> None:
+    cfg = load_config()
+    cfg.admin_token = "secret-admin"
+    app = create_app(cfg)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        r_test = await client.post(
+            "/api/eval/run",
+            json={"split": "test", "final": False},
+            headers={"X-Admin-Token": "secret-admin"},
+        )
+        assert r_test.status_code == 403
+
+        r_final = await client.post(
+            "/api/eval/run",
+            json={"split": "val", "final": True},
+            headers={"X-Admin-Token": "secret-admin"},
+        )
+        assert r_final.status_code == 403
