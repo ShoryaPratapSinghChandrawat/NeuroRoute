@@ -130,3 +130,53 @@ async def test_zentara_pro_refund_retrieval_and_product_specific_grounding() -> 
     assert "14-day" in resp.answer
     assert "Zentara Lite" not in resp.answer
     assert any(n.type == "grounding_check" for n in resp.trace)
+
+
+async def test_zentara_edge_refund_and_missing_enterprise_plan_grounding() -> None:
+    """(a) Edge 30-day fact; (b) Missing Enterprise plan must not return another plan's policy."""
+    from neuroroute.core.config import load_config
+    from neuroroute.core.schemas import QueryRequest
+    from neuroroute.providers.registry import ProviderRegistry
+    from neuroroute.router.policy import run_adaptive
+
+    cfg = load_config()
+    reg = ProviderRegistry(cfg)
+    ret = HybridRetriever(
+        cfg.project_root / "backend" / "data" / "kb_docs",
+        cfg.project_root / "backend" / "data" / "index",
+        cfg.retrieval,
+    )
+    ret.load_or_build()
+
+    # (a) Zentara Edge refund window (non-test KB fact)
+    resp_edge = await run_adaptive(
+        QueryRequest(query="What is the refund window for the Zentara Edge plan?", mode="adaptive"),
+        cfg,
+        reg,
+        ret,
+        cache_namespace="test_edge_refund_grounding",
+    )
+    assert "Zentara Edge" in resp_edge.answer
+    assert "30-day" in resp_edge.answer
+    assert "Zentara Lite" not in resp_edge.answer
+    assert "Zentara Pro" not in resp_edge.answer
+
+    # (b) Zentara Enterprise (no evidence in KB) must NOT return Lite/Pro/Edge policy
+    resp_ent = await run_adaptive(
+        QueryRequest(
+            query="What is the refund window for the Zentara Enterprise plan?", mode="adaptive"
+        ),
+        cfg,
+        reg,
+        ret,
+        cache_namespace="test_enterprise_missing_grounding",
+    )
+    assert "Zentara Lite" not in resp_ent.answer
+    assert "Zentara Pro" not in resp_ent.answer
+    assert "Zentara Edge" not in resp_ent.answer
+    assert (
+        resp_ent.abstained
+        or resp_ent.low_confidence
+        or "insufficient evidence" in resp_ent.answer.lower()
+        or "no policy found" in resp_ent.answer.lower()
+    )

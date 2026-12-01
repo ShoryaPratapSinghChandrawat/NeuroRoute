@@ -56,6 +56,16 @@ def _extract_context_snippet(user_text: str) -> str | None:
 
     # Extract query tokens from the Question line (after END_UNTRUSTED_DATA)
     after = user_text[match.end() :]
+
+    # If the question names a specific Zentara plan/product (e.g., "Zentara Enterprise")
+    # that is absent from the retrieved context, do NOT substitute another plan's policy.
+    for plan_match in re.finditer(r"\b(Zentara\s+[A-Za-z0-9_-]+)\b", after, flags=re.IGNORECASE):
+        subject = plan_match.group(1)
+        if subject.lower() == "zentara labs":
+            continue
+        if subject.lower() not in snippet.lower():
+            return f"MISSING_SUBJECT:{subject}"
+
     q_tokens = {
         t
         for t in re.findall(r"[a-z0-9]+", after.lower())
@@ -140,7 +150,14 @@ class MockProvider(LLMProvider):
                 body = f"[MOCK:{tier}] Unable to confirm; estimated alternative result."
         else:
             snippet = _extract_context_snippet(user_text)
-            if snippet:
+            if snippet and snippet.startswith("MISSING_SUBJECT:"):
+                subject = snippet.split(":", 1)[1]
+                body = (
+                    f"[MOCK:{tier}] Insufficient evidence in retrieved context: "
+                    f"no policy found for {subject}."
+                )
+                self_conf = 0.2
+            elif snippet:
                 body = f"[MOCK:{tier}] Based on retrieved context: {snippet}"
             else:
                 q_line = user_text.splitlines()[-1].replace("Question:", "").strip()
