@@ -1,7 +1,7 @@
 PYTHON ?= python3
 VENV_PYTHON := .venv/bin/python
 
-.PHONY: setup test dev kb-index health lint
+.PHONY: setup test dev kb-index health lint eval report
 
 setup:
 	$(PYTHON) scripts/setup.py
@@ -20,3 +20,9 @@ health:
 
 lint:
 	PYTHONPATH=backend $(VENV_PYTHON) -m ruff check backend scripts
+
+eval:
+	PYTHONPATH=backend $(VENV_PYTHON) -m neuroroute.cli eval --split val --mock
+
+report:
+	PYTHONPATH=backend $(VENV_PYTHON) -m neuroroute.cli report --split val

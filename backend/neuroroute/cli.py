@@ -145,6 +145,156 @@ def _cmd_show_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_eval(args: argparse.Namespace) -> int:
+    from neuroroute.eval.dataset_builder import build_dataset
+    from neuroroute.eval.oracle import run_oracle
+    from neuroroute.eval.report import generate_report
+    from neuroroute.eval.retrieval_cal import calibrate_retrieval
+    from neuroroute.eval.run_eval import run_full_validation_eval
+
+    cfg = load_config()
+    reg = ProviderRegistry(cfg)
+    ret = HybridRetriever(
+        cfg.project_root / "backend" / "data" / "kb_docs",
+        cfg.project_root / "backend" / "data" / "index",
+        cfg.retrieval,
+    )
+    ret.load_or_build()
+    provider_mode = "live" if args.live else "mock"
+
+    if args.split == "test" and not args.final:
+        print("ERROR: split=test requires --final (and is reserved for Phase 4).")
+        return 2
+
+    if args.dry_run:
+        res = asyncio.run(
+            run_full_validation_eval(cfg, reg, ret, provider_mode=provider_mode, dry_run=True)
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+
+    items, ver = build_dataset(cfg.project_root)
+    train_it = [it for it in items if it.split == "train"]
+    val_it = [it for it in items if it.split == "val"]
+    cal = calibrate_retrieval(cfg, train_it, val_it, write_config=True)
+    cfg = load_config()  # reload calibrated retrieval.yaml
+    ret = HybridRetriever(
+        cfg.project_root / "backend" / "data" / "kb_docs",
+        cfg.project_root / "backend" / "data" / "index",
+        cfg.retrieval,
+    )
+    ret.load_or_build()
+    ora = asyncio.run(
+        run_oracle(
+            cfg,
+            reg,
+            ret,
+            provider_mode=provider_mode,
+            max_live_calls=args.max_live_calls,
+        )
+    )
+    ev = asyncio.run(
+        run_full_validation_eval(
+            cfg,
+            reg,
+            ret,
+            provider_mode=provider_mode,
+            max_live_calls=args.max_live_calls,
+        )
+    )
+    rep = generate_report(cfg.project_root, provider_mode=provider_mode, split="val")
+    print(
+        json.dumps(
+            {
+                "dataset_version": ver,
+                "retrieval_calibration": cal,
+                "oracle": ora,
+                "tuning": ev["tuning"],
+                "modes": ev["modes"],
+                "charts": rep["charts"],
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    from neuroroute.eval.report import generate_report
+
+    cfg = load_config()
+    provider_mode = "live" if args.live else "mock"
+    rep = generate_report(cfg.project_root, provider_mode=provider_mode, split=args.split)
+    print(json.dumps({"banner": rep["banner"], "charts": rep["charts"]}, indent=2))
+    return 0
+
+
+def _cmd_label_import(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from neuroroute.eval.graders import import_reviewed_labels
+
+    n = import_reviewed_labels(Path(args.csv), Path(args.oracle))
+    print(f"Upgraded {n} records to human_verified.")
+    return 0
+
+
+def _cmd_freeze(args: argparse.Namespace) -> int:
+    from neuroroute.eval.freeze import create_freeze_manifest
+
+    cfg = load_config()
+    res = create_freeze_manifest(cfg, mock=not args.live, allow_dirty=args.allow_dirty)
+    print(json.dumps({"path": res["path"], "manifest_hash": res["manifest"]["manifest_hash"]}))
+    return 0
+
+
+def _cmd_preflight(args: argparse.Namespace) -> int:
+    from neuroroute.eval.preflight import run_preflight
+
+    cfg = load_config()
+    res = run_preflight(
+        cfg,
+        provider_mode="live" if args.live else "mock",
+        max_live_calls=args.max_live_calls,
+        require_complete=args.require_complete,
+        resume_run_id=args.resume_final,
+    )
+    print(json.dumps(res, indent=2))
+    return 0 if res["ok"] else 1
+
+
+def _cmd_smoke(args: argparse.Namespace) -> int:
+    import os
+
+    cfg = load_config()
+    reg = ProviderRegistry(cfg)
+    has_groq = bool(os.getenv("GROQ_API_KEY"))
+    has_gemini = bool(os.getenv("GEMINI_API_KEY"))
+    if not (has_groq and has_gemini):
+        print(
+            "LIVE SMOKE TEST: NOT RUN — missing live credentials "
+            f"(GROQ_API_KEY={'set' if has_groq else 'missing'}, "
+            f"GEMINI_API_KEY={'set' if has_gemini else 'missing'})."
+        )
+        return 0
+    ret = HybridRetriever(
+        cfg.project_root / "backend" / "data" / "kb_docs",
+        cfg.project_root / "backend" / "data" / "index",
+        cfg.retrieval,
+    )
+    ret.load_or_build()
+    resp = asyncio.run(
+        run_adaptive(
+            QueryRequest(query="Hi! What is the capital of Japan?", mode="adaptive"),
+            cfg,
+            reg,
+            ret,
+        )
+    )
+    print(json.dumps({"answer": resp.answer[:120], "provider_mode": resp.provider_mode}, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m neuroroute.cli")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -181,6 +331,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_show = sub.add_parser("show-run", help="Display a stored run by request_id")
     p_show.add_argument("request_id", type=str)
 
+    p_eval = sub.add_parser("eval", help="Run Phase 3A evaluation pipeline")
+    p_eval.add_argument("--split", default="val", choices=["val", "test"])
+    p_eval.add_argument("--mock", action="store_true", default=True)
+    p_eval.add_argument("--live", action="store_true", default=False)
+    p_eval.add_argument("--dry-run", action="store_true", default=False)
+    p_eval.add_argument("--final", action="store_true", default=False)
+    p_eval.add_argument("--max-live-calls", type=int, default=None)
+
+    p_rep = sub.add_parser("report", help="Generate summary.json, tables.md, and charts")
+    p_rep.add_argument("--split", default="val", choices=["val", "test"])
+    p_rep.add_argument("--live", action="store_true", default=False)
+
+    p_li = sub.add_parser("label-import", help="Import reviewed spot_check.csv labels")
+    p_li.add_argument("--csv", required=True)
+    p_li.add_argument("--oracle", required=True)
+
+    p_fr = sub.add_parser("freeze", help="Create freeze manifest (mock_dev by default)")
+    p_fr.add_argument("--live", action="store_true", default=False)
+    p_fr.add_argument("--allow-dirty", action="store_true", default=False)
+
+    p_pf = sub.add_parser("preflight", help="Run final-test preflight checks")
+    p_pf.add_argument("--live", action="store_true", default=False)
+    p_pf.add_argument("--max-live-calls", type=int, default=None)
+    p_pf.add_argument("--require-complete", action="store_true", default=False)
+    p_pf.add_argument("--resume-final", type=str, default=None)
+
+    sub.add_parser("smoke", help="Run small live smoke test (reports NOT RUN if no keys)")
+
     return parser
 
 
@@ -195,6 +373,12 @@ def main(argv: list[str] | None = None) -> int:
         "health": _cmd_health,
         "ask": _cmd_ask,
         "show-run": _cmd_show_run,
+        "eval": _cmd_eval,
+        "report": _cmd_report,
+        "label-import": _cmd_label_import,
+        "freeze": _cmd_freeze,
+        "preflight": _cmd_preflight,
+        "smoke": _cmd_smoke,
     }
     return dispatch[args.command](args)
 

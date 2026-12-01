@@ -148,7 +148,9 @@ async def run_oracle(
                     if provider_mode == "mock"
                     else None
                 )
-                chunk_dicts = [c.model_dump() for c in chunks]
+                chunk_dicts = [
+                    {"doc": c.doc, "chunk_id": c.chunk_id, "text": c.text} for c in chunks
+                ]
                 if vision_text:
                     chunk_dicts.append(
                         {"doc": "vision_caption", "chunk_id": it.id, "text": vision_text}

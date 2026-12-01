@@ -1,0 +1,1686 @@
+{
+  "banner": "MOCK SOFTWARE VERIFICATION ONLY \u2014 NOT EVIDENCE OF REAL MODEL PERFORMANCE",
+  "provider_mode": "mock",
+  "split": "val",
+  "modes": {
+    "adaptive_cold": {
+      "n_completed": 32,
+      "n_incomplete": 0,
+      "outcomes": {
+        "correct_answer": 19,
+        "incorrect_answer": 10,
+        "appropriate_abstention": 1,
+        "inappropriate_abstention": 2
+      },
+      "behavioural_accuracy": {
+        "value": 0.625,
+        "num": 20,
+        "den": 32,
+        "display": "0.625 (20/32)"
+      },
+      "behavioural_accuracy_ci95": {
+        "mean": 0.6252,
+        "ci_low": 0.4375,
+        "ci_high": 0.7812,
+        "n_groups": 32
+      },
+      "coverage": {
+        "value": 0.9062,
+        "num": 29,
+        "den": 32,
+        "display": "0.906 (29/32)"
+      },
+      "selective_accuracy": {
+        "value": 0.6552,
+        "num": 19,
+        "den": 29,
+        "display": "0.655 (19/29)"
+      },
+      "selective_risk": {
+        "value": 0.3448,
+        "num": 10,
+        "den": 29,
+        "display": "0.345 (10/29)"
+      },
+      "abstention_precision": {
+        "value": 0.3333,
+        "num": 1,
+        "den": 3,
+        "display": "0.333 (1/3)"
+      },
+      "abstention_recall": {
+        "value": 0.3333,
+        "num": 1,
+        "den": 3,
+        "display": "0.333 (1/3)"
+      },
+      "verifier_catch_rate": {
+        "value": 1.0,
+        "num": 1,
+        "den": 1,
+        "display": "1.000 (1/1)"
+      },
+      "verifier_false_alarm_rate": {
+        "value": 0.1667,
+        "num": 2,
+        "den": 12,
+        "display": "0.167 (2/12)"
+      },
+      "escalation_rate": {
+        "value": 0.25,
+        "num": 8,
+        "den": 32,
+        "display": "0.250 (8/32)"
+      },
+      "mean_cost_units": 0.4804,
+      "mean_cost_ci95": {
+        "mean": 0.4747,
+        "ci_low": 0.3124,
+        "ci_high": 0.6763,
+        "n_groups": 32
+      },
+      "mean_cache_neutral_latency_ms": 1139.72,
+      "p95_cache_neutral_latency_ms": 3121.38,
+      "mean_wall_clock_latency_ms": 57.45,
+      "calibration": {
+        "ece": 0.2147,
+        "brier": 0.2519,
+        "n_answered": 29,
+        "bins": [
+          {
+            "bin_lo": 0.7,
+            "bin_hi": 0.8,
+            "count": 9,
+            "mean_conf": 0.7766,
+            "accuracy": 0.3333
+          },
+          {
+            "bin_lo": 0.8,
+            "bin_hi": 0.9,
+            "count": 16,
+            "mean_conf": 0.8395,
+            "accuracy": 0.875
+          },
+          {
+            "bin_lo": 0.9,
+            "bin_hi": 1.0,
+            "count": 4,
+            "mean_conf": 0.9171,
+            "accuracy": 0.5
+          }
+        ],
+        "note": "Abstentions excluded per Section 8 / 12AV."
+      },
+      "subgroups": {
+        "A": {
+          "n": 6,
+          "behavioural_accuracy": {
+            "value": 0.3333,
+            "num": 2,
+            "den": 6,
+            "display": "0.333 (2/6)"
+          },
+          "mean_cost_units": 0.016
+        },
+        "B": {
+          "n": 5,
+          "behavioural_accuracy": {
+            "value": 1.0,
+            "num": 5,
+            "den": 5,
+            "display": "1.000 (5/5)"
+          },
+          "mean_cost_units": 0.3522
+        },
+        "C": {
+          "n": 7,
+          "behavioural_accuracy": {
+            "value": 0.8571,
+            "num": 6,
+            "den": 7,
+            "display": "0.857 (6/7)"
+          },
+          "mean_cost_units": 1.0672
+        },
+        "D": {
+          "n": 6,
+          "behavioural_accuracy": {
+            "value": 0.6667,
+            "num": 4,
+            "den": 6,
+            "display": "0.667 (4/6)"
+          },
+          "mean_cost_units": 0.2155
+        },
+        "E": {
+          "n": 4,
+          "behavioural_accuracy": {
+            "value": 0.25,
+            "num": 1,
+            "den": 4,
+            "display": "0.250 (1/4)"
+          },
+          "mean_cost_units": 0.3871
+        },
+        "F": {
+          "n": 4,
+          "behavioural_accuracy": {
+            "value": 0.5,
+            "num": 2,
+            "den": 4,
+            "display": "0.500 (2/4)"
+          },
+          "mean_cost_units": 0.8013
+        }
+      },
+      "tier_distribution_by_category": {
+        "A": {
+          "S": 6,
+          "M": 0,
+          "L": 0
+        },
+        "B": {
+          "S": 1,
+          "M": 3,
+          "L": 1
+        },
+        "C": {
+          "S": 0,
+          "M": 1,
+          "L": 6
+        },
+        "D": {
+          "S": 3,
+          "M": 2,
+          "L": 1
+        },
+        "E": {
+          "S": 2,
+          "M": 0,
+          "L": 2
+        },
+        "F": {
+          "S": 0,
+          "M": 4,
+          "L": 0
+        }
+      }
+    },
+    "adaptive_tuned": {
+      "n_completed": 32,
+      "n_incomplete": 0,
+      "outcomes": {
+        "correct_answer": 19,
+        "incorrect_answer": 10,
+        "appropriate_abstention": 1,
+        "inappropriate_abstention": 2
+      },
+      "behavioural_accuracy": {
+        "value": 0.625,
+        "num": 20,
+        "den": 32,
+        "display": "0.625 (20/32)"
+      },
+      "behavioural_accuracy_ci95": {
+        "mean": 0.6252,
+        "ci_low": 0.4375,
+        "ci_high": 0.7812,
+        "n_groups": 32
+      },
+      "coverage": {
+        "value": 0.9062,
+        "num": 29,
+        "den": 32,
+        "display": "0.906 (29/32)"
+      },
+      "selective_accuracy": {
+        "value": 0.6552,
+        "num": 19,
+        "den": 29,
+        "display": "0.655 (19/29)"
+      },
+      "selective_risk": {
+        "value": 0.3448,
+        "num": 10,
+        "den": 29,
+        "display": "0.345 (10/29)"
+      },
+      "abstention_precision": {
+        "value": 0.3333,
+        "num": 1,
+        "den": 3,
+        "display": "0.333 (1/3)"
+      },
+      "abstention_recall": {
+        "value": 0.3333,
+        "num": 1,
+        "den": 3,
+        "display": "0.333 (1/3)"
+      },
+      "verifier_catch_rate": {
+        "value": 1.0,
+        "num": 1,
+        "den": 1,
+        "display": "1.000 (1/1)"
+      },
+      "verifier_false_alarm_rate": {
+        "value": 0.1667,
+        "num": 2,
+        "den": 12,
+        "display": "0.167 (2/12)"
+      },
+      "escalation_rate": {
+        "value": 0.25,
+        "num": 8,
+        "den": 32,
+        "display": "0.250 (8/32)"
+      },
+      "mean_cost_units": 0.4804,
+      "mean_cost_ci95": {
+        "mean": 0.4747,
+        "ci_low": 0.3124,
+        "ci_high": 0.6763,
+        "n_groups": 32
+      },
+      "mean_cache_neutral_latency_ms": 1139.77,
+      "p95_cache_neutral_latency_ms": 3121.82,
+      "mean_wall_clock_latency_ms": 60.76,
+      "calibration": {
+        "ece": 0.2147,
+        "brier": 0.2519,
+        "n_answered": 29,
+        "bins": [
+          {
+            "bin_lo": 0.7,
+            "bin_hi": 0.8,
+            "count": 9,
+            "mean_conf": 0.7766,
+            "accuracy": 0.3333
+          },
+          {
+            "bin_lo": 0.8,
+            "bin_hi": 0.9,
+            "count": 16,
+            "mean_conf": 0.8395,
+            "accuracy": 0.875
+          },
+          {
+            "bin_lo": 0.9,
+            "bin_hi": 1.0,
+            "count": 4,
+            "mean_conf": 0.9171,
+            "accuracy": 0.5
+          }
+        ],
+        "note": "Abstentions excluded per Section 8 / 12AV."
+      },
+      "subgroups": {
+        "A": {
+          "n": 6,
+          "behavioural_accuracy": {
+            "value": 0.3333,
+            "num": 2,
+            "den": 6,
+            "display": "0.333 (2/6)"
+          },
+          "mean_cost_units": 0.016
+        },
+        "B": {
+          "n": 5,
+          "behavioural_accuracy": {
+            "value": 1.0,
+            "num": 5,
+            "den": 5,
+            "display": "1.000 (5/5)"
+          },
+          "mean_cost_units": 0.3522
+        },
+        "C": {
+          "n": 7,
+          "behavioural_accuracy": {
+            "value": 0.8571,
+            "num": 6,
+            "den": 7,
+            "display": "0.857 (6/7)"
+          },
+          "mean_cost_units": 1.0672
+        },
+        "D": {
+          "n": 6,
+          "behavioural_accuracy": {
+            "value": 0.6667,
+            "num": 4,
+            "den": 6,
+            "display": "0.667 (4/6)"
+          },
+          "mean_cost_units": 0.2155
+        },
+        "E": {
+          "n": 4,
+          "behavioural_accuracy": {
+            "value": 0.25,
+            "num": 1,
+            "den": 4,
+            "display": "0.250 (1/4)"
+          },
+          "mean_cost_units": 0.3871
+        },
+        "F": {
+          "n": 4,
+          "behavioural_accuracy": {
+            "value": 0.5,
+            "num": 2,
+            "den": 4,
+            "display": "0.500 (2/4)"
+          },
+          "mean_cost_units": 0.8013
+        }
+      },
+      "tier_distribution_by_category": {
+        "A": {
+          "S": 6,
+          "M": 0,
+          "L": 0
+        },
+        "B": {
+          "S": 1,
+          "M": 3,
+          "L": 1
+        },
+        "C": {
+          "S": 0,
+          "M": 1,
+          "L": 6
+        },
+        "D": {
+          "S": 3,
+          "M": 2,
+          "L": 1
+        },
+        "E": {
+          "S": 2,
+          "M": 0,
+          "L": 2
+        },
+        "F": {
+          "S": 0,
+          "M": 4,
+          "L": 0
+        }
+      }
+    },
+    "fixed_large": {
+      "n_completed": 32,
+      "n_incomplete": 0,
+      "outcomes": {
+        "correct_answer": 26,
+        "incorrect_answer": 6,
+        "appropriate_abstention": 0,
+        "inappropriate_abstention": 0
+      },
+      "behavioural_accuracy": {
+        "value": 0.8125,
+        "num": 26,
+        "den": 32,
+        "display": "0.812 (26/32)"
+      },
+      "behavioural_accuracy_ci95": {
+        "mean": 0.8209,
+        "ci_low": 0.6875,
+        "ci_high": 0.9375,
+        "n_groups": 32
+      },
+      "coverage": {
+        "value": 1.0,
+        "num": 32,
+        "den": 32,
+        "display": "1.000 (32/32)"
+      },
+      "selective_accuracy": {
+        "value": 0.8125,
+        "num": 26,
+        "den": 32,
+        "display": "0.812 (26/32)"
+      },
+      "selective_risk": {
+        "value": 0.1875,
+        "num": 6,
+        "den": 32,
+        "display": "0.188 (6/32)"
+      },
+      "abstention_precision": {
+        "value": null,
+        "num": 0,
+        "den": 0,
+        "display": "N/A (0/0)"
+      },
+      "abstention_recall": {
+        "value": 0.0,
+        "num": 0,
+        "den": 3,
+        "display": "0.000 (0/3)"
+      },
+      "verifier_catch_rate": {
+        "value": null,
+        "num": 0,
+        "den": 0,
+        "display": "N/A (0/0)"
+      },
+      "verifier_false_alarm_rate": {
+        "value": null,
+        "num": 0,
+        "den": 0,
+        "display": "N/A (0/0)"
+      },
+      "escalation_rate": {
+        "value": 0.0,
+        "num": 0,
+        "den": 32,
+        "display": "0.000 (0/32)"
+      },
+      "mean_cost_units": 0.4789,
+      "mean_cost_ci95": {
+        "mean": 0.4787,
+        "ci_low": 0.4571,
+        "ci_high": 0.5053,
+        "n_groups": 32
+      },
+      "mean_cache_neutral_latency_ms": 1695.01,
+      "p95_cache_neutral_latency_ms": 2373.63,
+      "mean_wall_clock_latency_ms": 84.4,
+      "calibration": {
+        "ece": 0.1,
+        "brier": 0.1471,
+        "n_answered": 32,
+        "bins": [
+          {
+            "bin_lo": 0.6,
+            "bin_hi": 0.7,
+            "count": 13,
+            "mean_conf": 0.6577,
+            "accuracy": 0.7692
+          },
+          {
+            "bin_lo": 0.7,
+            "bin_hi": 0.8,
+            "count": 10,
+            "mean_conf": 0.752,
+            "accuracy": 0.7
+          },
+          {
+            "bin_lo": 0.8,
+            "bin_hi": 0.9,
+            "count": 7,
+            "mean_conf": 0.8514,
+            "accuracy": 1.0
+          },
+          {
+            "bin_lo": 0.9,
+            "bin_hi": 1.0,
+            "count": 2,
+            "mean_conf": 0.905,
+            "accuracy": 1.0
+          }
+        ],
+        "note": "Abstentions excluded per Section 8 / 12AV."
+      },
+      "subgroups": {
+        "A": {
+          "n": 6,
+          "behavioural_accuracy": {
+            "value": 1.0,
+            "num": 6,
+            "den": 6,
+            "display": "1.000 (6/6)"
+          },
+          "mean_cost_units": 0.434
+        },
+        "B": {
+          "n": 5,
+          "behavioural_accuracy": {
+            "value": 1.0,
+            "num": 5,
+            "den": 5,
+            "display": "1.000 (5/5)"
+          },
+          "mean_cost_units": 0.4296
+        },
+        "C": {
+          "n": 7,
+          "behavioural_accuracy": {
+            "value": 0.7143,
+            "num": 5,
+            "den": 7,
+            "display": "0.714 (5/7)"
+          },
+          "mean_cost_units": 0.4671
+        },
+        "D": {
+          "n": 6,
+          "behavioural_accuracy": {
+            "value": 0.6667,
+            "num": 4,
+            "den": 6,
+            "display": "0.667 (4/6)"
+          },
+          "mean_cost_units": 0.508
+        },
+        "E": {
+          "n": 4,
+          "behavioural_accuracy": {
+            "value": 0.5,
+            "num": 2,
+            "den": 4,
+            "display": "0.500 (2/4)"
+          },
+          "mean_cost_units": 0.6135
+        },
+        "F": {
+          "n": 4,
+          "behavioural_accuracy": {
+            "value": 1.0,
+            "num": 4,
+            "den": 4,
+            "display": "1.000 (4/4)"
+          },
+          "mean_cost_units": 0.45
+        }
+      },
+      "tier_distribution_by_category": {
+        "A": {
+          "S": 0,
+          "M": 0,
+          "L": 6
+        },
+        "B": {
+          "S": 0,
+          "M": 0,
+          "L": 5
+        },
+        "C": {
+          "S": 0,
+          "M": 0,
+          "L": 7
+        },
+        "D": {
+          "S": 0,
+          "M": 0,
+          "L": 6
+        },
+        "E": {
+          "S": 0,
+          "M": 0,
+          "L": 4
+        },
+        "F": {
+          "S": 0,
+          "M": 0,
+          "L": 4
+        }
+      }
+    },
+    "fixed_max": {
+      "n_completed": 32,
+      "n_incomplete": 0,
+      "outcomes": {
+        "correct_answer": 26,
+        "incorrect_answer": 6,
+        "appropriate_abstention": 0,
+        "inappropriate_abstention": 0
+      },
+      "behavioural_accuracy": {
+        "value": 0.8125,
+        "num": 26,
+        "den": 32,
+        "display": "0.812 (26/32)"
+      },
+      "behavioural_accuracy_ci95": {
+        "mean": 0.8213,
+        "ci_low": 0.6875,
+        "ci_high": 0.9539,
+        "n_groups": 32
+      },
+      "coverage": {
+        "value": 1.0,
+        "num": 32,
+        "den": 32,
+        "display": "1.000 (32/32)"
+      },
+      "selective_accuracy": {
+        "value": 0.8125,
+        "num": 26,
+        "den": 32,
+        "display": "0.812 (26/32)"
+      },
+      "selective_risk": {
+        "value": 0.1875,
+        "num": 6,
+        "den": 32,
+        "display": "0.188 (6/32)"
+      },
+      "abstention_precision": {
+        "value": null,
+        "num": 0,
+        "den": 0,
+        "display": "N/A (0/0)"
+      },
+      "abstention_recall": {
+        "value": 0.0,
+        "num": 0,
+        "den": 3,
+        "display": "0.000 (0/3)"
+      },
+      "verifier_catch_rate": {
+        "value": 1.0,
+        "num": 6,
+        "den": 6,
+        "display": "1.000 (6/6)"
+      },
+      "verifier_false_alarm_rate": {
+        "value": 0.0,
+        "num": 0,
+        "den": 26,
+        "display": "0.000 (0/26)"
+      },
+      "escalation_rate": {
+        "value": 0.0,
+        "num": 0,
+        "den": 32,
+        "display": "0.000 (0/32)"
+      },
+      "mean_cost_units": 0.7173,
+      "mean_cost_ci95": {
+        "mean": 0.7134,
+        "ci_low": 0.6247,
+        "ci_high": 0.8238,
+        "n_groups": 32
+      },
+      "mean_cache_neutral_latency_ms": 1896.77,
+      "p95_cache_neutral_latency_ms": 2648.76,
+      "mean_wall_clock_latency_ms": 99.92,
+      "calibration": {
+        "ece": 0.2031,
+        "brier": 0.0496,
+        "n_answered": 32,
+        "bins": [
+          {
+            "bin_lo": 0.2,
+            "bin_hi": 0.3,
+            "count": 2,
+            "mean_conf": 0.2639,
+            "accuracy": 0.0
+          },
+          {
+            "bin_lo": 0.3,
+            "bin_hi": 0.4,
+            "count": 1,
+            "mean_conf": 0.3269,
+            "accuracy": 0.0
+          },
+          {
+            "bin_lo": 0.4,
+            "bin_hi": 0.5,
+            "count": 3,
+            "mean_conf": 0.4324,
+            "accuracy": 0.0
+          },
+          {
+            "bin_lo": 0.7,
+            "bin_hi": 0.8,
+            "count": 9,
+            "mean_conf": 0.781,
+            "accuracy": 1.0
+          },
+          {
+            "bin_lo": 0.8,
+            "bin_hi": 0.9,
+            "count": 16,
+            "mean_conf": 0.8562,
+            "accuracy": 1.0
+          },
+          {
+            "bin_lo": 0.9,
+            "bin_hi": 1.0,
+            "count": 1,
+            "mean_conf": 0.9252,
+            "accuracy": 1.0
+          }
+        ],
+        "note": "Abstentions excluded per Section 8 / 12AV."
+      },
+      "subgroups": {
+        "A": {
+          "n": 6,
+          "behavioural_accuracy": {
+            "value": 1.0,
+            "num": 6,
+            "den": 6,
+            "display": "1.000 (6/6)"
+          },
+          "mean_cost_units": 0.588
+        },
+        "B": {
+          "n": 5,
+          "behavioural_accuracy": {
+            "value": 1.0,
+            "num": 5,
+            "den": 5,
+            "display": "1.000 (5/5)"
+          },
+          "mean_cost_units": 0.5823
+        },
+        "C": {
+          "n": 7,
+          "behavioural_accuracy": {
+            "value": 0.7143,
+            "num": 5,
+            "den": 7,
+            "display": "0.714 (5/7)"
+          },
+          "mean_cost_units": 0.9742
+        },
+        "D": {
+          "n": 6,
+          "behavioural_accuracy": {
+            "value": 0.6667,
+            "num": 4,
+            "den": 6,
+            "display": "0.667 (4/6)"
+          },
+          "mean_cost_units": 0.681
+        },
+        "E": {
+          "n": 4,
+          "behavioural_accuracy": {
+            "value": 0.5,
+            "num": 2,
+            "den": 4,
+            "display": "0.500 (2/4)"
+          },
+          "mean_cost_units": 0.7958
+        },
+        "F": {
+          "n": 4,
+          "behavioural_accuracy": {
+            "value": 1.0,
+            "num": 4,
+            "den": 4,
+            "display": "1.000 (4/4)"
+          },
+          "mean_cost_units": 0.6068
+        }
+      },
+      "tier_distribution_by_category": {
+        "A": {
+          "S": 0,
+          "M": 0,
+          "L": 6
+        },
+        "B": {
+          "S": 0,
+          "M": 0,
+          "L": 5
+        },
+        "C": {
+          "S": 0,
+          "M": 0,
+          "L": 7
+        },
+        "D": {
+          "S": 0,
+          "M": 0,
+          "L": 6
+        },
+        "E": {
+          "S": 0,
+          "M": 0,
+          "L": 4
+        },
+        "F": {
+          "S": 0,
+          "M": 0,
+          "L": 4
+        }
+      }
+    },
+    "fixed_medium": {
+      "n_completed": 32,
+      "n_incomplete": 0,
+      "outcomes": {
+        "correct_answer": 19,
+        "incorrect_answer": 13,
+        "appropriate_abstention": 0,
+        "inappropriate_abstention": 0
+      },
+      "behavioural_accuracy": {
+        "value": 0.5938,
+        "num": 19,
+        "den": 32,
+        "display": "0.594 (19/32)"
+      },
+      "behavioural_accuracy_ci95": {
+        "mean": 0.5931,
+        "ci_low": 0.4375,
+        "ci_high": 0.75,
+        "n_groups": 32
+      },
+      "coverage": {
+        "value": 1.0,
+        "num": 32,
+        "den": 32,
+        "display": "1.000 (32/32)"
+      },
+      "selective_accuracy": {
+        "value": 0.5938,
+        "num": 19,
+        "den": 32,
+        "display": "0.594 (19/32)"
+      },
+      "selective_risk": {
+        "value": 0.4062,
+        "num": 13,
+        "den": 32,
+        "display": "0.406 (13/32)"
+      },
+      "abstention_precision": {
+        "value": null,
+        "num": 0,
+        "den": 0,
+        "display": "N/A (0/0)"
+      },
+      "abstention_recall": {
+        "value": 0.0,
+        "num": 0,
+        "den": 3,
+        "display": "0.000 (0/3)"
+      },
+      "verifier_catch_rate": {
+        "value": null,
+        "num": 0,
+        "den": 0,
+        "display": "N/A (0/0)"
+      },
+      "verifier_false_alarm_rate": {
+        "value": null,
+        "num": 0,
+        "den": 0,
+        "display": "N/A (0/0)"
+      },
+      "escalation_rate": {
+        "value": 0.0,
+        "num": 0,
+        "den": 32,
+        "display": "0.000 (0/32)"
+      },
+      "mean_cost_units": 0.0995,
+      "mean_cost_ci95": {
+        "mean": 0.0995,
+        "ci_low": 0.0953,
+        "ci_high": 0.1049,
+        "n_groups": 32
+      },
+      "mean_cache_neutral_latency_ms": 478.67,
+      "p95_cache_neutral_latency_ms": 676.15,
+      "mean_wall_clock_latency_ms": 84.45,
+      "calibration": {
+        "ece": 0.1997,
+        "brier": 0.2526,
+        "n_answered": 32,
+        "bins": [
+          {
+            "bin_lo": 0.5,
+            "bin_hi": 0.6,
+            "count": 11,
+            "mean_conf": 0.5645,
+            "accuracy": 0.7273
+          },
+          {
+            "bin_lo": 0.6,
+            "bin_hi": 0.7,
+            "count": 11,
+            "mean_conf": 0.6509,
+            "accuracy": 0.3636
+          },
+          {
+            "bin_lo": 0.7,
+            "bin_hi": 0.8,
+            "count": 8,
+            "mean_conf": 0.7612,
+            "accuracy": 0.625
+          },
+          {
+            "bin_lo": 0.8,
+            "bin_hi": 0.9,
+            "count": 2,
+            "mean_conf": 0.825,
+            "accuracy": 1.0
+          }
+        ],
+        "note": "Abstentions excluded per Section 8 / 12AV."
+      },
+      "subgroups": {
+        "A": {
+          "n": 6,
+          "behavioural_accuracy": {
+            "value": 0.8333,
+            "num": 5,
+            "den": 6,
+            "display": "0.833 (5/6)"
+          },
+          "mean_cost_units": 0.0892
+        },
+        "B": {
+          "n": 5,
+          "behavioural_accuracy": {
+            "value": 0.6,
+            "num": 3,
+            "den": 5,
+            "display": "0.600 (3/5)"
+          },
+          "mean_cost_units": 0.0917
+        },
+        "C": {
+          "n": 7,
+          "behavioural_accuracy": {
+            "value": 0.2857,
+            "num": 2,
+            "den": 7,
+            "display": "0.286 (2/7)"
+          },
+          "mean_cost_units": 0.0986
+        },
+        "D": {
+          "n": 6,
+          "behavioural_accuracy": {
+            "value": 0.8333,
+            "num": 5,
+            "den": 6,
+            "display": "0.833 (5/6)"
+          },
+          "mean_cost_units": 0.101
+        },
+        "E": {
+          "n": 4,
+          "behavioural_accuracy": {
+            "value": 0.5,
+            "num": 2,
+            "den": 4,
+            "display": "0.500 (2/4)"
+          },
+          "mean_cost_units": 0.1263
+        },
+        "F": {
+          "n": 4,
+          "behavioural_accuracy": {
+            "value": 0.5,
+            "num": 2,
+            "den": 4,
+            "display": "0.500 (2/4)"
+          },
+          "mean_cost_units": 0.0972
+        }
+      },
+      "tier_distribution_by_category": {
+        "A": {
+          "S": 0,
+          "M": 6,
+          "L": 0
+        },
+        "B": {
+          "S": 0,
+          "M": 5,
+          "L": 0
+        },
+        "C": {
+          "S": 0,
+          "M": 7,
+          "L": 0
+        },
+        "D": {
+          "S": 0,
+          "M": 6,
+          "L": 0
+        },
+        "E": {
+          "S": 0,
+          "M": 4,
+          "L": 0
+        },
+        "F": {
+          "S": 0,
+          "M": 4,
+          "L": 0
+        }
+      }
+    },
+    "fixed_small": {
+      "n_completed": 32,
+      "n_incomplete": 0,
+      "outcomes": {
+        "correct_answer": 16,
+        "incorrect_answer": 16,
+        "appropriate_abstention": 0,
+        "inappropriate_abstention": 0
+      },
+      "behavioural_accuracy": {
+        "value": 0.5,
+        "num": 16,
+        "den": 32,
+        "display": "0.500 (16/32)"
+      },
+      "behavioural_accuracy_ci95": {
+        "mean": 0.5037,
+        "ci_low": 0.3438,
+        "ci_high": 0.6875,
+        "n_groups": 32
+      },
+      "coverage": {
+        "value": 1.0,
+        "num": 32,
+        "den": 32,
+        "display": "1.000 (32/32)"
+      },
+      "selective_accuracy": {
+        "value": 0.5,
+        "num": 16,
+        "den": 32,
+        "display": "0.500 (16/32)"
+      },
+      "selective_risk": {
+        "value": 0.5,
+        "num": 16,
+        "den": 32,
+        "display": "0.500 (16/32)"
+      },
+      "abstention_precision": {
+        "value": null,
+        "num": 0,
+        "den": 0,
+        "display": "N/A (0/0)"
+      },
+      "abstention_recall": {
+        "value": 0.0,
+        "num": 0,
+        "den": 3,
+        "display": "0.000 (0/3)"
+      },
+      "verifier_catch_rate": {
+        "value": null,
+        "num": 0,
+        "den": 0,
+        "display": "N/A (0/0)"
+      },
+      "verifier_false_alarm_rate": {
+        "value": null,
+        "num": 0,
+        "den": 0,
+        "display": "N/A (0/0)"
+      },
+      "escalation_rate": {
+        "value": 0.0,
+        "num": 0,
+        "den": 32,
+        "display": "0.000 (0/32)"
+      },
+      "mean_cost_units": 0.0165,
+      "mean_cost_ci95": {
+        "mean": 0.0165,
+        "ci_low": 0.0158,
+        "ci_high": 0.0173,
+        "n_groups": 32
+      },
+      "mean_cache_neutral_latency_ms": 144.16,
+      "p95_cache_neutral_latency_ms": 185.8,
+      "mean_wall_clock_latency_ms": 88.35,
+      "calibration": {
+        "ece": 0.0522,
+        "brier": 0.2555,
+        "n_answered": 32,
+        "bins": [
+          {
+            "bin_lo": 0.4,
+            "bin_hi": 0.5,
+            "count": 17,
+            "mean_conf": 0.45,
+            "accuracy": 0.4706
+          },
+          {
+            "bin_lo": 0.5,
+            "bin_hi": 0.6,
+            "count": 7,
+            "mean_conf": 0.5471,
+            "accuracy": 0.5714
+          },
+          {
+            "bin_lo": 0.6,
+            "bin_hi": 0.7,
+            "count": 8,
+            "mean_conf": 0.6438,
+            "accuracy": 0.5
+          }
+        ],
+        "note": "Abstentions excluded per Section 8 / 12AV."
+      },
+      "subgroups": {
+        "A": {
+          "n": 6,
+          "behavioural_accuracy": {
+            "value": 0.3333,
+            "num": 2,
+            "den": 6,
+            "display": "0.333 (2/6)"
+          },
+          "mean_cost_units": 0.016
+        },
+        "B": {
+          "n": 5,
+          "behavioural_accuracy": {
+            "value": 0.6,
+            "num": 3,
+            "den": 5,
+            "display": "0.600 (3/5)"
+          },
+          "mean_cost_units": 0.0153
+        },
+        "C": {
+          "n": 7,
+          "behavioural_accuracy": {
+            "value": 0.5714,
+            "num": 4,
+            "den": 7,
+            "display": "0.571 (4/7)"
+          },
+          "mean_cost_units": 0.016
+        },
+        "D": {
+          "n": 6,
+          "behavioural_accuracy": {
+            "value": 0.5,
+            "num": 3,
+            "den": 6,
+            "display": "0.500 (3/6)"
+          },
+          "mean_cost_units": 0.0173
+        },
+        "E": {
+          "n": 4,
+          "behavioural_accuracy": {
+            "value": 0.25,
+            "num": 1,
+            "den": 4,
+            "display": "0.250 (1/4)"
+          },
+          "mean_cost_units": 0.0195
+        },
+        "F": {
+          "n": 4,
+          "behavioural_accuracy": {
+            "value": 0.75,
+            "num": 3,
+            "den": 4,
+            "display": "0.750 (3/4)"
+          },
+          "mean_cost_units": 0.0156
+        }
+      },
+      "tier_distribution_by_category": {
+        "A": {
+          "S": 6,
+          "M": 0,
+          "L": 0
+        },
+        "B": {
+          "S": 5,
+          "M": 0,
+          "L": 0
+        },
+        "C": {
+          "S": 7,
+          "M": 0,
+          "L": 0
+        },
+        "D": {
+          "S": 6,
+          "M": 0,
+          "L": 0
+        },
+        "E": {
+          "S": 4,
+          "M": 0,
+          "L": 0
+        },
+        "F": {
+          "S": 4,
+          "M": 0,
+          "L": 0
+        }
+      }
+    },
+    "no_escalation": {
+      "n_completed": 32,
+      "n_incomplete": 0,
+      "outcomes": {
+        "correct_answer": 13,
+        "incorrect_answer": 10,
+        "appropriate_abstention": 1,
+        "inappropriate_abstention": 8
+      },
+      "behavioural_accuracy": {
+        "value": 0.4375,
+        "num": 14,
+        "den": 32,
+        "display": "0.438 (14/32)"
+      },
+      "behavioural_accuracy_ci95": {
+        "mean": 0.4346,
+        "ci_low": 0.25,
+        "ci_high": 0.625,
+        "n_groups": 32
+      },
+      "coverage": {
+        "value": 0.7188,
+        "num": 23,
+        "den": 32,
+        "display": "0.719 (23/32)"
+      },
+      "selective_accuracy": {
+        "value": 0.5652,
+        "num": 13,
+        "den": 23,
+        "display": "0.565 (13/23)"
+      },
+      "selective_risk": {
+        "value": 0.4348,
+        "num": 10,
+        "den": 23,
+        "display": "0.435 (10/23)"
+      },
+      "abstention_precision": {
+        "value": 0.1111,
+        "num": 1,
+        "den": 9,
+        "display": "0.111 (1/9)"
+      },
+      "abstention_recall": {
+        "value": 0.3333,
+        "num": 1,
+        "den": 3,
+        "display": "0.333 (1/3)"
+      },
+      "verifier_catch_rate": {
+        "value": 1.0,
+        "num": 1,
+        "den": 1,
+        "display": "1.000 (1/1)"
+      },
+      "verifier_false_alarm_rate": {
+        "value": 0.0,
+        "num": 0,
+        "den": 6,
+        "display": "0.000 (0/6)"
+      },
+      "escalation_rate": {
+        "value": 0.0,
+        "num": 0,
+        "den": 32,
+        "display": "0.000 (0/32)"
+      },
+      "mean_cost_units": 0.2733,
+      "mean_cost_ci95": {
+        "mean": 0.2713,
+        "ci_low": 0.1706,
+        "ci_high": 0.3813,
+        "n_groups": 32
+      },
+      "mean_cache_neutral_latency_ms": 631.53,
+      "p95_cache_neutral_latency_ms": 1378.81,
+      "mean_wall_clock_latency_ms": 51.25,
+      "calibration": {
+        "ece": 0.2607,
+        "brier": 0.3115,
+        "n_answered": 23,
+        "bins": [
+          {
+            "bin_lo": 0.7,
+            "bin_hi": 0.8,
+            "count": 9,
+            "mean_conf": 0.7758,
+            "accuracy": 0.3333
+          },
+          {
+            "bin_lo": 0.8,
+            "bin_hi": 0.9,
+            "count": 10,
+            "mean_conf": 0.8346,
+            "accuracy": 0.8
+          },
+          {
+            "bin_lo": 0.9,
+            "bin_hi": 1.0,
+            "count": 4,
+            "mean_conf": 0.9171,
+            "accuracy": 0.5
+          }
+        ],
+        "note": "Abstentions excluded per Section 8 / 12AV."
+      },
+      "subgroups": {
+        "A": {
+          "n": 6,
+          "behavioural_accuracy": {
+            "value": 0.3333,
+            "num": 2,
+            "den": 6,
+            "display": "0.333 (2/6)"
+          },
+          "mean_cost_units": 0.016
+        },
+        "B": {
+          "n": 5,
+          "behavioural_accuracy": {
+            "value": 0.8,
+            "num": 4,
+            "den": 5,
+            "display": "0.800 (4/5)"
+          },
+          "mean_cost_units": 0.2157
+        },
+        "C": {
+          "n": 7,
+          "behavioural_accuracy": {
+            "value": 0.2857,
+            "num": 2,
+            "den": 7,
+            "display": "0.286 (2/7)"
+          },
+          "mean_cost_units": 0.3078
+        },
+        "D": {
+          "n": 6,
+          "behavioural_accuracy": {
+            "value": 0.5,
+            "num": 3,
+            "den": 6,
+            "display": "0.500 (3/6)"
+          },
+          "mean_cost_units": 0.1107
+        },
+        "E": {
+          "n": 4,
+          "behavioural_accuracy": {
+            "value": 0.25,
+            "num": 1,
+            "den": 4,
+            "display": "0.250 (1/4)"
+          },
+          "mean_cost_units": 0.3871
+        },
+        "F": {
+          "n": 4,
+          "behavioural_accuracy": {
+            "value": 0.5,
+            "num": 2,
+            "den": 4,
+            "display": "0.500 (2/4)"
+          },
+          "mean_cost_units": 0.8013
+        }
+      },
+      "tier_distribution_by_category": {
+        "A": {
+          "S": 6,
+          "M": 0,
+          "L": 0
+        },
+        "B": {
+          "S": 1,
+          "M": 4,
+          "L": 0
+        },
+        "C": {
+          "S": 0,
+          "M": 7,
+          "L": 0
+        },
+        "D": {
+          "S": 3,
+          "M": 3,
+          "L": 0
+        },
+        "E": {
+          "S": 2,
+          "M": 0,
+          "L": 2
+        },
+        "F": {
+          "S": 0,
+          "M": 4,
+          "L": 0
+        }
+      }
+    },
+    "static_rules": {
+      "n_completed": 32,
+      "n_incomplete": 0,
+      "outcomes": {
+        "correct_answer": 16,
+        "incorrect_answer": 16,
+        "appropriate_abstention": 0,
+        "inappropriate_abstention": 0
+      },
+      "behavioural_accuracy": {
+        "value": 0.5,
+        "num": 16,
+        "den": 32,
+        "display": "0.500 (16/32)"
+      },
+      "behavioural_accuracy_ci95": {
+        "mean": 0.5008,
+        "ci_low": 0.3438,
+        "ci_high": 0.6727,
+        "n_groups": 32
+      },
+      "coverage": {
+        "value": 1.0,
+        "num": 32,
+        "den": 32,
+        "display": "1.000 (32/32)"
+      },
+      "selective_accuracy": {
+        "value": 0.5,
+        "num": 16,
+        "den": 32,
+        "display": "0.500 (16/32)"
+      },
+      "selective_risk": {
+        "value": 0.5,
+        "num": 16,
+        "den": 32,
+        "display": "0.500 (16/32)"
+      },
+      "abstention_precision": {
+        "value": null,
+        "num": 0,
+        "den": 0,
+        "display": "N/A (0/0)"
+      },
+      "abstention_recall": {
+        "value": 0.0,
+        "num": 0,
+        "den": 3,
+        "display": "0.000 (0/3)"
+      },
+      "verifier_catch_rate": {
+        "value": 1.0,
+        "num": 1,
+        "den": 1,
+        "display": "1.000 (1/1)"
+      },
+      "verifier_false_alarm_rate": {
+        "value": null,
+        "num": 0,
+        "den": 0,
+        "display": "N/A (0/0)"
+      },
+      "escalation_rate": {
+        "value": 0.0,
+        "num": 0,
+        "den": 32,
+        "display": "0.000 (0/32)"
+      },
+      "mean_cost_units": 0.131,
+      "mean_cost_ci95": {
+        "mean": 0.1294,
+        "ci_low": 0.0904,
+        "ci_high": 0.1767,
+        "n_groups": 32
+      },
+      "mean_cache_neutral_latency_ms": 450.25,
+      "p95_cache_neutral_latency_ms": 689.97,
+      "mean_wall_clock_latency_ms": 62.83,
+      "calibration": {
+        "ece": 0.1719,
+        "brier": 0.2774,
+        "n_answered": 32,
+        "bins": [
+          {
+            "bin_lo": 0.5,
+            "bin_hi": 0.6,
+            "count": 13,
+            "mean_conf": 0.5615,
+            "accuracy": 0.6154
+          },
+          {
+            "bin_lo": 0.6,
+            "bin_hi": 0.7,
+            "count": 13,
+            "mean_conf": 0.6423,
+            "accuracy": 0.3077
+          },
+          {
+            "bin_lo": 0.7,
+            "bin_hi": 0.8,
+            "count": 6,
+            "mean_conf": 0.7417,
+            "accuracy": 0.6667
+          }
+        ],
+        "note": "Abstentions excluded per Section 8 / 12AV."
+      },
+      "subgroups": {
+        "A": {
+          "n": 6,
+          "behavioural_accuracy": {
+            "value": 0.5,
+            "num": 3,
+            "den": 6,
+            "display": "0.500 (3/6)"
+          },
+          "mean_cost_units": 0.0281
+        },
+        "B": {
+          "n": 5,
+          "behavioural_accuracy": {
+            "value": 0.8,
+            "num": 4,
+            "den": 5,
+            "display": "0.800 (4/5)"
+          },
+          "mean_cost_units": 0.0993
+        },
+        "C": {
+          "n": 7,
+          "behavioural_accuracy": {
+            "value": 0.2857,
+            "num": 2,
+            "den": 7,
+            "display": "0.286 (2/7)"
+          },
+          "mean_cost_units": 0.2065
+        },
+        "D": {
+          "n": 6,
+          "behavioural_accuracy": {
+            "value": 0.6667,
+            "num": 4,
+            "den": 6,
+            "display": "0.667 (4/6)"
+          },
+          "mean_cost_units": 0.1107
+        },
+        "E": {
+          "n": 4,
+          "behavioural_accuracy": {
+            "value": 0.25,
+            "num": 1,
+            "den": 4,
+            "display": "0.250 (1/4)"
+          },
+          "mean_cost_units": 0.2568
+        },
+        "F": {
+          "n": 4,
+          "behavioural_accuracy": {
+            "value": 0.5,
+            "num": 2,
+            "den": 4,
+            "display": "0.500 (2/4)"
+          },
+          "mean_cost_units": 0.0972
+        }
+      },
+      "tier_distribution_by_category": {
+        "A": {
+          "S": 5,
+          "M": 1,
+          "L": 0
+        },
+        "B": {
+          "S": 1,
+          "M": 4,
+          "L": 0
+        },
+        "C": {
+          "S": 0,
+          "M": 7,
+          "L": 0
+        },
+        "D": {
+          "S": 0,
+          "M": 6,
+          "L": 0
+        },
+        "E": {
+          "S": 0,
+          "M": 3,
+          "L": 1
+        },
+        "F": {
+          "S": 0,
+          "M": 4,
+          "L": 0
+        }
+      }
+    }
+  },
+  "adaptive_trained": {
+    "status": "SKIPPED",
+    "reason": "no trusted trained artifact (optional SHOULD learner deferred)"
+  },
+  "paired_bootstrap_adaptive_cold_vs_fixed_max": {
+    "diff_mean": -0.1961,
+    "ci_low": -0.4062,
+    "ci_high": 0.0312,
+    "n_groups": 32
+  },
+  "charts": [
+    "/home/user/NeuroRoute/workspace/neuroroute/results/charts/01_pareto_cost_vs_accuracy.png",
+    "/home/user/NeuroRoute/workspace/neuroroute/results/charts/02_latency_mean_p95.png",
+    "/home/user/NeuroRoute/workspace/neuroroute/results/charts/03_mean_cost.png",
+    "/home/user/NeuroRoute/workspace/neuroroute/results/charts/04_tier_distribution_by_category.png",
+    "/home/user/NeuroRoute/workspace/neuroroute/results/charts/05_reliability_diagram.png",
+    "/home/user/NeuroRoute/workspace/neuroroute/results/charts/06_escalation_and_abstain.png",
+    "/home/user/NeuroRoute/workspace/neuroroute/results/charts/07_ablation_impact.png",
+    "/home/user/NeuroRoute/workspace/neuroroute/results/charts/08_cold_vs_trained_status.png"
+  ]
+}
