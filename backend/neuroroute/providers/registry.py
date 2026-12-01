@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import os
 import random
+from collections.abc import AsyncIterator
 from typing import Any
 
 from neuroroute.core.config import AppConfig, ModelTierConfig
@@ -22,6 +23,7 @@ from neuroroute.providers.base import (
     PaidSpendGuard,
     ProviderCallLedger,
     ProviderTransientError,
+    compute_max_request_cost_usd,
 )
 from neuroroute.providers.cache import ResponseCache
 from neuroroute.providers.gemini import GeminiProvider
@@ -54,7 +56,7 @@ class ProviderRegistry:
         self.providers: dict[str, LLMProvider] = {
             "mock": mock_provider or MockProvider(),
             "groq": GroqProvider(),
-            "openrouter": OpenRouterProvider(),
+            "openrouter": OpenRouterProvider(spend_guard=self.spend_guard),
             "gemini": GeminiProvider(),
         }
         self._limiters: dict[str, TokenBucketRateLimiter] = {}
@@ -149,11 +151,23 @@ class ProviderRegistry:
             if provider is None:
                 continue
 
-            # Paid-spend guard check before cache lookup (never serves blocked live tiers)
-            reserved_pre = await self.spend_guard.check_and_reserve(
-                cand.provider, cand.model_id, cand.billing
+            cand_req = req.model_copy(
+                update={
+                    "tier": tier.upper(),
+                    "model_id": cand.model_id,
+                    "family": cand.family,
+                    "billing": cand.billing,
+                }
             )
-            await self.spend_guard.reconcile(reserved_pre, 0.0)
+            est_usd = compute_max_request_cost_usd(cand, cand_req)
+
+            # Paid-spend guard check before cache lookup (never serves blocked live tiers)
+            await self.spend_guard.check_policy(
+                cand.provider,
+                cand.model_id,
+                cand.billing,
+                estimated_cost_usd=est_usd,
+            )
 
             params: dict[str, Any] = {
                 "temperature": req.temperature,
@@ -190,14 +204,6 @@ class ProviderRegistry:
             if breaker.is_open():
                 continue
 
-            cand_req = req.model_copy(
-                update={
-                    "tier": tier.upper(),
-                    "model_id": cand.model_id,
-                    "family": cand.family,
-                    "billing": cand.billing,
-                }
-            )
             limiter = self._get_limiter(f"{cand.provider}:{cand.model_id}", cand.rate_limits.rpm)
             max_attempts = 1 if cand.provider == "mock" else 3
             gen_once = getattr(provider, "generate_once", None)
@@ -205,18 +211,30 @@ class ProviderRegistry:
             for attempt in range(max_attempts):
                 is_retry = attempt > 0
                 reserved_usd = await self.spend_guard.check_and_reserve(
-                    cand.provider, cand.model_id, cand.billing
+                    cand.provider,
+                    cand.model_id,
+                    cand.billing,
+                    estimated_cost_usd=est_usd,
                 )
+                call_dispatched = False
                 try:
                     await self.ledger.reserve_call(
                         cand.provider, is_retry=is_retry, is_fallback=is_fallback
                     )
-                except Exception:
-                    await self.spend_guard.reconcile(reserved_usd, 0.0)
+                    await limiter.acquire()
+                except BaseException:
+                    await self.spend_guard.reconcile(
+                        reserved_usd,
+                        0.0,
+                        billing=cand.billing,
+                        call_dispatched=False,
+                        provider=cand.provider,
+                        model_id=cand.model_id,
+                    )
                     raise
 
-                await limiter.acquire()
                 try:
+                    call_dispatched = True
                     if callable(gen_once):
                         res = await gen_once(cand_req)
                     else:
@@ -224,9 +242,18 @@ class ProviderRegistry:
                     breaker.record_success()
                     await self.ledger.record_tokens(cand.provider, res.tokens_in, res.tokens_out)
                     actual_usd = (
-                        res.actual_provider_cost.amount if res.actual_provider_cost else 0.0
+                        res.actual_provider_cost.amount
+                        if res.actual_provider_cost is not None
+                        else None
                     )
-                    await self.spend_guard.reconcile(reserved_usd, actual_usd)
+                    await self.spend_guard.reconcile(
+                        reserved_usd,
+                        actual_usd,
+                        billing=cand.billing,
+                        call_dispatched=True,
+                        provider=cand.provider,
+                        model_id=cand.model_id,
+                    )
 
                     cost_units = CostMeter.llm_cost_units(res.tokens_in, res.tokens_out, cand)
                     self.cache.put(
@@ -245,7 +272,14 @@ class ProviderRegistry:
                     )
                     return res
                 except ProviderTransientError as exc:
-                    await self.spend_guard.reconcile(reserved_usd, 0.0)
+                    await self.spend_guard.reconcile(
+                        reserved_usd,
+                        None,
+                        billing=cand.billing,
+                        call_dispatched=call_dispatched,
+                        provider=cand.provider,
+                        model_id=cand.model_id,
+                    )
                     last_err = NeuroRouteError(
                         ErrorCode.RATE_LIMITED,
                         f"{cand.provider} transient failure: {exc}",
@@ -257,23 +291,170 @@ class ProviderRegistry:
                         continue
                     breaker.record_failure()
                 except NeuroRouteError as exc:
-                    await self.spend_guard.reconcile(reserved_usd, 0.0)
+                    await self.spend_guard.reconcile(
+                        reserved_usd,
+                        None,
+                        billing=cand.billing,
+                        call_dispatched=call_dispatched,
+                        provider=cand.provider,
+                        model_id=cand.model_id,
+                    )
                     if exc.code in (ErrorCode.PAID_PROVIDER_BLOCKED, ErrorCode.BUDGET_EXHAUSTED):
                         raise
                     breaker.record_failure()
                     last_err = exc
                     break
                 except Exception as exc:
-                    await self.spend_guard.reconcile(reserved_usd, 0.0)
+                    await self.spend_guard.reconcile(
+                        reserved_usd,
+                        None,
+                        billing=cand.billing,
+                        call_dispatched=call_dispatched,
+                        provider=cand.provider,
+                        model_id=cand.model_id,
+                    )
                     breaker.record_failure()
                     last_err = exc
                     break
+                except BaseException:
+                    await self.spend_guard.reconcile(
+                        reserved_usd,
+                        None,
+                        billing=cand.billing,
+                        call_dispatched=call_dispatched,
+                        provider=cand.provider,
+                        model_id=cand.model_id,
+                    )
+                    raise
 
         if isinstance(last_err, NeuroRouteError):
             raise last_err
         raise NeuroRouteError(
             ErrorCode.RATE_LIMITED,
             f"All providers failed for tier {tier}: {last_err}",
+            status_code=503,
+        )
+
+    async def stream_generate(
+        self,
+        tier: str,
+        req: GenerationRequest,
+        *,
+        strict_live: bool = False,
+        allow_mock_fallback: bool = True,
+    ) -> AsyncIterator[str]:
+        """Guarded streaming dispatch enforcing spend bounds, ledger, limiter, and fallback."""
+        cfg = self.resolve_tier_config(tier, strict_live=strict_live)
+        candidates: list[ModelTierConfig] = [cfg]
+
+        for fb_name in cfg.fallback_chain:
+            fb_cfg = self.config.models.tiers.get(fb_name)
+            if fb_cfg is not None:
+                candidates.append(fb_cfg)
+
+        if allow_mock_fallback and not strict_live and cfg.provider != "mock":
+            mock_fb = self.config.models.mock_tiers.get(tier.upper())
+            if mock_fb is not None:
+                candidates.append(mock_fb)
+
+        last_err: Exception | None = None
+        for idx, cand in enumerate(candidates):
+            is_fallback = idx > 0
+            provider = self.providers.get(cand.provider)
+            if provider is None:
+                continue
+
+            cand_req = req.model_copy(
+                update={
+                    "tier": tier.upper(),
+                    "model_id": cand.model_id,
+                    "family": cand.family,
+                    "billing": cand.billing,
+                }
+            )
+            est_usd = compute_max_request_cost_usd(cand, cand_req)
+            breaker = self._get_breaker(f"{cand.provider}:{cand.model_id}")
+            if breaker.is_open():
+                continue
+
+            limiter = self._get_limiter(f"{cand.provider}:{cand.model_id}", cand.rate_limits.rpm)
+            reserved_usd = await self.spend_guard.check_and_reserve(
+                cand.provider,
+                cand.model_id,
+                cand.billing,
+                estimated_cost_usd=est_usd,
+            )
+            call_dispatched = False
+            reconciled = False
+            try:
+                await self.ledger.reserve_call(
+                    cand.provider, is_retry=False, is_fallback=is_fallback
+                )
+                await limiter.acquire()
+                call_dispatched = True
+                raw_stream = getattr(provider, "_stream_generate_raw", None)
+                if callable(raw_stream):
+                    async for chunk in raw_stream(cand_req):
+                        yield chunk
+                else:
+                    res = await provider.generate(cand_req)
+                    if res.text:
+                        yield res.text
+                breaker.record_success()
+                await self.spend_guard.reconcile(
+                    reserved_usd,
+                    None,
+                    billing=cand.billing,
+                    call_dispatched=True,
+                    provider=cand.provider,
+                    model_id=cand.model_id,
+                )
+                reconciled = True
+                return
+            except NeuroRouteError as exc:
+                last_err = exc
+                if not reconciled:
+                    await self.spend_guard.reconcile(
+                        reserved_usd,
+                        None if call_dispatched else 0.0,
+                        billing=cand.billing,
+                        call_dispatched=call_dispatched,
+                        provider=cand.provider,
+                        model_id=cand.model_id,
+                    )
+                    reconciled = True
+                if exc.code in (ErrorCode.PAID_PROVIDER_BLOCKED, ErrorCode.BUDGET_EXHAUSTED):
+                    raise
+                breaker.record_failure()
+            except Exception as exc:
+                last_err = exc
+                if not reconciled:
+                    await self.spend_guard.reconcile(
+                        reserved_usd,
+                        None if call_dispatched else 0.0,
+                        billing=cand.billing,
+                        call_dispatched=call_dispatched,
+                        provider=cand.provider,
+                        model_id=cand.model_id,
+                    )
+                    reconciled = True
+                breaker.record_failure()
+            finally:
+                if not reconciled:
+                    await self.spend_guard.reconcile(
+                        reserved_usd,
+                        None if call_dispatched else 0.0,
+                        billing=cand.billing,
+                        call_dispatched=call_dispatched,
+                        provider=cand.provider,
+                        model_id=cand.model_id,
+                    )
+
+        if isinstance(last_err, NeuroRouteError):
+            raise last_err
+        raise NeuroRouteError(
+            ErrorCode.RATE_LIMITED,
+            f"All providers failed streaming for tier {tier}: {last_err}",
             status_code=503,
         )
 

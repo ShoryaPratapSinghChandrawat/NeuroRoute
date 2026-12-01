@@ -50,6 +50,10 @@ class ModelTierConfig(BaseModel):
     capabilities: list[str] = Field(default_factory=lambda: ["text"])
     cost_units_per_1k_in: float = 0.1
     cost_units_per_1k_out: float = 0.3
+    usd_per_1k_in: float | None = None
+    usd_per_1k_out: float | None = None
+    usd_per_image: float | None = None
+    max_input_tokens: int | None = None
     rate_limits: RateLimitConfig = Field(default_factory=RateLimitConfig)
     timeout_s: float = 30.0
     max_concurrency: int = 4

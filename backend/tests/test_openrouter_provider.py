@@ -9,7 +9,7 @@ import httpx
 import pytest
 from neuroroute.components.retriever import HybridRetriever
 from neuroroute.core.config import load_config
-from neuroroute.core.schemas import NeuroRouteError
+from neuroroute.core.schemas import ErrorCode, NeuroRouteError
 from neuroroute.eval.smoke import required_live_providers, run_smoke_test
 from neuroroute.providers.base import GenerationRequest, PaidSpendGuard, ProviderCallLedger
 from neuroroute.providers.openrouter import OpenRouterProvider, classify_openrouter_pricing
@@ -138,6 +138,7 @@ async def test_openrouter_streaming_never_leaks_reasoning() -> None:
                 tier="S",
                 model_id="openai/gpt-oss-20b",
                 family="gpt-oss",
+                billing="free",
                 messages=[{"role": "user", "content": "Hi"}],
             )
         )
@@ -145,6 +146,21 @@ async def test_openrouter_streaming_never_leaks_reasoning() -> None:
     joined = "".join(chunks)
     assert joined == "Hello world"
     assert "SECRET_THINK" not in joined
+
+    # Direct streaming with unknown or paid billing must fail closed
+    for blocked_billing in ("unknown", "paid"):
+        with pytest.raises(NeuroRouteError) as exc_blk:
+            async for _ in prov.stream_generate(
+                GenerationRequest(
+                    tier="S",
+                    model_id="openai/gpt-oss-20b",
+                    family="gpt-oss",
+                    billing=blocked_billing,
+                    messages=[{"role": "user", "content": "Hi"}],
+                )
+            ):
+                pass
+        assert exc_blk.value.code == ErrorCode.PAID_PROVIDER_BLOCKED
 
 
 @pytest.mark.asyncio

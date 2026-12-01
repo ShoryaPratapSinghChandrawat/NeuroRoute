@@ -6,7 +6,7 @@ import json
 import os
 import time
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential_jitter
@@ -16,8 +16,13 @@ from neuroroute.providers.base import (
     GenerationRequest,
     GenerationResult,
     LLMProvider,
+    PaidSpendGuard,
     ProviderTransientError,
+    compute_max_request_cost_usd,
 )
+
+if TYPE_CHECKING:
+    from neuroroute.core.config import ModelTierConfig
 
 
 def classify_openrouter_pricing(pricing: dict[str, Any] | None) -> str:
@@ -56,12 +61,18 @@ class OpenRouterProvider(LLMProvider):
         api_key: str | None = None,
         timeout_s: float = 30.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        spend_guard: PaidSpendGuard | None = None,
     ) -> None:
         self.api_key = (
             api_key if api_key is not None else os.getenv("OPENROUTER_API_KEY", "")
         ).strip()
         self.timeout_s = timeout_s
         self._transport = transport
+        # Fail-closed guard when stream_generate is called directly without ProviderRegistry
+        self._spend_guard = spend_guard or PaidSpendGuard(
+            allow_paid_providers=False,
+            max_actual_cost_usd=0.0,
+        )
 
     @property
     def is_configured(self) -> bool:
@@ -301,8 +312,8 @@ class OpenRouterProvider(LLMProvider):
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return self._parse_response(req, data, elapsed_ms)
 
-    async def stream_generate(self, req: GenerationRequest) -> AsyncIterator[str]:
-        """Stream chat completion content deltas (never yielding separate reasoning fields)."""
+    async def _stream_generate_raw(self, req: GenerationRequest) -> AsyncIterator[str]:
+        """Raw SSE stream (caller must hold PaidSpendGuard reservation and ledger slot)."""
         if not self.is_configured:
             raise NeuroRouteError(
                 ErrorCode.RATE_LIMITED,
@@ -335,3 +346,39 @@ class OpenRouterProvider(LLMProvider):
                     content = delta.get("content")
                     if content:
                         yield content
+
+    async def stream_generate(
+        self,
+        req: GenerationRequest,
+        *,
+        tier_config: ModelTierConfig | None = None,
+    ) -> AsyncIterator[str]:
+        """Guarded streaming entry point (blocks paid/unknown without policy & bounds)."""
+        est_usd: float | None
+        if req.billing == "free":
+            est_usd = 0.0
+        elif tier_config is not None:
+            est_usd = compute_max_request_cost_usd(tier_config, req)
+        else:
+            est_usd = None
+
+        reserved_usd = await self._spend_guard.check_and_reserve(
+            "openrouter",
+            req.model_id,
+            req.billing,
+            estimated_cost_usd=est_usd,
+        )
+        call_dispatched = False
+        try:
+            call_dispatched = True
+            async for chunk in self._stream_generate_raw(req):
+                yield chunk
+        finally:
+            await self._spend_guard.reconcile(
+                reserved_usd,
+                None,
+                billing=req.billing,
+                call_dispatched=call_dispatched,
+                provider="openrouter",
+                model_id=req.model_id,
+            )

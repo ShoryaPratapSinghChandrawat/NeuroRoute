@@ -320,3 +320,194 @@ async def test_health_models_auto_mode_missing_verifier_key_reports_unavailable(
     reg = ProviderRegistry(cfg)
     info = await reg.health_models(query_live=False)
     assert info["independent_verifier_available"] is False
+
+
+@pytest.mark.asyncio
+async def test_financial_guard_blocks_unknown_unpriced_and_huge_bound(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """NR-CODEX-004: block unknown/unpriced paid calls and pre-reserve conservative bounds."""
+    from neuroroute.providers.base import compute_max_request_cost_usd
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
+    http_calls = {"n": 0}
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        http_calls["n"] += 1
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    # 1. billing="unknown" blocked EVEN when allow_paid_providers=True & budget=$10
+    cfg = load_config()
+    cfg.provider_mode = "auto"
+    cfg.policy.allow_paid_providers = True
+    cfg.policy.max_actual_cost_usd = 10.0
+    cfg.models.tiers["S"].provider = "openrouter"
+    cfg.models.tiers["S"].billing = "unknown"
+    reg = ProviderRegistry(cfg, cache=ResponseCache(tmp_path / "f1.db", enabled=False))
+    reg.providers["openrouter"] = OpenRouterProvider(
+        api_key="or-test-key", transport=httpx.MockTransport(handler), spend_guard=reg.spend_guard
+    )
+    req = GenerationRequest(messages=[{"role": "user", "content": "hi"}], tier="S", max_tokens=100)
+    with pytest.raises(NeuroRouteError) as exc1:
+        await reg.invoke("S", req, strict_live=True)
+    assert exc1.value.code == ErrorCode.PAID_PROVIDER_BLOCKED
+    assert http_calls["n"] == 0
+
+    # 2. billing="paid" with missing USD pricing blocked fail-closed
+    cfg.models.tiers["S"].billing = "paid"
+    cfg.models.tiers["S"].usd_per_1k_in = None
+    cfg.models.tiers["S"].usd_per_1k_out = None
+    with pytest.raises(NeuroRouteError) as exc2:
+        await reg.invoke("S", req, strict_live=True)
+    assert exc2.value.code == ErrorCode.PAID_PROVIDER_BLOCKED
+    assert http_calls["n"] == 0
+
+    # 3. Large max_tokens / prompt exceeding cap is blocked pre-dispatch
+    cfg.policy.max_actual_cost_usd = 0.05
+    cfg.models.tiers["S"].usd_per_1k_in = 0.01
+    cfg.models.tiers["S"].usd_per_1k_out = 0.02
+    reg_tight = ProviderRegistry(cfg, cache=ResponseCache(tmp_path / "f2.db", enabled=False))
+    reg_tight.providers["openrouter"] = OpenRouterProvider(
+        api_key="or-test-key",
+        transport=httpx.MockTransport(handler),
+        spend_guard=reg_tight.spend_guard,
+    )
+    huge_req = GenerationRequest(
+        messages=[{"role": "user", "content": "x" * 20000}],
+        tier="S",
+        max_tokens=4096,
+    )
+    est = compute_max_request_cost_usd(cfg.models.tiers["S"], huge_req)
+    assert est > 0.05
+    with pytest.raises(NeuroRouteError) as exc3:
+        await reg_tight.invoke("S", huge_req, strict_live=True)
+    assert exc3.value.code == ErrorCode.PAID_PROVIDER_BLOCKED
+    assert http_calls["n"] == 0
+
+
+@pytest.mark.asyncio
+async def test_financial_guard_conservative_reconcile_missing_cost_fail_cancel_breach_and_stream(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """NR-CODEX-004: missing cost, dispatched fail/cancel, overrun breach, guarded streaming."""
+    import asyncio
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
+    cfg = load_config()
+    cfg.provider_mode = "auto"
+    cfg.policy.allow_paid_providers = True
+    cfg.policy.max_actual_cost_usd = 0.02
+    cfg.models.tiers["S"].provider = "openrouter"
+    cfg.models.tiers["S"].billing = "paid"
+    cfg.models.tiers["S"].usd_per_1k_in = 0.01
+    cfg.models.tiers["S"].usd_per_1k_out = 0.01
+    req = GenerationRequest(
+        messages=[{"role": "user", "content": "hello world"}],
+        tier="S",
+        max_tokens=500,
+    )
+
+    # 1. Missing actual cost (no usage.cost) -> charges conservative reserved bound, NOT $0.00
+    def no_cost_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "m",
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+            },
+        )
+
+    reg = ProviderRegistry(cfg, cache=ResponseCache(tmp_path / "r1.db", enabled=False))
+    reg.providers["openrouter"] = OpenRouterProvider(
+        api_key="or-test-key",
+        transport=httpx.MockTransport(no_cost_handler),
+        spend_guard=reg.spend_guard,
+    )
+    await reg.invoke("S", req, strict_live=True)
+    assert reg.spend_guard.spent_usd > 0.0
+    assert reg.spend_guard.reserved_usd == 0.0
+    assert any(
+        e["event"] == "missing_actual_cost_charged_reserved" for e in reg.spend_guard.audit_events
+    )
+    # 3rd call (total 3 > $0.02 cap since each ~0.0072) is blocked on budget exhaustion
+    await reg.invoke("S", req, strict_live=True)
+    with pytest.raises(NeuroRouteError) as exc_cap:
+        await reg.invoke("S", req, strict_live=True)
+    assert exc_cap.value.code == ErrorCode.PAID_PROVIDER_BLOCKED
+
+    # 2. Failed dispatched HTTP 400 still retains reserved bound; pre-dispatch cap releases
+    cfg.policy.max_actual_cost_usd = 0.05
+    reg_err = ProviderRegistry(cfg, cache=ResponseCache(tmp_path / "r2.db", enabled=False))
+    reg_err.providers["openrouter"] = OpenRouterProvider(
+        api_key="or-test-key",
+        transport=httpx.MockTransport(lambda _: httpx.Response(400, text="bad request")),
+        spend_guard=reg_err.spend_guard,
+    )
+    with pytest.raises(NeuroRouteError):
+        await reg_err.invoke("S", req, strict_live=True)
+    assert reg_err.spend_guard.spent_usd > 0.0
+    assert reg_err.spend_guard.reserved_usd == 0.0
+
+    # Pre-dispatch rejection (ledger cap=0) releases reservation to $0 spent
+    reg_predisp = ProviderRegistry(
+        cfg,
+        ledger=ProviderCallLedger(max_calls=0),
+        cache=ResponseCache(tmp_path / "r3.db", enabled=False),
+    )
+    with pytest.raises(NeuroRouteError) as exc_budget:
+        await reg_predisp.invoke("S", req, strict_live=True)
+    assert exc_budget.value.code == ErrorCode.BUDGET_EXHAUSTED
+    assert reg_predisp.spend_guard.spent_usd == 0.0
+    assert reg_predisp.spend_guard.reserved_usd == 0.0
+
+    # 3. CancelledError after dispatch releases reservation & charges conservative bound
+    reg_cancel = ProviderRegistry(cfg, cache=ResponseCache(tmp_path / "r4.db", enabled=False))
+
+    class _CancelProv:
+        name = "openrouter"
+
+        async def generate_once(self, _req):
+            raise asyncio.CancelledError()
+
+    reg_cancel.providers["openrouter"] = _CancelProv()  # type: ignore[assignment]
+    with pytest.raises(asyncio.CancelledError):
+        await reg_cancel.invoke("S", req, strict_live=True)
+    assert reg_cancel.spend_guard.spent_usd > 0.0
+    assert reg_cancel.spend_guard.reserved_usd == 0.0
+
+    # 4. Actual cost > reserved triggers breach flag blocking subsequent paid calls
+    def overrun_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "m",
+                "choices": [{"message": {"content": "expensive"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "cost": 0.03},
+            },
+        )
+
+    reg_breach = ProviderRegistry(cfg, cache=ResponseCache(tmp_path / "r5.db", enabled=False))
+    reg_breach.providers["openrouter"] = OpenRouterProvider(
+        api_key="or-test-key",
+        transport=httpx.MockTransport(overrun_handler),
+        spend_guard=reg_breach.spend_guard,
+    )
+    await reg_breach.invoke("S", req, strict_live=True)
+    assert reg_breach.spend_guard.is_breached is True
+    with pytest.raises(NeuroRouteError) as exc_br:
+        await reg_breach.invoke("S", req, strict_live=True)
+    assert exc_br.value.code == ErrorCode.PAID_PROVIDER_BLOCKED
+
+    # 5. Guarded ProviderRegistry.stream_generate enforces spend bounds and reconciles
+    sse = 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n'
+    reg_stream = ProviderRegistry(cfg, cache=ResponseCache(tmp_path / "r6.db", enabled=False))
+    reg_stream.providers["openrouter"] = OpenRouterProvider(
+        api_key="or-test-key",
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, content=sse.encode("utf-8"))),
+        spend_guard=reg_stream.spend_guard,
+    )
+    chunks = [c async for c in reg_stream.stream_generate("S", req, strict_live=True)]
+    assert "".join(chunks) == "hi"
+    assert reg_stream.spend_guard.spent_usd > 0.0
+    assert reg_stream.spend_guard.reserved_usd == 0.0

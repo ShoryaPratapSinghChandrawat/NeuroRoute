@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from neuroroute.core.config import ModelTierConfig
 
 from pydantic import BaseModel, Field
 
@@ -75,6 +79,77 @@ class LLMProvider(ABC):
         return []
 
 
+def compute_max_request_cost_usd(
+    tier_cfg: ModelTierConfig,
+    req: GenerationRequest,
+) -> float:
+    """Compute a conservative upper-bound USD request cost before provider dispatch.
+
+    - Mock / billing='free' -> 0.0
+    - billing='unknown' -> blocked fail-closed (PAID_PROVIDER_BLOCKED)
+    - billing='paid' -> requires explicit non-negative finite USD unit prices (> 0 total);
+      otherwise raises PAID_PROVIDER_BLOCKED.
+    """
+    if tier_cfg.provider == "mock" or tier_cfg.billing == "free":
+        return 0.0
+
+    if tier_cfg.billing != "paid":
+        raise NeuroRouteError(
+            ErrorCode.PAID_PROVIDER_BLOCKED,
+            (
+                f"Model '{tier_cfg.model_id}' on provider '{tier_cfg.provider}' has "
+                f"billing='{tier_cfg.billing}' and cannot be price-bounded fail-safely."
+            ),
+            status_code=403,
+        )
+
+    usd_in = tier_cfg.usd_per_1k_in
+    usd_out = tier_cfg.usd_per_1k_out
+    usd_img = tier_cfg.usd_per_image if tier_cfg.usd_per_image is not None else 0.0
+    if (
+        usd_in is None
+        or usd_out is None
+        or not math.isfinite(usd_in)
+        or not math.isfinite(usd_out)
+        or not math.isfinite(usd_img)
+        or usd_in < 0.0
+        or usd_out < 0.0
+        or usd_img < 0.0
+    ):
+        raise NeuroRouteError(
+            ErrorCode.PAID_PROVIDER_BLOCKED,
+            (
+                f"Paid model '{tier_cfg.model_id}' on '{tier_cfg.provider}' is missing valid "
+                "USD pricing bounds (usd_per_1k_in / usd_per_1k_out)."
+            ),
+            status_code=403,
+        )
+
+    msg_chars = sum(len(str(m.get("content", ""))) + 32 for m in req.messages)
+    est_in_tokens = max(msg_chars // 2 + 64, 64)
+    if req.image_b64 and usd_img == 0.0:
+        est_in_tokens += 2048
+    if tier_cfg.max_input_tokens is not None and tier_cfg.max_input_tokens > 0:
+        est_in_tokens = max(est_in_tokens, 64)
+    max_out_tokens = max(int(req.max_tokens), 1)
+    raw_cost = (
+        (est_in_tokens / 1000.0) * usd_in
+        + (max_out_tokens / 1000.0) * usd_out
+        + (usd_img if req.image_b64 else 0.0)
+    )
+    conservative = round(raw_cost * 1.20, 8)
+    if not math.isfinite(conservative) or conservative <= 0.0:
+        raise NeuroRouteError(
+            ErrorCode.PAID_PROVIDER_BLOCKED,
+            (
+                f"Paid model '{tier_cfg.model_id}' produced non-positive upper-bound USD estimate "
+                f"({conservative}); blocking fail-closed."
+            ),
+            status_code=403,
+        )
+    return conservative
+
+
 class PaidSpendGuard:
     """Blocks billable or unknown-billing live models unless explicitly enabled (12AI, AZ)."""
 
@@ -84,59 +159,212 @@ class PaidSpendGuard:
         max_actual_cost_usd: float = 0.0,
     ) -> None:
         self.allow_paid_providers = allow_paid_providers
-        self.max_actual_cost_usd = max(0.0, max_actual_cost_usd)
+        self.max_actual_cost_usd = max(0.0, float(max_actual_cost_usd))
         self._lock = asyncio.Lock()
         self._reserved_usd: float = 0.0
         self._spent_usd: float = 0.0
+        self._breached: bool = False
+        self._breach_reason: str | None = None
+        self.audit_events: list[dict[str, Any]] = []
+
+    @property
+    def spent_usd(self) -> float:
+        return self._spent_usd
+
+    @property
+    def reserved_usd(self) -> float:
+        return self._reserved_usd
+
+    @property
+    def is_breached(self) -> bool:
+        return self._breached
+
+    @property
+    def breach_reason(self) -> str | None:
+        return self._breach_reason
+
+    def _validate_paid_request(
+        self,
+        provider: str,
+        model_id: str,
+        billing: BillingStatus,
+        estimated_cost_usd: float | None,
+    ) -> float:
+        if provider == "mock" or billing == "free":
+            return 0.0
+
+        if billing != "paid":
+            raise NeuroRouteError(
+                ErrorCode.PAID_PROVIDER_BLOCKED,
+                (
+                    f"Model '{model_id}' on provider '{provider}' has billing='{billing}' "
+                    "and is blocked even when allow_paid_providers=true."
+                ),
+                status_code=403,
+            )
+
+        if not self.allow_paid_providers or self.max_actual_cost_usd <= 0.0:
+            raise NeuroRouteError(
+                ErrorCode.PAID_PROVIDER_BLOCKED,
+                (
+                    f"Model '{model_id}' on provider '{provider}' has billing='{billing}' "
+                    "and is blocked. Enable allow_paid_providers with nonzero max_actual_cost_usd."
+                ),
+                status_code=403,
+            )
+
+        if self._breached:
+            raise NeuroRouteError(
+                ErrorCode.PAID_PROVIDER_BLOCKED,
+                (
+                    f"Paid spend cap previously breached ({self._breach_reason}); "
+                    "blocking further paid calls."
+                ),
+                status_code=403,
+            )
+
+        if (
+            estimated_cost_usd is None
+            or not math.isfinite(estimated_cost_usd)
+            or estimated_cost_usd <= 0.0
+        ):
+            raise NeuroRouteError(
+                ErrorCode.PAID_PROVIDER_BLOCKED,
+                (
+                    f"Paid model '{model_id}' on provider '{provider}' missing positive "
+                    "conservative upper-bound USD estimate."
+                ),
+                status_code=403,
+            )
+        return float(estimated_cost_usd)
+
+    async def check_policy(
+        self,
+        provider: str,
+        model_id: str,
+        billing: BillingStatus,
+        estimated_cost_usd: float | None = None,
+    ) -> float:
+        """Validate billing policy and available spend headroom without reserving."""
+        est = self._validate_paid_request(provider, model_id, billing, estimated_cost_usd)
+        if est == 0.0:
+            return 0.0
+        async with self._lock:
+            if self._breached:
+                raise NeuroRouteError(
+                    ErrorCode.PAID_PROVIDER_BLOCKED,
+                    f"Paid spend cap previously breached ({self._breach_reason}).",
+                    status_code=403,
+                )
+            if self._spent_usd + self._reserved_usd + est > self.max_actual_cost_usd:
+                raise NeuroRouteError(
+                    ErrorCode.PAID_PROVIDER_BLOCKED,
+                    (
+                        f"Spend cap exceeded: max_actual_cost_usd={self.max_actual_cost_usd}, "
+                        f"spent={self._spent_usd:.6f}, reserved={self._reserved_usd:.6f}"
+                    ),
+                    status_code=403,
+                )
+            return est
 
     async def check_and_reserve(
         self,
         provider: str,
         model_id: str,
         billing: BillingStatus,
-        estimated_cost_usd: float = 0.01,
+        estimated_cost_usd: float | None = None,
     ) -> float:
-        """Verify billing policy and atomically reserve spend before dispatch.
-
-        Mock provider / mock models are always billing=free and never blocked.
-        """
-        if provider == "mock":
+        """Verify billing policy and atomically reserve spend before dispatch."""
+        est = self._validate_paid_request(provider, model_id, billing, estimated_cost_usd)
+        if est == 0.0:
             return 0.0
-
-        if billing == "free":
-            return 0.0
-
-        # billing is 'paid' or 'unknown' (unknown treated as paid/blocked)
-        if not self.allow_paid_providers or self.max_actual_cost_usd <= 0.0:
-            raise NeuroRouteError(
-                ErrorCode.PAID_PROVIDER_BLOCKED,
-                (
-                    f"Model '{model_id}' on provider '{provider}' has billing='{billing}' "
-                    "and is blocked. Set billing: free after verifying provider docs/console, "
-                    "or explicitly enable allow_paid_providers with a nonzero max_actual_cost_usd."
-                ),
-                status_code=403,
-            )
 
         async with self._lock:
-            est = max(estimated_cost_usd, 0.0)
+            if self._breached:
+                raise NeuroRouteError(
+                    ErrorCode.PAID_PROVIDER_BLOCKED,
+                    f"Paid spend cap previously breached ({self._breach_reason}).",
+                    status_code=403,
+                )
             if self._spent_usd + self._reserved_usd + est > self.max_actual_cost_usd:
                 raise NeuroRouteError(
                     ErrorCode.PAID_PROVIDER_BLOCKED,
                     (
                         f"Spend cap exceeded: max_actual_cost_usd={self.max_actual_cost_usd}, "
-                        f"spent={self._spent_usd:.4f}, reserved={self._reserved_usd:.4f}"
+                        f"spent={self._spent_usd:.6f}, reserved={self._reserved_usd:.6f}"
                     ),
                     status_code=403,
                 )
             self._reserved_usd += est
             return est
 
-    async def reconcile(self, reserved_usd: float, actual_usd: float) -> None:
-        """Reconcile a prior reservation against actual provider spend."""
+    async def reconcile(
+        self,
+        reserved_usd: float,
+        actual_usd: float | None = None,
+        *,
+        billing: BillingStatus = "paid",
+        call_dispatched: bool = True,
+        provider: str = "",
+        model_id: str = "",
+    ) -> None:
+        """Conservatively reconcile a prior reservation against actual provider spend."""
         async with self._lock:
-            self._reserved_usd = max(0.0, self._reserved_usd - max(reserved_usd, 0.0))
-            self._spent_usd += max(actual_usd, 0.0)
+            res = max(float(reserved_usd), 0.0)
+            self._reserved_usd = max(0.0, self._reserved_usd - res)
+
+            if res == 0.0 and (actual_usd is None or actual_usd <= 0.0):
+                return
+
+            if not call_dispatched:
+                return
+
+            if actual_usd is not None and math.isfinite(actual_usd) and actual_usd >= 0.0:
+                charge = float(actual_usd)
+            else:
+                # Dispatched paid call missing actual cost (failure, cancel, or unpriced API)
+                # must NOT be released to $0.00; retain full conservative reservation as spent.
+                charge = res
+                if billing == "paid" and res > 0.0:
+                    self.audit_events.append(
+                        {
+                            "event": "missing_actual_cost_charged_reserved",
+                            "provider": provider,
+                            "model_id": model_id,
+                            "charged_usd": res,
+                        }
+                    )
+
+            self._spent_usd += charge
+            if res > 0.0 and charge > res:
+                self._breached = True
+                self._breach_reason = (
+                    f"actual cost ${charge:.6f} exceeded reserved upper bound ${res:.6f}"
+                )
+                self.audit_events.append(
+                    {
+                        "event": "actual_exceeded_reserved",
+                        "provider": provider,
+                        "model_id": model_id,
+                        "reserved_usd": res,
+                        "actual_usd": charge,
+                    }
+                )
+            elif self._spent_usd > self.max_actual_cost_usd:
+                self._breached = True
+                self._breach_reason = (
+                    f"spent ${self._spent_usd:.6f} > "
+                    f"max_actual_cost_usd ${self.max_actual_cost_usd:.6f}"
+                )
+                self.audit_events.append(
+                    {
+                        "event": "spend_cap_breached",
+                        "provider": provider,
+                        "model_id": model_id,
+                        "spent_usd": self._spent_usd,
+                        "max_actual_cost_usd": self.max_actual_cost_usd,
+                    }
+                )
 
 
 class ProviderCallLedger:
