@@ -287,6 +287,7 @@ class QueryResponse(BaseModel):
     escalations: list[EscalationEvent] = Field(default_factory=list)
     artifact_status: ArtifactStatus = ArtifactStatus.COLD_START
     verification_status: VerificationStatus = "skipped"
+    evidence_class: str | None = None
     totals: QueryTotals = Field(default_factory=QueryTotals)
     provider_mode: ProviderMode = "mock"
 
