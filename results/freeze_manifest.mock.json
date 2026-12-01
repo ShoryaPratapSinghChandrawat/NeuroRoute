@@ -1,8 +1,8 @@
 {
   "schema_version": "1.0",
   "mode": "mock_dev",
-  "created_at": "2026-12-01T08:36:54.811898+00:00",
-  "git_commit": "8898540",
+  "created_at": "2026-12-01T08:43:50.128719+00:00",
+  "git_commit": "ab500e7",
   "dataset_version": "d0321dd2c48bc502",
   "test_group_hash": "47ce533a62a8910e",
   "models": {
@@ -75,12 +75,12 @@
     "backend/neuroroute/eval/dataset_builder.py": "c4a8cb6059a789a3",
     "backend/neuroroute/eval/freeze.py": "2b4f6197a6020e0c",
     "backend/neuroroute/eval/graders.py": "6fc363fd8e7b123c",
-    "backend/neuroroute/eval/metrics.py": "5d44a82e1fbac4c8",
-    "backend/neuroroute/eval/oracle.py": "fe8a7c4c08013ecb",
+    "backend/neuroroute/eval/metrics.py": "dff0eb27afa275a6",
+    "backend/neuroroute/eval/oracle.py": "6c5d838361719cf3",
     "backend/neuroroute/eval/preflight.py": "5e8c97e754b07390",
-    "backend/neuroroute/eval/report.py": "6dddc5eea77d37d1",
+    "backend/neuroroute/eval/report.py": "026116532d1074a2",
     "backend/neuroroute/eval/retrieval_cal.py": "714e3137316084d0",
-    "backend/neuroroute/eval/run_eval.py": "371b74789892a2cd",
+    "backend/neuroroute/eval/run_eval.py": "9db0b8bcb7502a59",
     "backend/neuroroute/executor/__init__.py": "e3b0c44298fc1c14",
     "backend/neuroroute/executor/budget.py": "b8f6341661625990",
     "backend/neuroroute/executor/confidence.py": "e15b862c7629f153",
@@ -109,5 +109,5 @@
     "config/prompts/verify_v1.yaml": "fd58f89905a149ec",
     "config/retrieval.yaml": "7cd39ba48ad8b4d6"
   },
-  "manifest_hash": "113bc984c107819a929cea4318e102a9744aa2ecefc6c408d56d29fac0d79daa"
+  "manifest_hash": "a70db985c10ffc45ee87f6b6f374dce7b62072ca210a0dac0ee95b04860464c5"
 }
