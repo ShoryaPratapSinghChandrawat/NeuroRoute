@@ -181,7 +181,7 @@ async def tune_policy_on_validation(
                 c_cfg,
                 registry,
                 retriever,
-                internal_mode="adaptive_cold",
+                internal_mode="adaptive",
                 scenario_context=scen,
                 cache_namespace=f"tune_{provider_mode}_c{idx}",
             )
@@ -366,7 +366,7 @@ async def run_mode_evaluation(
                     tuned_cfg,
                     registry,
                     retriever,
-                    internal_mode="adaptive_cold",
+                    internal_mode="adaptive",
                     cache_namespace=ns,
                     scenario_context=scen,
                 )
