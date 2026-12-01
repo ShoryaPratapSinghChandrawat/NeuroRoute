@@ -120,9 +120,9 @@ async def tune_policy_on_validation(
 
     candidates = [
         {
-            "tau_route": {"low": 0.65, "medium": 0.78, "high": 0.88},
-            "tau_accept": {"low": 0.68, "medium": 0.76, "high": 0.88},
-            "epsilon": 0.03,
+            "tau_route": {"low": 0.60, "medium": 0.72, "high": 0.85},
+            "tau_accept": {"low": 0.65, "medium": 0.74, "high": 0.88},
+            "epsilon": 0.02,
         },
         {
             "tau_route": {"low": 0.70, "medium": 0.80, "high": 0.90},
@@ -130,9 +130,19 @@ async def tune_policy_on_validation(
             "epsilon": 0.03,
         },
         {
-            "tau_route": {"low": 0.75, "medium": 0.82, "high": 0.92},
+            "tau_route": {"low": 0.85, "medium": 0.85, "high": 0.92},
             "tau_accept": {"low": 0.72, "medium": 0.80, "high": 0.90},
+            "epsilon": 0.03,
+        },
+        {
+            "tau_route": {"low": 0.90, "medium": 0.90, "high": 0.94},
+            "tau_accept": {"low": 0.75, "medium": 0.82, "high": 0.90},
             "epsilon": 0.04,
+        },
+        {
+            "tau_route": {"low": 0.95, "medium": 0.95, "high": 0.96},
+            "tau_accept": {"low": 0.78, "medium": 0.85, "high": 0.92},
+            "epsilon": 0.05,
         },
     ]
     # Guard: never allow tau_accept[high] to be lowered below default 0.88
@@ -152,6 +162,9 @@ async def tune_policy_on_validation(
 
         beh_ok = 0
         total_cu = 0.0
+        start_tiers: dict[str, int] = {"S": 0, "M": 0, "L": 0}
+        esc_cnt = 0
+        abs_cnt = 0
         for it in val_items:
             req = _build_request(it, "adaptive", config.project_root)
             scen = (
@@ -172,6 +185,14 @@ async def tune_policy_on_validation(
                 scenario_context=scen,
                 cache_namespace=f"tune_{provider_mode}_c{idx}",
             )
+            gen_first = next((n for n in resp.plan.nodes if n.type == "generate"), None)
+            st = str(gen_first.params.get("tier", "S")) if gen_first else "S"
+            if st in start_tiers:
+                start_tiers[st] += 1
+            if resp.escalations:
+                esc_cnt += 1
+            if resp.abstained:
+                abs_cnt += 1
             g = await grade_item(
                 item=it,
                 answer=resp.answer,
@@ -193,6 +214,9 @@ async def tune_policy_on_validation(
             {
                 "candidate_idx": idx,
                 "params": cand,
+                "start_tier_counts": start_tiers,
+                "escalation_count": esc_cnt,
+                "abstention_count": abs_cnt,
                 "accuracy": round(acc, 4),
                 "mean_cu": round(mean_cu, 4),
                 "utility": round(utility, 4),

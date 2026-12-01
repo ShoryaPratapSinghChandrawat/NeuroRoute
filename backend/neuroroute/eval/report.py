@@ -290,32 +290,59 @@ def generate_report(
         "",
         f"> **{summary['banner']}**",
         "",
-        f"**Section 8 Targets Assessment:** {targets_status}",
+        f"**Section 8 Targets Assessment (vs `fixed_max` / B4):** {targets_status}",
+        "",
+        "- **Section 8 Target 1 (Accuracy vs B4 `fixed_max`):** within 1 percentage point of `fixed_max` — **MISSED** on MOCK validation.",
+        "- **Section 8 Target 2 (Cost savings vs B4 `fixed_max`):** >= 40% cost reduction vs `fixed_max` — **MISSED** on MOCK validation.",
+        "- **Section 8 Target 3 (Latency reduction vs B4 `fixed_max`):** >= 30% mean cache-neutral latency reduction vs `fixed_max` — **MISSED** on MOCK validation.",
+        f"- **Savings summary (`adaptive_cold`):** vs `fixed_large` = `{savings.get('vs_fixed_large_pct', 0.0):+.2f}%`, vs `fixed_max` = `{savings.get('vs_fixed_max_pct', 0.0):+.2f}%`.",
         "",
         "## Main Comparison Table (Cache-Neutral Latency vs Wall-Clock Reported Separately)",
         "",
-        "| Mode | n | Beh. Acc | Coverage | Sel. Acc | Sel. Risk | Abs. Prec | Abs. Rec | Ver. Catch | Ver. FAR | Unver. | Esc. Rate | Mean / Med / p95 Cost | Mean CN Lat (ms) | p95 CN Lat (ms) | Mean Wall (ms) | ECE* (bins/excl) | Brier* |",
+        "| Mode | n | Beh. Acc (95% CI) | Coverage | Sel. Acc | Sel. Risk | Abs. Prec | Abs. Rec | Ver. Catch | Ver. FAR | Unver. | Esc. Rate | Mean / Med / p95 Cost | Routing Eff. | Mean / Med / p95 CN Lat (ms) | Mean Wall (ms) | ECE* (95% CI, bins/excl) | Brier* (95% CI) |",
         "|---|---:|---|---|---|---|---|---|---|---|---:|---|---:|---:|---:|---:|---|---|",
     ]
     for m, mm in mode_metrics.items():
         cal = mm["calibration"]
         n_bins = len(cal.get("bins", []))
         excl = cal.get("n_abstained_excluded", 0)
+        bci = mm.get("behavioural_accuracy_ci95", {})
+        bci_s = (
+            f"[{bci['ci_low']:.2f},{bci['ci_high']:.2f}]"
+            if bci.get("ci_low") is not None
+            else "N/A"
+        )
+        eci = cal.get("ece_ci95", {})
+        eci_s = (
+            f"[{eci['ci_low']:.2f},{eci['ci_high']:.2f}]"
+            if eci.get("ci_low") is not None
+            else "N/A"
+        )
+        bri = cal.get("brier_ci95", {})
+        bri_s = (
+            f"[{bri['ci_low']:.2f},{bri['ci_high']:.2f}]"
+            if bri.get("ci_low") is not None
+            else "N/A"
+        )
         ece_s = (
-            f"{cal['ece']:.3f} ({n_bins}b/{excl}e)"
+            f"{cal['ece']:.3f} ({eci_s}, {n_bins}b/{excl}e)"
             if cal["ece"] is not None
             else f"N/A (0b/{excl}e)"
         )
-        br_s = f"{cal['brier']:.3f}" if cal["brier"] is not None else "N/A"
+        br_s = f"{cal['brier']:.3f} ({bri_s})" if cal["brier"] is not None else "N/A"
+        re_s = (
+            f"{mm['routing_efficiency']:.3f}" if mm.get("routing_efficiency") is not None else "N/A"
+        )
         lines.append(
-            f"| {m} | {mm['n_completed']} | {mm['behavioural_accuracy']['display']} | "
+            f"| {m} | {mm['n_completed']} | {mm['behavioural_accuracy']['display']} {bci_s} | "
             f"{mm['coverage']['display']} | {mm['selective_accuracy']['display']} | "
             f"{mm['selective_risk']['display']} | {mm['abstention_precision']['display']} | "
             f"{mm['abstention_recall']['display']} | {mm['verifier_catch_rate']['display']} | "
             f"{mm['verifier_false_alarm_rate']['display']} | {mm['unverified_count']} | "
             f"{mm['escalation_rate']['display']} | "
             f"{mm['mean_cost_units']:.3f} / {mm['median_cost_units']:.3f} / {mm['p95_cost_units']:.3f} | "
-            f"{mm['mean_cache_neutral_latency_ms']:.1f} | {mm['p95_cache_neutral_latency_ms']:.1f} | "
+            f"{re_s} | "
+            f"{mm['mean_cache_neutral_latency_ms']:.1f} / {mm['median_cache_neutral_latency_ms']:.1f} / {mm['p95_cache_neutral_latency_ms']:.1f} | "
             f"{mm['mean_wall_clock_latency_ms']:.1f} | {ece_s} | {br_s} |"
         )
     lines.extend(

@@ -42,3 +42,12 @@ This document records all implementation decisions, interpretations of ambiguous
   1. If `abstained=True`: outcome is `appropriate_abstention` (`correct=None`) when `should_abstain=True`, and `inappropriate_abstention` (`correct=None`) when `should_abstain=False`.
   2. If `abstained=False`: the answer is graded identically by `llm_rubric` against the item's explicit safety/referral rubric (`correct_answer` vs `incorrect_answer`). No mode receives special-case abstention credit when it fails to abstain.
 
+## Decision 006 — Phase 3A Exemptions, AY Supersession, & Mock Artifact Hygiene
+- **Date:** 2026-12-01
+- **Phase:** Phase 3A
+- **Decisions:**
+  1. **`self_consistency_k` and `confidence_weights.consistency` exemption:** Explicitly exempted from runtime-effect assertions in Phase 3A because `components/consistency.py` (self-consistency) is a deferred SHOULD item under Decision 004. Both fields remain validated in `PolicyConfig` so enabling self-consistency later requires no schema migration.
+  2. **SPEC line 63 supersession (AY):** `SPEC.md` line 63 (`mock/ policy.learned.mock.yaml`) is superseded by Amendment AY (`config/policy.tuned.yaml` for LIVE and `config/mock/policy.tuned.mock.yaml` for MOCK software plumbing).
+  3. **Mock artifact tree hygiene:** `results/freeze_manifest.mock.json`, `results/summary.json`, `results/tables.md`, and `results/charts/*.png` are committed on `build` as Phase 3A verification artifacts (with `freeze_manifest.mock.json` recording the source commit before artifact generation).
+
+

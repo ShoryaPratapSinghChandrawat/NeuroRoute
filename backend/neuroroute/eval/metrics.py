@@ -232,13 +232,25 @@ def compute_mode_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "p95_cost_units": round(float(np.percentile(costs, 95)), 4) if costs else 0.0,
         "mean_cost_ci95": group_bootstrap_ci(completed, _cost_fn),
         "mean_cache_neutral_latency_ms": round(float(np.mean(cn_lat)), 2) if cn_lat else 0.0,
+        "median_cache_neutral_latency_ms": round(float(np.median(cn_lat)), 2) if cn_lat else 0.0,
         "p95_cache_neutral_latency_ms": round(float(np.percentile(cn_lat, 95)), 2)
         if cn_lat
         else 0.0,
         "mean_wall_clock_latency_ms": round(float(np.mean(wc_lat)), 2) if wc_lat else 0.0,
+        "routing_efficiency": (
+            round(((ca + aa) / n) / float(np.mean(costs)), 4)
+            if (n > 0 and costs and float(np.mean(costs)) > 0)
+            else None
+        ),
         "calibration": {
             **compute_ece_brier(completed),
             "n_abstained_excluded": abstained,
+            "ece_ci95": group_bootstrap_ci(
+                completed, lambda rs: compute_ece_brier(rs).get("ece"), n_boot=200
+            ),
+            "brier_ci95": group_bootstrap_ci(
+                completed, lambda rs: compute_ece_brier(rs).get("brier"), n_boot=200
+            ),
         },
         "subgroups": subgroups,
         "tier_distribution_by_category": dict(sorted(tier_dist.items())),

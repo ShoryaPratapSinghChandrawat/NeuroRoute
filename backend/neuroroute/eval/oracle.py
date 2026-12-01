@@ -96,6 +96,19 @@ async def run_oracle(
         config.project_root / "backend" / "data" / "eval" / (f"oracle_runs.{provider_mode}.jsonl")
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    # Retain only records matching current dataset_version (segregate/prune stale versions)
+    if out_path.exists():
+        kept = []
+        for ln in out_path.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            try:
+                r = OracleRecord.model_validate_json(ln)
+                if r.dataset_version == dataset_version:
+                    kept.append(ln)
+            except Exception:
+                continue
+        out_path.write_text(("\n".join(kept) + "\n") if kept else "", encoding="utf-8")
     existing_ids = _load_existing_ids(out_path)
     cfg_id = _eval_config_id(config)
     meter = CostMeter(config)

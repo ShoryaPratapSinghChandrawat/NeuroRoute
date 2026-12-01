@@ -88,9 +88,11 @@
         "ci_high": 0.8161,
         "n_groups": 16
       },
-      "mean_cache_neutral_latency_ms": 1475.92,
-      "p95_cache_neutral_latency_ms": 4079.01,
-      "mean_wall_clock_latency_ms": 59.95,
+      "mean_cache_neutral_latency_ms": 1475.84,
+      "median_cache_neutral_latency_ms": 1000.48,
+      "p95_cache_neutral_latency_ms": 4078.43,
+      "mean_wall_clock_latency_ms": 23.1,
+      "routing_efficiency": 1.0239,
       "calibration": {
         "ece": 0.2001,
         "brier": 0.2659,
@@ -119,7 +121,19 @@
           }
         ],
         "note": "Abstentions excluded per Section 8 / 12AV.",
-        "n_abstained_excluded": 2
+        "n_abstained_excluded": 2,
+        "ece_ci95": {
+          "mean": 0.2077,
+          "ci_low": 0.0636,
+          "ci_high": 0.3501,
+          "n_groups": 16
+        },
+        "brier_ci95": {
+          "mean": 0.2636,
+          "ci_low": 0.1583,
+          "ci_high": 0.3598,
+          "n_groups": 16
+        }
       },
       "subgroups": {
         "A": {
@@ -297,8 +311,10 @@
         "n_groups": 16
       },
       "mean_cache_neutral_latency_ms": 1838.99,
+      "median_cache_neutral_latency_ms": 1812.18,
       "p95_cache_neutral_latency_ms": 2363.14,
-      "mean_wall_clock_latency_ms": 62.51,
+      "mean_wall_clock_latency_ms": 0.59,
+      "routing_efficiency": 1.2355,
       "calibration": {
         "ece": 0.2209,
         "brier": 0.2637,
@@ -334,7 +350,19 @@
           }
         ],
         "note": "Abstentions excluded per Section 8 / 12AV.",
-        "n_abstained_excluded": 0
+        "n_abstained_excluded": 0,
+        "ece_ci95": {
+          "mean": 0.2471,
+          "ci_low": 0.1487,
+          "ci_high": 0.3998,
+          "n_groups": 16
+        },
+        "brier_ci95": {
+          "mean": 0.2629,
+          "ci_low": 0.1733,
+          "ci_high": 0.3688,
+          "n_groups": 16
+        }
       },
       "subgroups": {
         "A": {
@@ -511,9 +539,11 @@
         "ci_high": 0.8777,
         "n_groups": 16
       },
-      "mean_cache_neutral_latency_ms": 2049.16,
-      "p95_cache_neutral_latency_ms": 2606.89,
-      "mean_wall_clock_latency_ms": 78.12,
+      "mean_cache_neutral_latency_ms": 2048.57,
+      "median_cache_neutral_latency_ms": 2037.92,
+      "p95_cache_neutral_latency_ms": 2606.01,
+      "mean_wall_clock_latency_ms": 2.18,
+      "routing_efficiency": 0.9258,
       "calibration": {
         "ece": 0.1852,
         "brier": 0.0794,
@@ -563,7 +593,19 @@
           }
         ],
         "note": "Abstentions excluded per Section 8 / 12AV.",
-        "n_abstained_excluded": 0
+        "n_abstained_excluded": 0,
+        "ece_ci95": {
+          "mean": 0.1926,
+          "ci_low": 0.1328,
+          "ci_high": 0.2558,
+          "n_groups": 16
+        },
+        "brier_ci95": {
+          "mean": 0.0783,
+          "ci_low": 0.0436,
+          "ci_high": 0.1244,
+          "n_groups": 16
+        }
       },
       "subgroups": {
         "A": {
@@ -741,8 +783,10 @@
         "n_groups": 16
       },
       "mean_cache_neutral_latency_ms": 503.7,
+      "median_cache_neutral_latency_ms": 480.09,
       "p95_cache_neutral_latency_ms": 689.05,
-      "mean_wall_clock_latency_ms": 62.49,
+      "mean_wall_clock_latency_ms": 0.62,
+      "routing_efficiency": 5.8117,
       "calibration": {
         "ece": 0.2372,
         "brier": 0.2623,
@@ -778,7 +822,19 @@
           }
         ],
         "note": "Abstentions excluded per Section 8 / 12AV.",
-        "n_abstained_excluded": 0
+        "n_abstained_excluded": 0,
+        "ece_ci95": {
+          "mean": 0.2525,
+          "ci_low": 0.1511,
+          "ci_high": 0.3716,
+          "n_groups": 16
+        },
+        "brier_ci95": {
+          "mean": 0.2605,
+          "ci_low": 0.2105,
+          "ci_high": 0.3097,
+          "n_groups": 16
+        }
       },
       "subgroups": {
         "A": {
@@ -956,8 +1012,10 @@
         "n_groups": 16
       },
       "mean_cache_neutral_latency_ms": 137.12,
+      "median_cache_neutral_latency_ms": 130.86,
       "p95_cache_neutral_latency_ms": 196.98,
-      "mean_wall_clock_latency_ms": 62.76,
+      "mean_wall_clock_latency_ms": 0.65,
+      "routing_efficiency": 35.1975,
       "calibration": {
         "ece": 0.1113,
         "brier": 0.2469,
@@ -993,7 +1051,19 @@
           }
         ],
         "note": "Abstentions excluded per Section 8 / 12AV.",
-        "n_abstained_excluded": 0
+        "n_abstained_excluded": 0,
+        "ece_ci95": {
+          "mean": 0.1792,
+          "ci_low": 0.0732,
+          "ci_high": 0.3147,
+          "n_groups": 16
+        },
+        "brier_ci95": {
+          "mean": 0.2476,
+          "ci_low": 0.211,
+          "ci_high": 0.2798,
+          "n_groups": 16
+        }
       },
       "subgroups": {
         "A": {
@@ -1170,9 +1240,11 @@
         "ci_high": 0.3486,
         "n_groups": 16
       },
-      "mean_cache_neutral_latency_ms": 562.28,
+      "mean_cache_neutral_latency_ms": 562.27,
+      "median_cache_neutral_latency_ms": 651.42,
       "p95_cache_neutral_latency_ms": 1220.28,
-      "mean_wall_clock_latency_ms": 35.1,
+      "mean_wall_clock_latency_ms": 11.83,
+      "routing_efficiency": 1.3714,
       "calibration": {
         "ece": 0.3781,
         "brier": 0.3854,
@@ -1201,7 +1273,19 @@
           }
         ],
         "note": "Abstentions excluded per Section 8 / 12AV.",
-        "n_abstained_excluded": 12
+        "n_abstained_excluded": 12,
+        "ece_ci95": {
+          "mean": 0.3799,
+          "ci_low": 0.1657,
+          "ci_high": 0.6052,
+          "n_groups": 16
+        },
+        "brier_ci95": {
+          "mean": 0.3846,
+          "ci_low": 0.2471,
+          "ci_high": 0.5267,
+          "n_groups": 16
+        }
       },
       "subgroups": {
         "A": {
@@ -1378,9 +1462,11 @@
         "ci_high": 0.145,
         "n_groups": 16
       },
-      "mean_cache_neutral_latency_ms": 404.22,
-      "p95_cache_neutral_latency_ms": 676.01,
-      "mean_wall_clock_latency_ms": 44.8,
+      "mean_cache_neutral_latency_ms": 404.12,
+      "median_cache_neutral_latency_ms": 407.03,
+      "p95_cache_neutral_latency_ms": 675.81,
+      "mean_wall_clock_latency_ms": 0.85,
+      "routing_efficiency": 4.3047,
       "calibration": {
         "ece": 0.1881,
         "brier": 0.2588,
@@ -1416,7 +1502,19 @@
           }
         ],
         "note": "Abstentions excluded per Section 8 / 12AV.",
-        "n_abstained_excluded": 0
+        "n_abstained_excluded": 0,
+        "ece_ci95": {
+          "mean": 0.2142,
+          "ci_low": 0.093,
+          "ci_high": 0.3786,
+          "n_groups": 16
+        },
+        "brier_ci95": {
+          "mean": 0.2594,
+          "ci_low": 0.2129,
+          "ci_high": 0.3056,
+          "n_groups": 16
+        }
       },
       "subgroups": {
         "A": {
