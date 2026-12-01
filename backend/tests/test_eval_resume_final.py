@@ -122,7 +122,11 @@ def _make_synthetic_final_repo(tmp_path: Path) -> Path:
     import subprocess
 
     from neuroroute.core.config import load_config
-    from neuroroute.eval.dataset_builder import compute_test_group_hash, load_dataset
+    from neuroroute.eval.dataset_builder import (
+        compute_dataset_version_from_file,
+        compute_test_group_hash,
+        load_dataset,
+    )
 
     base = load_config().project_root
     (tmp_path / "config" / "prompts").mkdir(parents=True)
@@ -186,12 +190,12 @@ def _make_synthetic_final_repo(tmp_path: Path) -> Path:
             "should_abstain": False,
         },
     ]
-    (tmp_path / "backend" / "data" / "eval" / "dataset.jsonl").write_text(
-        "\n".join(json.dumps(x) for x in syn_items) + "\n", encoding="utf-8"
-    )
+    ds_file = tmp_path / "backend" / "data" / "eval" / "dataset.jsonl"
+    ds_file.write_text("\n".join(json.dumps(x) for x in syn_items) + "\n", encoding="utf-8")
     all_items = load_dataset(tmp_path)
     tgh = compute_test_group_hash(all_items)
-    meta = {"dataset_version": "syn_v1", "test_group_hash": tgh}
+    ds_ver = compute_dataset_version_from_file(ds_file)
+    meta = {"dataset_version": ds_ver, "test_group_hash": tgh}
     (tmp_path / "backend" / "data" / "eval" / "dataset_meta.json").write_text(
         json.dumps(meta, indent=2) + "\n", encoding="utf-8"
     )

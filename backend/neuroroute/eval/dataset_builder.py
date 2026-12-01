@@ -767,16 +767,29 @@ def build_dataset(project_root: Path, seed: int = DATASET_SEED) -> tuple[list[Ev
     return items, dataset_version
 
 
+def compute_dataset_version_from_file(dataset_path: Path) -> str:
+    """Compute canonical LF SHA-256[:16] dataset_version directly from dataset.jsonl."""
+    raw = dataset_path.read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
 def compute_test_group_hash(items: list[EvalItem]) -> str:
     """Canonical test-group hash: sha256('\\n'.join(sorted(unique test group_ids)))[:16]."""
     test_groups = sorted({it.group_id for it in items if it.split == "test"})
     return hashlib.sha256("\n".join(test_groups).encode("utf-8")).hexdigest()[:16]
 
 
-def load_dataset(project_root: Path, split: SplitName | None = None) -> list[EvalItem]:
-    """Load dataset.jsonl (building it if missing) optionally filtered by split."""
+def load_dataset(
+    project_root: Path,
+    split: SplitName | None = None,
+    *,
+    allow_build: bool = True,
+) -> list[EvalItem]:
+    """Load dataset.jsonl (optionally building if allow_build=True and missing)."""
     path = project_root / "backend" / "data" / "eval" / "dataset.jsonl"
     if not path.exists():
+        if not allow_build:
+            raise FileNotFoundError(f"Protected evaluation dataset missing: {path}")
         items, _ = build_dataset(project_root)
     else:
         items = [

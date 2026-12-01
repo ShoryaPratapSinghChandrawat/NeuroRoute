@@ -399,3 +399,126 @@ def test_preflight_strict_manifest_validation_rejects_malformed_and_tampered(
         pf_case = run_preflight(cfg, provider_mode="live", check_clean_tree=True)
         assert pf_case["ok"] is False, f"Case {idx} should fail strict manifest check"
         assert not lock_path_for(root, "live").exists()
+
+
+def test_f3_adversarial_full_dataset_and_metadata_tampering(tmp_path: Path) -> None:
+    """F3: recompute dataset_version from dataset.jsonl LF bytes and reject any tampering."""
+    import hashlib
+    import json
+
+    root = _copy_minimal_repo(tmp_path)
+    _init_git_repo(root)
+    cfg = load_config(project_root=root)
+
+    fm = create_freeze_manifest(cfg, mock=False, allow_dirty=False)
+    manifest_path = Path(fm["path"])
+    base_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    # Protected eval files must be covered by file_hashes
+    assert "backend/data/eval/dataset.jsonl" in base_manifest["file_hashes"]
+    assert "backend/data/eval/dataset_meta.json" in base_manifest["file_hashes"]
+
+    ds_path = root / "backend" / "data" / "eval" / "dataset.jsonl"
+    meta_path = root / "backend" / "data" / "eval" / "dataset_meta.json"
+    orig_ds = ds_path.read_bytes()
+    orig_meta = meta_path.read_bytes()
+    rows = [json.loads(ln) for ln in orig_ds.decode("utf-8").splitlines() if ln.strip()]
+
+    def _restore() -> None:
+        ds_path.write_bytes(orig_ds)
+        meta_path.write_bytes(orig_meta)
+        manifest_path.write_text(json.dumps(base_manifest, indent=2) + "\n", encoding="utf-8")
+
+    def _write_rows(mutated_rows: list[dict]) -> None:
+        ds_path.write_text(
+            "\n".join(json.dumps(r) for r in mutated_rows) + "\n", encoding="utf-8"
+        )
+
+    # Mutations 1-4: modify query, gold, rubric, and risk while preserving group_id
+    mutated_query = [dict(r) for r in rows]
+    mutated_query[0]["query"] = mutated_query[0]["query"] + " [tampered]"
+
+    mutated_gold = [dict(r) for r in rows]
+    mutated_gold[0]["gold"] = "TAMPERED_GOLD"
+
+    mutated_rubric = [dict(r) for r in rows]
+    mutated_rubric[0]["rubric_criteria"] = ["completely different rubric"]
+
+    mutated_other = [dict(r) for r in rows]
+    mutated_other[0]["should_abstain"] = not bool(mutated_other[0]["should_abstain"])
+
+    for label, mrows in (
+        ("query", mutated_query),
+        ("gold", mutated_gold),
+        ("rubric", mutated_rubric),
+        ("should_abstain", mutated_other),
+    ):
+        _restore()
+        _write_rows(mrows)
+        pf = run_preflight(cfg, provider_mode="live", check_clean_tree=False)
+        assert pf["ok"] is False, f"{label} mutation must fail preflight"
+        assert not lock_path_for(root, "live").exists()
+
+    # Mutation 5: modify ONLY dataset_meta.json dataset_version
+    _restore()
+    bad_meta = json.loads(orig_meta.decode("utf-8"))
+    bad_meta["dataset_version"] = "ffffffffffffffff"
+    meta_path.write_text(json.dumps(bad_meta, indent=2) + "\n", encoding="utf-8")
+    pf_meta_ver = run_preflight(cfg, provider_mode="live", check_clean_tree=False)
+    assert pf_meta_ver["ok"] is False
+    assert any("dataset_version" in e for e in pf_meta_ver["errors"])
+    assert not lock_path_for(root, "live").exists()
+
+    # Mutation 6: delete dataset_meta.json (never silently skip integrity checks)
+    _restore()
+    meta_path.unlink()
+    pf_no_meta = run_preflight(cfg, provider_mode="live", check_clean_tree=False)
+    assert pf_no_meta["ok"] is False
+    assert not lock_path_for(root, "live").exists()
+
+    # Mutation 7: mutate dataset + metadata + manifest hashes together to fake agreement
+    _restore()
+    _write_rows(mutated_query)
+    fake_ver = "0123456789abcdef"
+    fake_meta = json.loads(orig_meta.decode("utf-8"))
+    fake_meta["dataset_version"] = fake_ver
+    meta_path.write_text(json.dumps(fake_meta, indent=2) + "\n", encoding="utf-8")
+    colluding_hashes = dict(base_manifest["file_hashes"])
+    colluding_hashes["backend/data/eval/dataset.jsonl"] = hashlib.sha256(
+        ds_path.read_bytes().replace(b"\r\n", b"\n")
+    ).hexdigest()[:16]
+    colluding_hashes["backend/data/eval/dataset_meta.json"] = hashlib.sha256(
+        meta_path.read_bytes().replace(b"\r\n", b"\n")
+    ).hexdigest()[:16]
+    colluding_man = _rehash_manifest(
+        {
+            **base_manifest,
+            "dataset_version": fake_ver,
+            "file_hashes": colluding_hashes,
+        }
+    )
+    manifest_path.write_text(json.dumps(colluding_man, indent=2) + "\n", encoding="utf-8")
+    pf_collude = run_preflight(cfg, provider_mode="live", check_clean_tree=False)
+    assert pf_collude["ok"] is False
+    assert any("dataset_version mismatch" in e for e in pf_collude["errors"])
+    assert not lock_path_for(root, "live").exists()
+
+    # Mutation 8: change test-group membership cleanly
+    _restore()
+    mutated_group = [dict(r) for r in rows]
+    for r in mutated_group:
+        if r.get("split") == "test":
+            r["group_id"] = str(r["group_id"]) + "_shifted"
+            break
+    _write_rows(mutated_group)
+    pf_grp = run_preflight(cfg, provider_mode="live", check_clean_tree=False)
+    assert pf_grp["ok"] is False
+    assert not lock_path_for(root, "live").exists()
+
+    # Verify deleted dataset.jsonl does NOT auto-rebuild silently
+    _restore()
+    ds_path.unlink()
+    pf_no_ds = run_preflight(cfg, provider_mode="live", check_clean_tree=False)
+    assert pf_no_ds["ok"] is False
+    assert not ds_path.exists()
+    assert not lock_path_for(root, "live").exists()

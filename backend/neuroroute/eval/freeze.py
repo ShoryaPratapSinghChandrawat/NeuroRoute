@@ -18,6 +18,11 @@ OUTPUT_ARTIFACT_PREFIXES = (
     "config/mock/",
 )
 
+PROTECTED_EVAL_FILES = (
+    "backend/data/eval/dataset.jsonl",
+    "backend/data/eval/dataset_meta.json",
+)
+
 
 class FreezeIntegrityError(RuntimeError):
     """Raised when freeze/clean-tree integrity cannot be safely verified."""
@@ -27,7 +32,11 @@ def _is_performance_affecting(rel_path: str) -> bool:
     norm = rel_path.replace("\\", "/").lstrip("./")
     if any(norm.startswith(p) for p in OUTPUT_ARTIFACT_PREFIXES):
         return False
-    return norm.startswith("backend/neuroroute/") or norm.startswith("config/")
+    return (
+        norm.startswith("backend/neuroroute/")
+        or norm.startswith("config/")
+        or norm in PROTECTED_EVAL_FILES
+    )
 
 
 def check_clean_performance_tree(project_root: Path) -> list[str]:
@@ -71,7 +80,7 @@ def check_clean_performance_tree(project_root: Path) -> list[str]:
     return dirty
 
 
-_TEXT_SUFFIXES = {".py", ".yaml", ".yml", ".json", ".md", ".txt"}
+_TEXT_SUFFIXES = {".py", ".yaml", ".yml", ".json", ".jsonl", ".md", ".txt"}
 
 
 def _canonical_bytes(path: Path) -> bytes:
@@ -91,6 +100,10 @@ def _hash_performance_files(project_root: Path) -> dict[str, str]:
                 rel = p.relative_to(project_root).as_posix()
                 if _is_performance_affecting(rel):
                     hashes[rel] = hashlib.sha256(_canonical_bytes(p)).hexdigest()[:16]
+    for rel in PROTECTED_EVAL_FILES:
+        p = project_root / rel
+        if p.is_file():
+            hashes[rel] = hashlib.sha256(_canonical_bytes(p)).hexdigest()[:16]
     return hashes
 
 
@@ -146,8 +159,19 @@ def create_freeze_manifest(
 
     git_commit = _git_head_commit(config.project_root, strict=not allow_dirty)
 
+    dataset_path = config.project_root / "backend" / "data" / "eval" / "dataset.jsonl"
     meta_path = config.project_root / "backend" / "data" / "eval" / "dataset_meta.json"
-    ds_meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+    if not dataset_path.is_file():
+        raise FreezeIntegrityError(f"Cannot freeze: protected dataset missing: {dataset_path}")
+    if not meta_path.is_file():
+        raise FreezeIntegrityError(f"Cannot freeze: dataset_meta.json missing: {meta_path}")
+
+    try:
+        ds_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(ds_meta, dict):
+            raise ValueError("dataset_meta.json must be a JSON object")
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise FreezeIntegrityError(f"Cannot freeze: invalid dataset_meta.json: {exc}") from exc
 
     models_sanitized = {
         tier: {
@@ -159,16 +183,36 @@ def create_freeze_manifest(
         for tier, tcfg in config.models.tiers.items()
     }
 
-    from neuroroute.eval.dataset_builder import compute_test_group_hash, load_dataset
+    from neuroroute.eval.dataset_builder import (
+        compute_dataset_version_from_file,
+        compute_test_group_hash,
+        load_dataset,
+    )
 
-    live_test_group_hash = compute_test_group_hash(load_dataset(config.project_root))
+    recomputed_dataset_version = compute_dataset_version_from_file(dataset_path)
+    meta_dataset_version = ds_meta.get("dataset_version")
+    if meta_dataset_version != recomputed_dataset_version:
+        raise FreezeIntegrityError(
+            "Cannot freeze: dataset_version mismatch vs dataset_meta.json "
+            f"(meta={meta_dataset_version!r}, recomputed={recomputed_dataset_version!r})."
+        )
+
+    live_test_group_hash = compute_test_group_hash(
+        load_dataset(config.project_root, allow_build=False)
+    )
+    meta_tgh = ds_meta.get("test_group_hash")
+    if meta_tgh != live_test_group_hash:
+        raise FreezeIntegrityError(
+            "Cannot freeze: test_group_hash mismatch vs dataset_meta.json "
+            f"(meta={meta_tgh!r}, recomputed={live_test_group_hash!r})."
+        )
 
     manifest_body: dict[str, Any] = {
         "schema_version": "1.0",
         "mode": "mock_dev" if mock else "live_final",
         "created_at": datetime.now(UTC).isoformat(),
         "git_commit": git_commit,
-        "dataset_version": ds_meta.get("dataset_version", "unknown"),
+        "dataset_version": recomputed_dataset_version,
         "test_group_hash": live_test_group_hash,
         "models": models_sanitized,
         "retrieval": {

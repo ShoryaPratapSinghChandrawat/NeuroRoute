@@ -25,6 +25,7 @@ from neuroroute.core.config import AppConfig
 from neuroroute.core.schemas import ProviderMode
 from neuroroute.eval.dataset_builder import load_dataset
 from neuroroute.eval.freeze import (
+    PROTECTED_EVAL_FILES,
     FreezeIntegrityError,
     _git_head_commit,
     _hash_performance_files,
@@ -75,7 +76,8 @@ def validate_freeze_manifest(
     *,
     config: AppConfig,
     provider_mode: ProviderMode,
-    recomputed_test_group_hash: str,
+    recomputed_test_group_hash: str | None,
+    recomputed_dataset_version: str | None = None,
     dataset_meta: dict[str, Any] | None = None,
     check_clean_tree: bool = True,
 ) -> tuple[FreezeManifest | None, list[str]]:
@@ -138,21 +140,34 @@ def validate_freeze_manifest(
             )
 
     ds_ver = manifest.dataset_version.strip()
-    if not ds_ver or ds_ver.lower() == "unknown":
-        errors.append("Freeze manifest 'dataset_version' must be non-empty and known.")
-    elif dataset_meta is not None:
-        meta_ver = dataset_meta.get("dataset_version")
-        if isinstance(meta_ver, str) and meta_ver.strip() and ds_ver != meta_ver.strip():
+    if not _HEX16_RE.match(ds_ver):
+        errors.append(
+            "Freeze manifest 'dataset_version' must be 16 lowercase hex chars, "
+            f"got {manifest.dataset_version!r}."
+        )
+    else:
+        if recomputed_dataset_version is not None and ds_ver != recomputed_dataset_version:
             errors.append(
-                f"Freeze manifest dataset_version mismatch: manifest={ds_ver!r}, meta={meta_ver!r}."
+                f"dataset_version mismatch vs freeze manifest: "
+                f"manifest={ds_ver!r}, recomputed={recomputed_dataset_version!r}."
             )
+        if dataset_meta is not None:
+            meta_ver = dataset_meta.get("dataset_version")
+            if not isinstance(meta_ver, str) or ds_ver != meta_ver.strip():
+                errors.append(
+                    f"Freeze manifest dataset_version mismatch: manifest={ds_ver!r}, "
+                    f"meta={meta_ver!r}."
+                )
 
     if not _HEX16_RE.match(manifest.test_group_hash):
         errors.append(
             "Freeze manifest 'test_group_hash' must be 16 lowercase hex chars, "
             f"got {manifest.test_group_hash!r}."
         )
-    elif manifest.test_group_hash != recomputed_test_group_hash:
+    elif (
+        recomputed_test_group_hash is not None
+        and manifest.test_group_hash != recomputed_test_group_hash
+    ):
         errors.append(
             f"test_group_hash mismatch vs freeze manifest: "
             f"manifest={manifest.test_group_hash}, recomputed={recomputed_test_group_hash}."
@@ -204,6 +219,14 @@ def validate_freeze_manifest(
             bad_preview = ", ".join(sorted(bad_hash_keys)[:5])
             errors.append(f"Freeze manifest 'file_hashes' has invalid entries: {bad_preview}")
         cur_hashes = _hash_performance_files(config.project_root)
+        missing_protected = [
+            rel for rel in PROTECTED_EVAL_FILES if rel not in manifest.file_hashes
+        ]
+        if missing_protected:
+            errors.append(
+                "Freeze manifest 'file_hashes' missing protected eval files: "
+                f"{', '.join(missing_protected)}"
+            )
         if cur_hashes != manifest.file_hashes:
             changed = sorted(
                 k
@@ -296,13 +319,31 @@ def run_preflight(
                         f"got {resume_run_id}."
                     )
 
-    from neuroroute.eval.dataset_builder import compute_test_group_hash
+    from neuroroute.eval.dataset_builder import (
+        compute_dataset_version_from_file,
+        compute_test_group_hash,
+    )
 
-    all_items = load_dataset(config.project_root)
-    recomputed_tgh = compute_test_group_hash(all_items)
+    dataset_path = config.project_root / "backend" / "data" / "eval" / "dataset.jsonl"
     meta_path = config.project_root / "backend" / "data" / "eval" / "dataset_meta.json"
+
+    all_items = []
+    recomputed_tgh: str | None = None
+    recomputed_ds_ver: str | None = None
+    if not dataset_path.is_file():
+        errors.append(f"Protected evaluation dataset missing: {dataset_path.name}")
+    else:
+        try:
+            all_items = load_dataset(config.project_root, allow_build=False)
+            recomputed_tgh = compute_test_group_hash(all_items)
+            recomputed_ds_ver = compute_dataset_version_from_file(dataset_path)
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            errors.append(f"Protected evaluation dataset unreadable or invalid: {exc}")
+
     dataset_meta: dict[str, Any] | None = None
-    if meta_path.exists():
+    if not meta_path.is_file():
+        errors.append(f"Protected dataset metadata missing: {meta_path.name}")
+    else:
         try:
             loaded_meta = json.loads(meta_path.read_text(encoding="utf-8"))
             if not isinstance(loaded_meta, dict):
@@ -311,8 +352,14 @@ def run_preflight(
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             errors.append(f"dataset_meta.json unreadable or invalid JSON: {exc}")
         else:
+            meta_ver = dataset_meta.get("dataset_version")
+            if recomputed_ds_ver is not None and meta_ver != recomputed_ds_ver:
+                errors.append(
+                    "dataset_version mismatch vs dataset_meta.json: "
+                    f"meta={meta_ver}, recomputed={recomputed_ds_ver}."
+                )
             meta_tgh = dataset_meta.get("test_group_hash")
-            if meta_tgh != recomputed_tgh:
+            if recomputed_tgh is not None and meta_tgh != recomputed_tgh:
                 errors.append(
                     f"test_group_hash mismatch vs dataset_meta.json: "
                     f"meta={meta_tgh}, recomputed={recomputed_tgh}."
@@ -330,6 +377,7 @@ def run_preflight(
                 config=config,
                 provider_mode=provider_mode,
                 recomputed_test_group_hash=recomputed_tgh,
+                recomputed_dataset_version=recomputed_ds_ver,
                 dataset_meta=dataset_meta,
                 check_clean_tree=check_clean_tree,
             )
