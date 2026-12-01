@@ -388,3 +388,35 @@ class MockScenarioContext(BaseModel):
     force_verifier_score: float | None = Field(default=None, ge=0.0, le=1.0)
     force_verifier_verdict: Literal["supported", "unsupported", "uncertain"] | None = None
     force_verifier_family: str | None = None
+
+
+SplitName = Literal["train", "val", "test"]
+GraderType = Literal["exact", "numeric", "keywords", "regex", "llm_rubric"]
+
+
+class EvalItem(BaseModel):
+    """One evaluation dataset record (Section 8)."""
+
+    id: str
+    group_id: str
+    category: Literal["A", "B", "C", "D", "E", "F"]
+    query: str
+    image_path: str | None = None
+    audio_path: str | None = None
+    gold: Any
+    grader: GraderType
+    rubric: str | None = None
+    risk: RiskLevel
+    requires: list[str] = Field(default_factory=list)
+    should_abstain: bool = False
+    split: SplitName
+
+
+class GradeResult(BaseModel):
+    """Output of grading a model response against an EvalItem."""
+
+    correct: bool | None
+    outcome: OracleOutcome
+    score: float = Field(ge=0.0, le=1.0)
+    provenance: OracleProvenance
+    reason: str = ""

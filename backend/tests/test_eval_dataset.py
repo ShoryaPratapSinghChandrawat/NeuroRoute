@@ -1,0 +1,36 @@
+"""Tests for Phase 3A Milestone 1: dataset builder, stratification, and split-leakage."""
+
+from __future__ import annotations
+
+from collections import Counter
+
+from neuroroute.core.config import load_config
+from neuroroute.eval.dataset_builder import build_dataset
+
+
+def test_dataset_builder_reproducible_160_and_zero_split_leakage() -> None:
+    cfg = load_config()
+    items1, ver1 = build_dataset(cfg.project_root)
+    items2, ver2 = build_dataset(cfg.project_root)
+
+    assert ver1 == ver2
+    assert len(items1) == 160
+
+    cat_counts = Counter(it.category for it in items1)
+    assert dict(cat_counts) == {"A": 30, "B": 25, "C": 35, "D": 30, "E": 20, "F": 20}
+
+    # Split-leakage assertion: group_id sets across train, val, test must be strictly disjoint
+    train_g = {it.group_id for it in items1 if it.split == "train"}
+    val_g = {it.group_id for it in items1 if it.split == "val"}
+    test_g = {it.group_id for it in items1 if it.split == "test"}
+    assert train_g.isdisjoint(val_g)
+    assert train_g.isdisjoint(test_g)
+    assert val_g.isdisjoint(test_g)
+
+    # Category F images and sidecar captions exist
+    for it in items1:
+        if it.category == "F":
+            assert it.image_path is not None
+            img_p = cfg.project_root / it.image_path
+            assert img_p.exists()
+            assert img_p.with_suffix(".caption.txt").exists()

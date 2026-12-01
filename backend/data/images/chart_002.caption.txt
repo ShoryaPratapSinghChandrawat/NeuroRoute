@@ -1,0 +1,1 @@
+Bar chart Quarterly Metric #2 with values Q1=46, Q2=22, Q3=77, Q4=55. Highest value is 77 in Q3.

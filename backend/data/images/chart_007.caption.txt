@@ -1,0 +1,1 @@
+Bar chart Quarterly Metric #7 with values Q1=17, Q2=91, Q3=68, Q4=37. Highest value is 91 in Q2.
