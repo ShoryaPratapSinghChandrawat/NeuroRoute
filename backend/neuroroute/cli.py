@@ -177,17 +177,30 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         return 2
 
     if args.split == "test" and args.final:
-        from neuroroute.eval.preflight import run_preflight
+        from neuroroute.eval.run_eval import run_final_test_eval
 
-        pf = run_preflight(
-            cfg,
-            provider_mode=provider_mode,
-            max_live_calls=args.max_live_calls,
-            resume_run_id=args.resume_final,
+        res = asyncio.run(
+            run_final_test_eval(
+                cfg,
+                reg,
+                ret,
+                provider_mode=provider_mode,
+                dry_run=args.dry_run,
+                max_live_calls=args.max_live_calls,
+                require_complete=args.require_complete,
+                resume_run_id=args.resume_final,
+            )
         )
-        if not pf["ok"]:
-            print(json.dumps({"error": "preflight_failed", "preflight": pf}, indent=2))
+        if res.get("status") == "PREFLIGHT_FAILED":
+            print(
+                json.dumps(
+                    {"error": "preflight_failed", "preflight": res["preflight"]},
+                    indent=2,
+                )
+            )
             return 2
+        print(json.dumps(res, indent=2))
+        return 0
 
     if args.dry_run:
         res = asyncio.run(
@@ -359,6 +372,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--live", action="store_true", default=False)
     p_eval.add_argument("--dry-run", action="store_true", default=False)
     p_eval.add_argument("--final", action="store_true", default=False)
+    p_eval.add_argument("--require-complete", action="store_true", default=False)
     p_eval.add_argument("--max-live-calls", type=int, default=None)
     p_eval.add_argument("--resume-final", type=str, default=None)
 

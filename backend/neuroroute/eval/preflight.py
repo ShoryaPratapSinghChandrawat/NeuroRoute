@@ -445,6 +445,8 @@ def validate_and_plan_resume_final(
             if not line:
                 continue
             rec = json.loads(line)
+            if rec.get("completed") is False:
+                continue
             rid = rec.get("id") or rec.get("item_id")
             if rid:
                 completed_ids.add(str(rid))

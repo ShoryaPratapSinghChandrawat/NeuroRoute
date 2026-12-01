@@ -222,11 +222,12 @@ def generate_report(
     *,
     provider_mode: ProviderMode = "mock",
     split: SplitName = "val",
+    results_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Build results/summary.json, results/tables.md, and all 8 charts."""
-    results_dir = project_root / "results"
-    charts_dir = results_dir / "charts"
-    mode_rows = _load_mode_rows(results_dir, provider_mode)
+    """Build summary.json, tables.md, and all 8 charts in results_dir."""
+    out_dir = results_dir if results_dir is not None else (project_root / "results")
+    charts_dir = out_dir / "charts"
+    mode_rows = _load_mode_rows(out_dir, provider_mode)
 
     mode_metrics = {m: compute_mode_metrics(rows) for m, rows in mode_rows.items()}
 
@@ -295,14 +296,18 @@ def generate_report(
                 "reason": "no feasible policy on validation (best candidate < best_fixed - 0.01)",
             }
         ),
-        "adaptive_trained": {
-            "status": "SKIPPED",
-            "reason": "no trusted trained artifact (optional SHOULD learner deferred)",
-        },
+        "adaptive_trained": (
+            {"status": "COMPLETED"}
+            if "adaptive_trained" in mode_metrics
+            else {
+                "status": "SKIPPED",
+                "reason": "no trusted trained artifact (optional SHOULD learner deferred)",
+            }
+        ),
         "paired_bootstrap_adaptive_cold_vs_baselines": paired_vs_baselines,
         "charts": chart_files,
     }
-    (results_dir / "summary.json").write_text(
+    (out_dir / "summary.json").write_text(
         json.dumps(summary, indent=2) + "\n", encoding="utf-8"
     )
 
@@ -419,5 +424,5 @@ def generate_report(
                 f"| {bmode} | {pb.get('n_groups')} | {pb.get('diff_mean')} | [{pb.get('ci_low')}, {pb.get('ci_high')}] |"
             )
 
-    (results_dir / "tables.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (out_dir / "tables.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return summary
