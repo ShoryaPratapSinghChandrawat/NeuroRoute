@@ -182,6 +182,7 @@ async def tune_policy_on_validation(
                 registry,
                 retriever,
                 internal_mode="adaptive",
+                artifact_policy=ArtifactPolicy.NEVER,
                 scenario_context=scen,
                 cache_namespace=f"tune_{provider_mode}_c{idx}",
             )

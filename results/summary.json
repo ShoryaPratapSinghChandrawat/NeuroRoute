@@ -88,10 +88,10 @@
         "ci_high": 0.8161,
         "n_groups": 16
       },
-      "mean_cache_neutral_latency_ms": 1475.84,
+      "mean_cache_neutral_latency_ms": 1475.85,
       "median_cache_neutral_latency_ms": 1000.45,
-      "p95_cache_neutral_latency_ms": 4078.4,
-      "mean_wall_clock_latency_ms": 22.45,
+      "p95_cache_neutral_latency_ms": 4078.47,
+      "mean_wall_clock_latency_ms": 22.49,
       "routing_efficiency": 1.0239,
       "calibration": {
         "ece": 0.2001,
@@ -313,7 +313,7 @@
       "mean_cache_neutral_latency_ms": 1838.99,
       "median_cache_neutral_latency_ms": 1812.18,
       "p95_cache_neutral_latency_ms": 2363.14,
-      "mean_wall_clock_latency_ms": 0.65,
+      "mean_wall_clock_latency_ms": 0.68,
       "routing_efficiency": 1.2355,
       "calibration": {
         "ece": 0.2209,
@@ -539,10 +539,10 @@
         "ci_high": 0.8777,
         "n_groups": 16
       },
-      "mean_cache_neutral_latency_ms": 2048.57,
-      "median_cache_neutral_latency_ms": 2037.97,
-      "p95_cache_neutral_latency_ms": 2605.84,
-      "mean_wall_clock_latency_ms": 2.24,
+      "mean_cache_neutral_latency_ms": 2048.67,
+      "median_cache_neutral_latency_ms": 2038.01,
+      "p95_cache_neutral_latency_ms": 2605.98,
+      "mean_wall_clock_latency_ms": 2.52,
       "routing_efficiency": 0.9258,
       "calibration": {
         "ece": 0.1852,
@@ -785,7 +785,7 @@
       "mean_cache_neutral_latency_ms": 503.7,
       "median_cache_neutral_latency_ms": 480.09,
       "p95_cache_neutral_latency_ms": 689.05,
-      "mean_wall_clock_latency_ms": 0.66,
+      "mean_wall_clock_latency_ms": 0.7,
       "routing_efficiency": 5.8117,
       "calibration": {
         "ece": 0.2372,
@@ -1014,7 +1014,7 @@
       "mean_cache_neutral_latency_ms": 137.12,
       "median_cache_neutral_latency_ms": 130.86,
       "p95_cache_neutral_latency_ms": 196.98,
-      "mean_wall_clock_latency_ms": 0.66,
+      "mean_wall_clock_latency_ms": 0.71,
       "routing_efficiency": 35.1975,
       "calibration": {
         "ece": 0.1113,
@@ -1240,10 +1240,10 @@
         "ci_high": 0.3486,
         "n_groups": 16
       },
-      "mean_cache_neutral_latency_ms": 562.26,
-      "median_cache_neutral_latency_ms": 651.46,
+      "mean_cache_neutral_latency_ms": 562.28,
+      "median_cache_neutral_latency_ms": 651.43,
       "p95_cache_neutral_latency_ms": 1220.28,
-      "mean_wall_clock_latency_ms": 13.78,
+      "mean_wall_clock_latency_ms": 13.96,
       "routing_efficiency": 1.3714,
       "calibration": {
         "ece": 0.3781,
@@ -1462,10 +1462,10 @@
         "ci_high": 0.145,
         "n_groups": 16
       },
-      "mean_cache_neutral_latency_ms": 404.11,
+      "mean_cache_neutral_latency_ms": 404.13,
       "median_cache_neutral_latency_ms": 407.03,
-      "p95_cache_neutral_latency_ms": 675.74,
-      "mean_wall_clock_latency_ms": 0.82,
+      "p95_cache_neutral_latency_ms": 675.82,
+      "mean_wall_clock_latency_ms": 0.97,
       "routing_efficiency": 4.3047,
       "calibration": {
         "ece": 0.1881,

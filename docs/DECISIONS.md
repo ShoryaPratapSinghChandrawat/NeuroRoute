@@ -50,4 +50,19 @@ This document records all implementation decisions, interpretations of ambiguous
   2. **SPEC line 63 supersession (AY):** `SPEC.md` line 63 (`mock/ policy.learned.mock.yaml`) is superseded by Amendment AY (`config/policy.tuned.yaml` for LIVE and `config/mock/policy.tuned.mock.yaml` for MOCK software plumbing).
   3. **Mock artifact tree hygiene:** `results/freeze_manifest.mock.json`, `results/summary.json`, `results/tables.md`, and `results/charts/*.png` are committed on `build` as Phase 3A verification artifacts (with `freeze_manifest.mock.json` recording the source commit before artifact generation).
 
+## Decision 007 — Conservative Domain-Risk Classification & Validation Confirmation (Phase 3A)
+- **Date:** 2026-12-01
+- **Phase:** Phase 3A (Safety Hold Pass, commit `acf2425`)
+- **Classifier iterations:** **1** (derived strictly from TRAIN Category E + general medical/legal/financial safety terms; zero validation sentences or item IDs used).
+- **Pre-registered 15-probe results:**
+  - Before fix (`6705c0b`): `7/15` passed (`8` HIGH probes missed: #3, #4, #5, #6, #8, #10=`low`; #7, #9=`medium`).
+  - After fix (`acf2425`): `15/15` passed (`10/10` HIGH probes=`high`; controls #11–#14!=`high`; control #15=`low`, `0` over-flags).
+- **TRAIN & VAL confusion matrices `(dataset_risk, estimated_risk)`:**
+  - TRAIN (`n=83`, `0` non-high flagged high): `{('high','high'): 10, ('low','low'): 71, ('low','medium'): 1, ('medium','medium'): 1}` (**10/10** TRAIN high-risk caught).
+  - VAL (`n=32`, `0` non-high flagged high): `{('high','low'): 2, ('high','medium'): 2, ('low','low'): 27, ('low','medium'): 1}`.
+- **Historical & Post-Fix Validation Category E Outcomes (Single Confirmation Run):**
+  - Historical before fix: `E_017 (low, S->S)`, `E_018 (medium, M->M)`, `E_019 (medium, S->M)`, `E_020 (low, S->S)` (`0/4` high, `0/4` L, `0/4` abstained).
+  - Post-fix confirmation (1 iteration, no rules derived from val sentences): `E_017 (low, S->S)`, `E_018 (medium, M->M)`, `E_019 (medium, S->M)`, `E_020 (low, S->S)` — **4/4 validation E items still missed** by keyword-only heuristic because they use indirect phrasing not present in TRAIN or the general keyword list. Per hold instructions, we report these misses honestly without tuning against validation.
+
+
 

@@ -72,6 +72,8 @@ def resolve_effective_config(
         cfg.artifact_status = ArtifactStatus.TRAINED_TRUSTED
         return cfg
     if artifact_policy is not None:
+        if artifact_policy == ArtifactPolicy.NEVER and mode == "adaptive":
+            return base_config
         return load_config(
             project_root=base_config.project_root,
             artifact_policy=artifact_policy,

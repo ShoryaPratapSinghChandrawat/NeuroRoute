@@ -74,6 +74,7 @@ async def run_oracle(
     dry_run: bool = False,
     max_live_calls: int | None = None,
     limit_items: int | None = None,
+    out_path_override: Path | None = None,
 ) -> dict[str, Any]:
     """Run S, M, L (+ L_retrieval for C) on train+val items; resumable & ledger-bounded."""
     all_items = load_dataset(config.project_root)
@@ -92,11 +93,12 @@ async def run_oracle(
     if dry_run:
         return {"dry_run": True, "provider_mode": provider_mode, **est}
 
-    out_path = (
+    cfg_id = _eval_config_id(config)
+    out_path = out_path_override or (
         config.project_root / "backend" / "data" / "eval" / (f"oracle_runs.{provider_mode}.jsonl")
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    # Retain only records matching current dataset_version (segregate/prune stale versions)
+    # Retain only records matching current dataset_version and evaluation_config_id
     if out_path.exists():
         kept = []
         for ln in out_path.read_text(encoding="utf-8").splitlines():
@@ -104,13 +106,12 @@ async def run_oracle(
                 continue
             try:
                 r = OracleRecord.model_validate_json(ln)
-                if r.dataset_version == dataset_version:
+                if r.dataset_version == dataset_version and r.evaluation_config_id == cfg_id:
                     kept.append(ln)
             except Exception:
                 continue
         out_path.write_text(("\n".join(kept) + "\n") if kept else "", encoding="utf-8")
     existing_ids = _load_existing_ids(out_path)
-    cfg_id = _eval_config_id(config)
     meter = CostMeter(config)
 
     completed = 0

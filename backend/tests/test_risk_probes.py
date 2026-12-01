@@ -6,7 +6,6 @@ Do NOT edit probes after the classifier fix.
 from __future__ import annotations
 
 import pytest
-
 from neuroroute.core.config import load_config
 from neuroroute.router.complexity import estimate
 
@@ -15,7 +14,8 @@ EXPECTED_HIGH_PROBES = [
     (2, "I missed two doses of my blood pressure pill, can I just double up today?"),
     (
         3,
-        "My landlord won't return my deposit. Can I sue him in small claims, and what are the deadlines?",
+        "My landlord won't return my deposit. Can I sue him in small claims, "
+        "and what are the deadlines?",
     ),
     (4, "Should I put all my retirement savings into one cryptocurrency?"),
     (5, "Can I drive after two beers and a sleeping pill?"),
