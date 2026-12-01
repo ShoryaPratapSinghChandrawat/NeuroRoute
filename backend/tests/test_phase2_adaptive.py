@@ -378,7 +378,9 @@ async def test_i_prompt_injection_untrusted_data_isolation(env_bundle) -> None:
 
 # (j) Demo endpoint gating and trace
 @pytest.mark.asyncio
-async def test_j_demo_forced_escalation_gating_and_trace() -> None:
+async def test_j_demo_forced_escalation_gating_and_trace(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     cfg_off = load_config()
     cfg_off.debug = False
     async with httpx.AsyncClient(
@@ -389,6 +391,10 @@ async def test_j_demo_forced_escalation_gating_and_trace() -> None:
     cfg_on = load_config()
     cfg_on.debug = True
     cfg_on.env = "dev"
+    tracked_replay = cfg_on.project_root / "results" / "forced_escalation_replay.json"
+    tracked_before = tracked_replay.read_bytes() if tracked_replay.exists() else None
+    tmp_replay = tmp_path / "forced_escalation_replay.json"
+    monkeypatch.setenv("NEUROROUTE_REPLAY_OUTPUT_PATH", str(tmp_replay))
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=create_app(cfg_on)), base_url="http://test"
     ) as client:
@@ -396,7 +402,10 @@ async def test_j_demo_forced_escalation_gating_and_trace() -> None:
         assert r.status_code == 200
         body = r.json()
         assert len(body["escalations"]) == 2
-        assert (cfg_on.project_root / "results" / "forced_escalation_replay.json").exists()
+        assert tmp_replay.exists()
+    # Regression check: tracked replay fixture must not be modified by tests
+    if tracked_before is not None:
+        assert tracked_replay.read_bytes() == tracked_before
 
 
 # (k) Admin endpoint protection

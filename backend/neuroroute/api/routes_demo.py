@@ -149,8 +149,17 @@ async def run_forced_escalation_demo(
     if store is not None:
         store.save_run(demo_query, resp)
 
-    # Save replay trace file (12Q)
-    replay_path = config.project_root / "results" / "forced_escalation_replay.json"
+    # Save replay trace file (12Q); honor NEUROROUTE_REPLAY_OUTPUT_PATH in tests to avoid
+    # polluting the tracked results/forced_escalation_replay.json fixture.
+    import os
+    from pathlib import Path
+
+    env_replay = os.environ.get("NEUROROUTE_REPLAY_OUTPUT_PATH")
+    replay_path = (
+        Path(env_replay)
+        if env_replay
+        else config.project_root / "results" / "forced_escalation_replay.json"
+    )
     replay_path.parent.mkdir(parents=True, exist_ok=True)
     replay_path.write_text(resp.model_dump_json(indent=2) + "\n", encoding="utf-8")
 
