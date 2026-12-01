@@ -214,6 +214,48 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Run not found.")
         return run
 
+    @app.get("/api/eval/results")
+    async def eval_results() -> dict[str, Any]:
+        """Read-only endpoint serving results/summary.json + replay artifact for Evaluation UI."""
+        import json
+
+        summary_path = cfg.project_root / "results" / "summary.json"
+        if not summary_path.exists():
+            raise HTTPException(status_code=404, detail="Evaluation summary not found.")
+        data = json.loads(summary_path.read_text(encoding="utf-8"))
+        # Expose adaptive_tuned status explicitly for UI transparency
+        if "adaptive_tuned" not in data:
+            tuned_exists = (cfg.project_root / "config" / "policy.tuned.yaml").exists() or (
+                cfg.project_root / "config" / "mock" / "policy.tuned.mock.yaml"
+            ).exists()
+            data["adaptive_tuned"] = (
+                {"status": "COMPLETED"}
+                if tuned_exists
+                else {
+                    "status": "SKIPPED",
+                    "reason": "no feasible policy on validation (accuracy < best_fixed - 0.01)",
+                }
+            )
+        replay_path = cfg.project_root / "results" / "forced_escalation_replay.json"
+        if replay_path.exists():
+            data["forced_escalation_replay"] = json.loads(replay_path.read_text(encoding="utf-8"))
+        return data
+
+    @app.get("/api/eval/charts/{filename}")
+    async def eval_chart(filename: str) -> Any:
+        """Serve generated evaluation PNG chart safely by basename."""
+        from pathlib import Path as _Path
+
+        from fastapi.responses import FileResponse
+
+        safe_name = _Path(filename).name
+        if not safe_name.endswith(".png"):
+            raise HTTPException(status_code=400, detail="Only .png charts are served.")
+        chart_path = cfg.project_root / "results" / "charts" / safe_name
+        if not chart_path.exists():
+            raise HTTPException(status_code=404, detail="Chart not found.")
+        return FileResponse(chart_path, media_type="image/png")
+
     @app.post("/api/eval/run")
     async def eval_run_stub(
         request: Request,
