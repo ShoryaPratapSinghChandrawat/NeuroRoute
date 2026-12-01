@@ -1,10 +1,10 @@
 {
   "schema_version": "1.0",
   "mode": "mock_dev",
-  "created_at": "2026-12-01T08:26:35.248376+00:00",
-  "git_commit": "2a3c5ad",
-  "dataset_version": "99b699d715c3008e",
-  "test_group_hash": "f3bde3cc61aefdd5",
+  "created_at": "2026-12-01T08:36:01.512298+00:00",
+  "git_commit": "5e646c9",
+  "dataset_version": "d0321dd2c48bc502",
+  "test_group_hash": "47ce533a62a8910e",
   "models": {
     "S": {
       "provider": "groq",
@@ -44,8 +44,8 @@
     }
   },
   "retrieval": {
-    "bm25_norm_k": 6.6165,
-    "tau_kb": 0.3578,
+    "bm25_norm_k": 8.2811,
+    "tau_kb": 0.3157,
     "tau_kb_provisional": false
   },
   "file_hashes": {
@@ -72,15 +72,15 @@
     "backend/neuroroute/core/logging.py": "81d7495e46f897c6",
     "backend/neuroroute/core/schemas.py": "fee53f2a84e3a3c5",
     "backend/neuroroute/eval/__init__.py": "e3b0c44298fc1c14",
-    "backend/neuroroute/eval/dataset_builder.py": "a33bb875c90f90c6",
+    "backend/neuroroute/eval/dataset_builder.py": "c4a8cb6059a789a3",
     "backend/neuroroute/eval/freeze.py": "2b4f6197a6020e0c",
-    "backend/neuroroute/eval/graders.py": "83d51e174c4761f6",
-    "backend/neuroroute/eval/metrics.py": "b7b9010d4dccf3d5",
+    "backend/neuroroute/eval/graders.py": "6fc363fd8e7b123c",
+    "backend/neuroroute/eval/metrics.py": "5d44a82e1fbac4c8",
     "backend/neuroroute/eval/oracle.py": "fe8a7c4c08013ecb",
     "backend/neuroroute/eval/preflight.py": "5e8c97e754b07390",
     "backend/neuroroute/eval/report.py": "4546c20513803ea0",
-    "backend/neuroroute/eval/retrieval_cal.py": "6d418014e73eaf24",
-    "backend/neuroroute/eval/run_eval.py": "5debb7209a4d6ca7",
+    "backend/neuroroute/eval/retrieval_cal.py": "714e3137316084d0",
+    "backend/neuroroute/eval/run_eval.py": "371b74789892a2cd",
     "backend/neuroroute/executor/__init__.py": "e3b0c44298fc1c14",
     "backend/neuroroute/executor/budget.py": "b8f6341661625990",
     "backend/neuroroute/executor/confidence.py": "e15b862c7629f153",
@@ -107,7 +107,7 @@
     "config/policy.yaml": "85f361370f5c11c5",
     "config/prompts/generate_v1.yaml": "43341cd82c004736",
     "config/prompts/verify_v1.yaml": "fd58f89905a149ec",
-    "config/retrieval.yaml": "8b95f6213347a8fb"
+    "config/retrieval.yaml": "7cd39ba48ad8b4d6"
   },
-  "manifest_hash": "8b2b54edb3db41836f7907388dc38f58fbc242e3431f1a87abd11049e69aee64"
+  "manifest_hash": "d79f8c2e298d349e49348346f26b1751aa1a026059ebe79b2f1d6aac40349a41"
 }

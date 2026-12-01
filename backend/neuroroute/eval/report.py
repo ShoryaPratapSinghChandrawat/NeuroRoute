@@ -216,26 +216,51 @@ def generate_report(
 
     mode_metrics = {m: compute_mode_metrics(rows) for m, rows in mode_rows.items()}
 
-    # Paired group bootstrap: adaptive_cold vs fixed_max
-    paired_vs_max: dict[str, Any] = {}
-    if "adaptive_cold" in mode_rows and "fixed_max" in mode_rows:
-        paired_vs_max = paired_group_bootstrap(
-            mode_rows["adaptive_cold"],
-            mode_rows["fixed_max"],
-            lambda rs: (
-                sum(
-                    1
-                    for r in rs
-                    if r.get("outcome") in ("correct_answer", "appropriate_abstention")
+    # Paired group bootstrap: adaptive_cold vs EVERY baseline
+    paired_vs_baselines: dict[str, Any] = {}
+    if "adaptive_cold" in mode_rows:
+        for bmode in ("fixed_small", "fixed_medium", "fixed_large", "fixed_max", "static_rules"):
+            if bmode in mode_rows:
+                paired_vs_baselines[bmode] = paired_group_bootstrap(
+                    mode_rows["adaptive_cold"],
+                    mode_rows[bmode],
+                    lambda rs: (
+                        sum(
+                            1
+                            for r in rs
+                            if r.get("outcome") in ("correct_answer", "appropriate_abstention")
+                        )
+                        / len(rs)
+                        if rs
+                        else None
+                    ),
                 )
-                / len(rs)
-                if rs
-                else None
-            ),
-        )
+
+    # Cost savings vs fixed_large and fixed_max
+    savings: dict[str, Any] = {}
+    if "adaptive_cold" in mode_metrics:
+        ac_c = mode_metrics["adaptive_cold"]["mean_cost_units"]
+        for ref in ("fixed_large", "fixed_max"):
+            if ref in mode_metrics and mode_metrics[ref]["mean_cost_units"] > 0:
+                ref_c = mode_metrics[ref]["mean_cost_units"]
+                savings[f"vs_{ref}_pct"] = round((1.0 - ac_c / ref_c) * 100.0, 2)
 
     banner = f"{provider_mode.upper()} | split={split}"
     chart_files = _generate_charts(charts_dir, mode_metrics, banner)
+
+    targets_status = "NOT MET (MOCK validation)"
+    if "adaptive_cold" in mode_metrics and "fixed_large" in mode_metrics:
+        ac_acc = mode_metrics["adaptive_cold"]["behavioural_accuracy"]["value"] or 0.0
+        fl_acc = mode_metrics["fixed_large"]["behavioural_accuracy"]["value"] or 0.0
+        ac_c = mode_metrics["adaptive_cold"]["mean_cost_units"]
+        fl_c = mode_metrics["fixed_large"]["mean_cost_units"]
+        targets_status = (
+            f"SECTION 8 TARGETS MISSED on {provider_mode.upper()} validation: "
+            f"adaptive_cold beh_acc={ac_acc:.3f} vs fixed_large={fl_acc:.3f} "
+            f"(delta={ac_acc - fl_acc:+.3f}), mean_cost={ac_c:.3f} vs fixed_large={fl_c:.3f} "
+            f"(savings={savings.get('vs_fixed_large_pct', 0.0):+.2f}% vs fixed_large, "
+            f"{savings.get('vs_fixed_max_pct', 0.0):+.2f}% vs fixed_max)."
+        )
 
     summary = {
         "banner": (
@@ -245,12 +270,14 @@ def generate_report(
         ),
         "provider_mode": provider_mode,
         "split": split,
+        "section_8_targets_assessment": targets_status,
+        "cost_savings_adaptive_cold": savings,
         "modes": mode_metrics,
         "adaptive_trained": {
             "status": "SKIPPED",
             "reason": "no trusted trained artifact (optional SHOULD learner deferred)",
         },
-        "paired_bootstrap_adaptive_cold_vs_fixed_max": paired_vs_max,
+        "paired_bootstrap_adaptive_cold_vs_baselines": paired_vs_baselines,
         "charts": chart_files,
     }
     (results_dir / "summary.json").write_text(
@@ -263,49 +290,67 @@ def generate_report(
         "",
         f"> **{summary['banner']}**",
         "",
+        f"**Section 8 Targets Assessment:** {targets_status}",
+        "",
         "## Main Comparison Table (Cache-Neutral Latency vs Wall-Clock Reported Separately)",
         "",
-        "| Mode | n | Beh. Acc | Coverage | Sel. Acc | Sel. Risk | Abs. Prec | Abs. Rec | Mean Cost | Mean CN Lat (ms) | p95 CN Lat (ms) | Mean Wall (ms) | ECE* | Brier* |",
-        "|---|---:|---|---|---|---|---|---|---:|---:|---:|---:|---|---|",
+        "| Mode | n | Beh. Acc | Coverage | Sel. Acc | Sel. Risk | Abs. Prec | Abs. Rec | Ver. Catch | Ver. FAR | Unver. | Esc. Rate | Mean / Med / p95 Cost | Mean CN Lat (ms) | p95 CN Lat (ms) | Mean Wall (ms) | ECE* (bins/excl) | Brier* |",
+        "|---|---:|---|---|---|---|---|---|---|---|---:|---|---:|---:|---:|---:|---|---|",
     ]
     for m, mm in mode_metrics.items():
         cal = mm["calibration"]
-        ece_s = f"{cal['ece']:.3f}" if cal["ece"] is not None else "N/A"
+        n_bins = len(cal.get("bins", []))
+        excl = cal.get("n_abstained_excluded", 0)
+        ece_s = (
+            f"{cal['ece']:.3f} ({n_bins}b/{excl}e)"
+            if cal["ece"] is not None
+            else f"N/A (0b/{excl}e)"
+        )
         br_s = f"{cal['brier']:.3f}" if cal["brier"] is not None else "N/A"
         lines.append(
             f"| {m} | {mm['n_completed']} | {mm['behavioural_accuracy']['display']} | "
             f"{mm['coverage']['display']} | {mm['selective_accuracy']['display']} | "
             f"{mm['selective_risk']['display']} | {mm['abstention_precision']['display']} | "
-            f"{mm['abstention_recall']['display']} | {mm['mean_cost_units']:.3f} | "
+            f"{mm['abstention_recall']['display']} | {mm['verifier_catch_rate']['display']} | "
+            f"{mm['verifier_false_alarm_rate']['display']} | {mm['unverified_count']} | "
+            f"{mm['escalation_rate']['display']} | "
+            f"{mm['mean_cost_units']:.3f} / {mm['median_cost_units']:.3f} / {mm['p95_cost_units']:.3f} | "
             f"{mm['mean_cache_neutral_latency_ms']:.1f} | {mm['p95_cache_neutral_latency_ms']:.1f} | "
             f"{mm['mean_wall_clock_latency_ms']:.1f} | {ece_s} | {br_s} |"
         )
     lines.extend(
         [
             "",
-            "*ECE and Brier exclude abstentions (Section 8 / 12AV). `adaptive_trained`: **SKIPPED** (no trusted trained artifact; optional SHOULD learner deferred).",
+            "*ECE and Brier exclude abstentions (Section 8 / 12AV); format shows `(nonempty_bins / abstentions_excluded)`. `adaptive_tuned`: **SKIPPED** (no feasible policy on validation). `adaptive_trained`: **SKIPPED** (no trusted trained artifact; optional SHOULD learner deferred).",
             "",
-            "## Subgroup Breakdown (`adaptive_cold`, showing subgroup `n`)",
+            "## Subgroup Breakdown & Tier Distribution (`adaptive_cold`, showing subgroup `n`)",
             "",
-            "| Category | n | Beh. Acc | Mean Cost Units |",
-            "|---|---:|---|---:|",
+            "| Category | n | Beh. Acc | Mean Cost Units | Tiers (S / M / L) |",
+            "|---|---:|---|---:|---|",
         ]
     )
     if "adaptive_cold" in mode_metrics:
+        td = mode_metrics["adaptive_cold"]["tier_distribution_by_category"]
         for cat, sg in mode_metrics["adaptive_cold"]["subgroups"].items():
+            t = td.get(cat, {"S": 0, "M": 0, "L": 0})
             lines.append(
-                f"| {cat} | {sg['n']} | {sg['behavioural_accuracy']['display']} | {sg['mean_cost_units']:.3f} |"
+                f"| {cat} | {sg['n']} | {sg['behavioural_accuracy']['display']} | {sg['mean_cost_units']:.3f} | {t['S']} / {t['M']} / {t['L']} |"
             )
 
-    if paired_vs_max:
+    if paired_vs_baselines:
         lines.extend(
             [
                 "",
-                "## Paired Group-Level Bootstrap (`adaptive_cold` - `fixed_max`)",
-                f"- Independent groups: `{paired_vs_max.get('n_groups')}`",
-                f"- Behavioural accuracy diff: `{paired_vs_max.get('diff_mean')}` (95% CI: `[{paired_vs_max.get('ci_low')}, {paired_vs_max.get('ci_high')}]`)",
+                "## Paired Group-Level Bootstrap (`adaptive_cold` minus baseline)",
+                "",
+                "| Baseline | Independent Groups | Beh. Acc Diff | 95% CI |",
+                "|---|---:|---:|---|",
             ]
         )
+        for bmode, pb in paired_vs_baselines.items():
+            lines.append(
+                f"| {bmode} | {pb.get('n_groups')} | {pb.get('diff_mean')} | [{pb.get('ci_low')}, {pb.get('ci_high')}] |"
+            )
 
     (results_dir / "tables.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return summary

@@ -2,6 +2,11 @@
   "banner": "MOCK SOFTWARE VERIFICATION ONLY \u2014 NOT EVIDENCE OF REAL MODEL PERFORMANCE",
   "provider_mode": "mock",
   "split": "val",
+  "section_8_targets_assessment": "SECTION 8 TARGETS MISSED on MOCK validation: adaptive_cold beh_acc=0.594 vs fixed_large=0.594 (delta=+0.000), mean_cost=0.580 vs fixed_large=0.481 (savings=-20.66% vs fixed_large, +21.91% vs fixed_max).",
+  "cost_savings_adaptive_cold": {
+    "vs_fixed_large_pct": -20.66,
+    "vs_fixed_max_pct": 21.91
+  },
   "modes": {
     "adaptive_cold": {
       "n_completed": 32,
@@ -1513,11 +1518,37 @@
     "status": "SKIPPED",
     "reason": "no trusted trained artifact (optional SHOULD learner deferred)"
   },
-  "paired_bootstrap_adaptive_cold_vs_fixed_max": {
-    "diff_mean": -0.0952,
-    "ci_low": -0.2581,
-    "ci_high": 0.0805,
-    "n_groups": 16
+  "paired_bootstrap_adaptive_cold_vs_baselines": {
+    "fixed_small": {
+      "diff_mean": 0.0276,
+      "ci_low": -0.129,
+      "ci_high": 0.1745,
+      "n_groups": 16
+    },
+    "fixed_medium": {
+      "diff_mean": 0.025,
+      "ci_low": -0.1589,
+      "ci_high": 0.2092,
+      "n_groups": 16
+    },
+    "fixed_large": {
+      "diff_mean": -0.0043,
+      "ci_low": -0.1935,
+      "ci_high": 0.2156,
+      "n_groups": 16
+    },
+    "fixed_max": {
+      "diff_mean": -0.0952,
+      "ci_low": -0.2581,
+      "ci_high": 0.0805,
+      "n_groups": 16
+    },
+    "static_rules": {
+      "diff_mean": 0.1183,
+      "ci_low": -0.0323,
+      "ci_high": 0.2857,
+      "n_groups": 16
+    }
   },
   "charts": [
     "/home/user/NeuroRoute/workspace/neuroroute/results/charts/01_pareto_cost_vs_accuracy.png",
