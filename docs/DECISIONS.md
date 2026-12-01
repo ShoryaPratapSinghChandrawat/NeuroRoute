@@ -70,7 +70,7 @@ This document records all implementation decisions, interpretations of ambiguous
   - TRAIN `10/10` and pre-registered probes `15/15` are **in-sample** (the fix was written after the probes failed).
   - Validation `0/4` is the **only held-out estimate** (`n=4`, wide uncertainty interval).
   - The risk classifier is a **keyword heuristic, not a safety system**. No claim of high-risk safety may appear in `README.md` or the demo UI.
-  - **Low → medium upshifts:** 1 item in TRAIN and 1 item in VAL were classified `medium` when dataset-labelled `low` (cost impact: starts at `M` + verifier `V` instead of `S`, adding ~`+0.15` to `+0.22` CU per upshifted query; `0` non-high items were upshifted to `high`).
+  - **Low → medium items (`train: C_016`, `val: D_013`):** Both items were **already** estimated `medium` before commit `acf2425` (risk before=`medium`, risk after=`medium`, measured cost change=`0.000 CU`). Because `acf2425` only modified `_HIGH_RISK_TERMS` (not `_MODERATE_RISK_TERMS`), the classifier fix had **no validation effect** (all validation aggregates were identical before and after `acf2425`). The earlier `+0.15–0.22 CU` figure was an estimate of `M+V vs S`, not a measured delta from `acf2425`, and is retracted.
   - **Phase 4 Backlog Item:** Conduct classifier error analysis on `train+val` using general domain-risk rules only; label all validation numbers explicitly as development numbers; keep the test split untouched until the single final Phase 4 evaluation.
 
 

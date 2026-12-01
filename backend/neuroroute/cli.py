@@ -243,7 +243,7 @@ def _cmd_freeze(args: argparse.Namespace) -> int:
     from neuroroute.eval.freeze import create_freeze_manifest
 
     cfg = load_config()
-    res = create_freeze_manifest(cfg, mock=not args.live, allow_dirty=args.allow_dirty)
+    res = create_freeze_manifest(cfg, mock=not args.live)
     print(json.dumps({"path": res["path"], "manifest_hash": res["manifest"]["manifest_hash"]}))
     return 0
 
@@ -349,7 +349,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_fr = sub.add_parser("freeze", help="Create freeze manifest (mock_dev by default)")
     p_fr.add_argument("--live", action="store_true", default=False)
-    p_fr.add_argument("--allow-dirty", action="store_true", default=False)
 
     p_pf = sub.add_parser("preflight", help="Run final-test preflight checks")
     p_pf.add_argument("--live", action="store_true", default=False)

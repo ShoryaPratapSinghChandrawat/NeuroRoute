@@ -165,3 +165,31 @@ def test_test_group_hash_sensitivity_and_preflight_mismatch(tmp_path: Path) -> N
         assert any("test_group_hash mismatch" in e for e in pf["errors"])
     finally:
         meta_path.write_text(orig_meta_text, encoding="utf-8")
+
+
+def test_live_freeze_rejects_dirty_tree_and_cli_has_no_allow_dirty(tmp_path: Path) -> None:
+    """LIVE freeze must reject a dirty performance-affecting file; CLI exposes no --allow-dirty."""
+    import subprocess
+
+    from neuroroute.cli import build_parser
+
+    # Verify --allow-dirty is not reachable from the CLI
+    parser = build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["freeze", "--live", "--allow-dirty"])
+
+    # Initialize a clean git repo in tmp_path, then dirty config/policy.yaml
+    root = _copy_minimal_repo(tmp_path)
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "config", "user.email", "t@t.com"], cwd=root, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=root, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, check=True)
+
+    # Dirty a performance-affecting config file
+    pol = root / "config" / "policy.yaml"
+    pol.write_text(pol.read_text(encoding="utf-8") + "\n# dirty\n", encoding="utf-8")
+
+    cfg = load_config(project_root=root)
+    with pytest.raises(RuntimeError, match="dirty"):
+        create_freeze_manifest(cfg, mock=False)
