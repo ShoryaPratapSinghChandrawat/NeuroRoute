@@ -72,4 +72,4 @@ Numbers below are synced directly from `results/summary.json` (verified by `pyth
 - [`docs/DECISIONS.md`](docs/DECISIONS.md) — Engineering Decisions Log (Decisions 001–008)
 - [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) — Known Limitations & Classifier Honesty
 - [`docs/DEMO_SCRIPT.md`](docs/DEMO_SCRIPT.md) — Live Demo Script & Replay Fallback
-- [`docs/SUBMISSION_PACK.md`](docs/SUBMISSION_PACK.md) — Phase 4 Submission Pack & Artifact Checklist
+- [`submission/SUBMISSION.md`](submission/SUBMISSION.md) — Phase 4 Submission Pack & Artifact Checklist
