@@ -1,7 +1,7 @@
 PYTHON ?= python3
 VENV_PYTHON := .venv/bin/python
 
-.PHONY: setup test dev kb-index health lint eval report
+.PHONY: setup test dev kb-index health lint eval report demo
 
 setup:
 	$(PYTHON) scripts/setup.py
@@ -26,3 +26,6 @@ eval:
 
 report:
 	PYTHONPATH=backend $(VENV_PYTHON) -m neuroroute.cli report --split val
+
+demo: kb-index health
+	@echo "NeuroRoute demo ready. Start backend: 'make dev' (http://127.0.0.1:8000) and frontend: 'cd frontend && npm run dev' (http://127.0.0.1:5173)."
