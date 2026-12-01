@@ -24,3 +24,12 @@ This document records all implementation decisions, interpretations of ambiguous
   2. All live model entries in `config/models.yaml` default to `billing: unknown` (blocked by default per 12AI/AZ) until verified against provider documentation and the user's account console. Mock models are always `billing: free`.
   3. `MockScenarioContext` is included in cache key parameters when supplied so scenario-injected tests never collide with uninjected cache entries.
   4. `POST /api/eval/run` is implemented as a guarded Phase 1 stub enforcing Section 7 admin protection, rejecting `split=test` / `final=true` with HTTP 403 even for a valid admin token, and returning HTTP 501 for non-final requests.
+
+## Decision 004 — Phase 2 CORE Implementation & Deferred SHOULD Items
+- **Date:** 2026-11-30
+- **Phase:** Phase 2
+- **Decisions:**
+  1. Updated `Features.domain_risk` in `core/schemas.py` from `RiskLevel` literal to `float` (`0.0..1.0`) per Phase 2 Task 1 while keeping `ComplexityEstimate.risk` as `RiskLevel` (`low | medium | high`). Added `evidence_class` to `QueryResponse` alongside `ConfidenceReport` for direct API visibility (AX).
+  2. Implemented `components/vision.py` (tier `VIS`) since `features.vision: true`; `features.asr` remains `false` (audio attachments return `unsupported_modality`).
+  3. **Deferred SHOULD items:** `components/consistency.py` (self-consistency) and `router/learner.py` (`POST /api/admin/retrain` and CLI `retrain`) are deferred per Priority System (CORE → SHOULD → DEFER). Medium-risk verification uses independent cross-model verification (`llm:V`), and no trained-router claim or `retrain` endpoint/command is exposed.
+  4. `adaptive_tuned` (CORE, AY) is implemented independently of any learned router artifact and requires `config/policy.tuned.yaml` (to be produced on validation data in Phase 3A).

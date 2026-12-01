@@ -77,14 +77,18 @@ async def test_missing_input_and_unsupported_modality() -> None:
     with pytest.raises(NeuroRouteError) as exc_img:
         await run_fixed_pipeline(
             QueryRequest(query="What is shown in this image?", mode="fixed_small"),
-            cfg, reg, ret,
+            cfg,
+            reg,
+            ret,
         )
     assert exc_img.value.code == ErrorCode.MISSING_INPUT
 
     with pytest.raises(NeuroRouteError) as exc_aud:
         await run_fixed_pipeline(
             QueryRequest(query="Transcribe", audio_b64="AAAA", mode="fixed_small"),
-            cfg, reg, ret,
+            cfg,
+            reg,
+            ret,
         )
     assert exc_aud.value.code == ErrorCode.UNSUPPORTED_MODALITY
 
@@ -103,7 +107,9 @@ async def test_all_fixed_modes_end_to_end_mock(mode: str) -> None:
 
     resp = await run_fixed_pipeline(
         QueryRequest(query="What is the refund window for the Zentara Pro plan?", mode=mode),
-        cfg, reg, ret,
+        cfg,
+        reg,
+        ret,
     )
     assert resp.mode == mode
     assert resp.provider_mode == "mock"

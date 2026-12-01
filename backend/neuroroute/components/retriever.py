@@ -343,9 +343,8 @@ class HybridRetriever:
         out: list[RetrievedChunk] = []
         for item in scored:
             if (
-                (domain_risk == "high" or is_restricted_domain_query(query))
-                and item.collection not in self.config.trusted_domain_collections
-            ):
+                domain_risk == "high" or is_restricted_domain_query(query)
+            ) and item.collection not in self.config.trusted_domain_collections:
                 continue
             if filter_below_threshold and item.hybrid_score < tau:
                 continue

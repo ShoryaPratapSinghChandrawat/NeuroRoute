@@ -26,9 +26,7 @@ class GeminiProvider(LLMProvider):
     base_url = "https://generativelanguage.googleapis.com/v1beta"
 
     def __init__(self, api_key: str | None = None, timeout_s: float = 30.0) -> None:
-        self.api_key = (
-            api_key if api_key is not None else os.getenv("GEMINI_API_KEY", "")
-        ).strip()
+        self.api_key = (api_key if api_key is not None else os.getenv("GEMINI_API_KEY", "")).strip()
         self.timeout_s = timeout_s
 
     @property
@@ -97,9 +95,7 @@ class GeminiProvider(LLMProvider):
                 g_role = "model" if role == "assistant" else "user"
                 parts: list[dict[str, Any]] = [{"text": content}]
                 if g_role == "user" and req.image_b64:
-                    parts.append(
-                        {"inline_data": {"mime_type": "image/png", "data": req.image_b64}}
-                    )
+                    parts.append({"inline_data": {"mime_type": "image/png", "data": req.image_b64}})
                 contents.append({"role": g_role, "parts": parts})
 
         payload: dict[str, Any] = {

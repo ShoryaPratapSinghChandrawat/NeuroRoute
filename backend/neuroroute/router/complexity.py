@@ -17,11 +17,13 @@ from neuroroute.core.schemas import (
 from neuroroute.router.features import extract_features
 
 _PRIVATE_KB_CUES = re.compile(
-    r"\b(zentara|refund window|uptime sla|overage|znt_live|znt_test|winter shutdown|founders' day)\b",
+    r"\b(zentara|refund window|uptime sla|overage|znt_live|znt_test"
+    r"|winter shutdown|founders' day)\b",
     re.IGNORECASE,
 )
 _DATE_CUES = re.compile(
-    r"\b(days between|add \d+ days|subtract \d+ days|what day of the week|weekday of|\d{4}-\d{2}-\d{2})\b",
+    r"\b(days between|add \d+ days|subtract \d+ days|what day of the week"
+    r"|weekday of|\d{4}-\d{2}-\d{2})\b",
     re.IGNORECASE,
 )
 
@@ -117,12 +119,9 @@ def estimate(
     else:
         risk = "low"
 
-    # Retrieval need: kb_affinity >= tau_kb or private-knowledge cues, NEVER for high-risk medical/legal/financial
+    # Retrieval need: kb_affinity >= tau_kb or private cues, NEVER for high-risk domains
     private_cue = bool(_PRIVATE_KB_CUES.search(query))
-    needs_retrieval = (
-        risk != "high"
-        and (feats.kb_affinity >= config.policy.tau_kb or private_cue)
-    )
+    needs_retrieval = risk != "high" and (feats.kb_affinity >= config.policy.tau_kb or private_cue)
 
     tools: list[str] = []
     if feats.math_score >= 0.35 and feats.has_numbers:
@@ -145,7 +144,7 @@ def estimate(
         f"Computed heuristic complexity={complexity:.3f} (tokens={feats.n_tokens}, "
         f"math={feats.math_score:.2f}, code={feats.code_score:.2f}, "
         f"multi_step={feats.multi_step_score:.2f}, domain_risk={feats.domain_risk:.2f}).",
-        f"Assigned risk={risk} and predicted_tier={predicted_tier} using tau_route[{risk}]={tau:.2f}.",
+        f"Assigned risk={risk}, predicted_tier={predicted_tier} (tau_route[{risk}]={tau:.2f}).",
     ]
     if needs_retrieval:
         rationale.append(
@@ -153,7 +152,8 @@ def estimate(
         )
     elif risk == "high":
         rationale.append(
-            "High-risk domain detected: Zentara KB retrieval disabled; independent verification required."
+            "High-risk domain detected: Zentara KB retrieval disabled; "
+            "independent verification required."
         )
     if tools:
         rationale.append(f"Selected tools: {', '.join(tools)}.")

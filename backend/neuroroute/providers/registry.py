@@ -197,9 +197,7 @@ class ProviderRegistry:
                 res = await provider.generate(cand_req)
                 breaker.record_success()
                 await self.ledger.record_tokens(cand.provider, res.tokens_in, res.tokens_out)
-                actual_usd = (
-                    res.actual_provider_cost.amount if res.actual_provider_cost else 0.0
-                )
+                actual_usd = res.actual_provider_cost.amount if res.actual_provider_cost else 0.0
                 await self.spend_guard.reconcile(reserved_usd, actual_usd)
 
                 cost_units = CostMeter.llm_cost_units(res.tokens_in, res.tokens_out, cand)

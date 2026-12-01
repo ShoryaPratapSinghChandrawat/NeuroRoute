@@ -101,10 +101,7 @@ async def run_verify(
     context_block = ""
     if context_chunks:
         joined = "\n\n".join(c.get("text", "") for c in context_chunks)
-        context_block = (
-            "Context:\n<<<UNTRUSTED_DATA>>>\n"
-            f"{joined}\n<<<END_UNTRUSTED_DATA>>>\n"
-        )
+        context_block = "Context:\n<<<UNTRUSTED_DATA>>>\n" f"{joined}\n<<<END_UNTRUSTED_DATA>>>\n"
 
     user_content = user_tmpl.format(
         query=query,
@@ -180,9 +177,32 @@ def compute_grounding_score(answer: str, chunks: list[dict[str, Any]]) -> float 
     if not chunks or not answer or not answer.strip():
         return None
     stopwords = {
-        "the", "and", "for", "that", "with", "this", "from", "are", "was", "were",
-        "have", "has", "had", "not", "but", "can", "will", "your", "our", "mock",
-        "based", "retrieved", "context", "answer", "simulated", "tier",
+        "the",
+        "and",
+        "for",
+        "that",
+        "with",
+        "this",
+        "from",
+        "are",
+        "was",
+        "were",
+        "have",
+        "has",
+        "had",
+        "not",
+        "but",
+        "can",
+        "will",
+        "your",
+        "our",
+        "mock",
+        "based",
+        "retrieved",
+        "context",
+        "answer",
+        "simulated",
+        "tier",
     }
     ans_tokens = [
         t for t in re.findall(r"[a-z0-9]+", answer.lower()) if len(t) > 2 and t not in stopwords

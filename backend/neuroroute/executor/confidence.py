@@ -147,14 +147,17 @@ def score_attempt(
             evidence_class="insufficient_evidence",
         )
 
-    # Medium/high risk or planned verification without any independent signal -> insufficient evidence
+    # Medium/high risk or planned verification without independent signal -> insufficient evidence
     if not has_independent:
         return ConfidenceReport(
             estimated_correctness_score=round(min(0.45, self_report or 0.45), 4),
             signals=present,
             weights_used={},
             decision="abstain" if risk == "high" else "escalate",
-            reason="Insufficient independent evidence (self_report alone cannot justify acceptance).",
+            reason=(
+                "Insufficient independent evidence "
+                "(self_report alone cannot justify acceptance)."
+            ),
             calibrated=calibrated,
             verification_status=verification_status,
             generator_resolved_family=generator_resolved_family,
@@ -186,7 +189,11 @@ def score_attempt(
     evidence_class = (
         "independent_verified"
         if verification_status == "ok"
-        else ("simulated_mock_verified" if verification_status == "simulated_mock" else "grounded_or_tool")
+        else (
+            "simulated_mock_verified"
+            if verification_status == "simulated_mock"
+            else "grounded_or_tool"
+        )
     )
 
     return ConfidenceReport(

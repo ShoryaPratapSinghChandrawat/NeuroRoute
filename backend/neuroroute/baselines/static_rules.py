@@ -77,18 +77,30 @@ async def run_static_rules(
             PlanNode(id="ver_1", type="verify", component="llm:V", depends_on=["gen_1"])
         )
         gen_res = await run_generate(
-            registry, cost_meter, node_id="gen_1", tier="L", query=req.query,
-            cache_namespace=cache_namespace, strict_live=strict_live,
-            allow_mock_fallback=allow_mock_fallback, scenario_context=scenario_context,
+            registry,
+            cost_meter,
+            node_id="gen_1",
+            tier="L",
+            query=req.query,
+            cache_namespace=cache_namespace,
+            strict_live=strict_live,
+            allow_mock_fallback=allow_mock_fallback,
+            scenario_context=scenario_context,
         )
         trace.append(gen_res)
         ans = str((gen_res.output or {}).get("answer", ""))
         ver_res, v_status = await run_verify(
-            registry, cost_meter, node_id="ver_1", query=req.query, answer=ans,
+            registry,
+            cost_meter,
+            node_id="ver_1",
+            query=req.query,
+            answer=ans,
             generator_resolved_family=gen_res.resolved_model_family,
             verifies_attempt_id=gen_res.attempt_id,
-            cache_namespace=cache_namespace, strict_live=strict_live,
-            allow_mock_fallback=allow_mock_fallback, scenario_context=scenario_context,
+            cache_namespace=cache_namespace,
+            strict_live=strict_live,
+            allow_mock_fallback=allow_mock_fallback,
+            scenario_context=scenario_context,
         )
         trace.append(ver_res)
         ver_fam = ver_res.resolved_model_family
@@ -103,18 +115,29 @@ async def run_static_rules(
         ms = round((time.perf_counter() - t0) * 1000.0, 3)
         trace.append(
             NodeResult(
-                node_id="ret_1", type="retrieve", component="retriever:zentara_kb",
-                status="done", output={"chunks": chunks},
+                node_id="ret_1",
+                type="retrieve",
+                component="retriever:zentara_kb",
+                status="done",
+                output={"chunks": chunks},
                 cost_units=cost_meter.fixed_component_cost("retrieve"),
-                original_inference_latency_ms=ms, node_wall_clock_ms=ms,
-                provider="local", billing="free",
+                original_inference_latency_ms=ms,
+                node_wall_clock_ms=ms,
+                provider="local",
+                billing="free",
             )
         )
         ctx_chunks = chunks
         gen_res = await run_generate(
-            registry, cost_meter, node_id="gen_1", tier="M", query=req.query,
-            context_chunks=ctx_chunks or None, cache_namespace=cache_namespace,
-            strict_live=strict_live, allow_mock_fallback=allow_mock_fallback,
+            registry,
+            cost_meter,
+            node_id="gen_1",
+            tier="M",
+            query=req.query,
+            context_chunks=ctx_chunks or None,
+            cache_namespace=cache_namespace,
+            strict_live=strict_live,
+            allow_mock_fallback=allow_mock_fallback,
             scenario_context=scenario_context,
         )
         trace.append(gen_res)
@@ -136,19 +159,31 @@ async def run_static_rules(
         ms = round((time.perf_counter() - t0) * 1000.0, 3)
         trace.append(
             NodeResult(
-                node_id="tool_1", type="tool_call", component="tool:calculator",
-                status=c_status, output=calc_out, error=c_err,
+                node_id="tool_1",
+                type="tool_call",
+                component="tool:calculator",
+                status=c_status,
+                output=calc_out,
+                error=c_err,
                 cost_units=cost_meter.fixed_component_cost("calculator"),
-                original_inference_latency_ms=ms, node_wall_clock_ms=ms,
-                provider="local", billing="free",
+                original_inference_latency_ms=ms,
+                node_wall_clock_ms=ms,
+                provider="local",
+                billing="free",
             )
         )
         if calc_out:
             ctx_chunks = [{"doc": "tool", "chunk_id": "calc", "text": str(calc_out)}]
         gen_res = await run_generate(
-            registry, cost_meter, node_id="gen_1", tier="M", query=req.query,
-            context_chunks=ctx_chunks or None, cache_namespace=cache_namespace,
-            strict_live=strict_live, allow_mock_fallback=allow_mock_fallback,
+            registry,
+            cost_meter,
+            node_id="gen_1",
+            tier="M",
+            query=req.query,
+            context_chunks=ctx_chunks or None,
+            cache_namespace=cache_namespace,
+            strict_live=strict_live,
+            allow_mock_fallback=allow_mock_fallback,
             scenario_context=scenario_context,
         )
         trace.append(gen_res)
@@ -156,9 +191,15 @@ async def run_static_rules(
         tier = "S" if len(tokens) < 12 else "M"
         plan_nodes.append(PlanNode(id="gen_1", type="generate", component=f"llm:{tier}"))
         gen_res = await run_generate(
-            registry, cost_meter, node_id="gen_1", tier=tier, query=req.query,
-            cache_namespace=cache_namespace, strict_live=strict_live,
-            allow_mock_fallback=allow_mock_fallback, scenario_context=scenario_context,
+            registry,
+            cost_meter,
+            node_id="gen_1",
+            tier=tier,
+            query=req.query,
+            cache_namespace=cache_namespace,
+            strict_live=strict_live,
+            allow_mock_fallback=allow_mock_fallback,
+            scenario_context=scenario_context,
         )
         trace.append(gen_res)
 

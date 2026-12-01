@@ -46,7 +46,9 @@ def _extract_calc_expr(query: str) -> str:
     return expr
 
 
-async def _emit(queue: asyncio.Queue[dict[str, Any]] | None, event: str, data: dict[str, Any]) -> None:
+async def _emit(
+    queue: asyncio.Queue[dict[str, Any]] | None, event: str, data: dict[str, Any]
+) -> None:
     if queue is not None:
         await queue.put({"event": event, "data": data})
 

@@ -122,9 +122,9 @@ class CostMeter:
             ]
         else:
             # Fallback: sum original inference latencies as single attempt
-            attempt_cps = [
-                round(sum(r.original_inference_latency_ms for r in trace), 3)
-            ] if trace else []
+            attempt_cps = (
+                [round(sum(r.original_inference_latency_ms for r in trace), 3)] if trace else []
+            )
 
         accumulated_attempt_ms = round(sum(attempt_cps), 3)
 

@@ -135,7 +135,9 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                     {"event": "error", "data": {"code": exc.code.value, "message": exc.message}}
                 )
             except Exception as exc:
-                await queue.put({"event": "error", "data": {"code": "internal", "message": str(exc)}})
+                await queue.put(
+                    {"event": "error", "data": {"code": "internal", "message": str(exc)}}
+                )
             finally:
                 await queue.put(None)
 
@@ -176,7 +178,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         if not (cfg.debug and cfg.env == "dev" and _is_loopback(request)):
             raise HTTPException(
                 status_code=403,
-                detail="forced_escalation demo requires NEUROROUTE_DEBUG=1, NEUROROUTE_ENV=dev, and loopback.",
+                detail=(
+                    "forced_escalation demo requires NEUROROUTE_DEBUG=1, "
+                    "NEUROROUTE_ENV=dev, and loopback."
+                ),
             )
         want_stream = bool(body.stream) if body is not None else False
         if not want_stream:
@@ -187,7 +192,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         async def producer() -> None:
             try:
                 await run_forced_escalation_demo(
-                    cfg, retriever, store=store, event_queue=queue  # type: ignore[arg-type]
+                    cfg,
+                    retriever,
+                    store=store,
+                    event_queue=queue,  # type: ignore[arg-type]
                 )
             finally:
                 await queue.put(None)

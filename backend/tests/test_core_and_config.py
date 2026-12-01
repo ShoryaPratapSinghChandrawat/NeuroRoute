@@ -81,25 +81,46 @@ def test_cost_meter_diamond_dag_and_cache_hit() -> None:
         PlanNode(id="n4", type="verify", component="llm:V", depends_on=["n2", "n3"]),
     ]
     n1 = NodeResult(
-        node_id="n1", type="retrieve", component="retriever:zentara_kb",
-        cost_units=0.05, original_inference_latency_ms=100.0, node_wall_clock_ms=10.0,
+        node_id="n1",
+        type="retrieve",
+        component="retriever:zentara_kb",
+        cost_units=0.05,
+        original_inference_latency_ms=100.0,
+        node_wall_clock_ms=10.0,
     )
     n2 = meter.apply_cache_hit_accounting(
         NodeResult(
-            node_id="n2", type="generate", component="llm:M",
-            tokens_in=1000, tokens_out=500, cost_units=1.5, cache_hit=True,
-            original_inference_latency_ms=300.0, cache_lookup_latency_ms=2.0,
-            node_wall_clock_ms=2.0, provider="mock",
+            node_id="n2",
+            type="generate",
+            component="llm:M",
+            tokens_in=1000,
+            tokens_out=500,
+            cost_units=1.5,
+            cache_hit=True,
+            original_inference_latency_ms=300.0,
+            cache_lookup_latency_ms=2.0,
+            node_wall_clock_ms=2.0,
+            provider="mock",
         )
     )
     n3 = NodeResult(
-        node_id="n3", type="tool_call", component="tool:calculator",
-        cost_units=0.01, original_inference_latency_ms=150.0, node_wall_clock_ms=1.0,
+        node_id="n3",
+        type="tool_call",
+        component="tool:calculator",
+        cost_units=0.01,
+        original_inference_latency_ms=150.0,
+        node_wall_clock_ms=1.0,
     )
     n4 = NodeResult(
-        node_id="n4", type="verify", component="llm:V",
-        tokens_in=200, tokens_out=50, cost_units=0.21,
-        original_inference_latency_ms=200.0, node_wall_clock_ms=5.0, provider="mock",
+        node_id="n4",
+        type="verify",
+        component="llm:V",
+        tokens_in=200,
+        tokens_out=50,
+        cost_units=0.21,
+        original_inference_latency_ms=200.0,
+        node_wall_clock_ms=5.0,
+        provider="mock",
     )
 
     assert n2.actual_provider_cost is not None

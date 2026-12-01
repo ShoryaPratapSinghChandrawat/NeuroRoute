@@ -130,7 +130,7 @@ class Features(BaseModel):
     code_score: float = Field(default=0.0, ge=0.0, le=1.0)
     multi_step_score: float = Field(default=0.0, ge=0.0, le=1.0)
     ambiguity_score: float = Field(default=0.0, ge=0.0, le=1.0)
-    domain_risk: RiskLevel = "low"
+    domain_risk: float = Field(default=0.0, ge=0.0, le=1.0)
     kb_affinity: float = Field(default=0.0, ge=0.0, le=1.0)
     needs_vision: bool = False
     needs_audio: bool = False
@@ -212,9 +212,7 @@ class NodeResult(BaseModel):
     attempt_id: str | None = None
     verifies_attempt_id: str | None = None
     error: str | None = None
-    started_at: str = Field(
-        default_factory=lambda: datetime.now(UTC).isoformat()
-    )
+    started_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 
 class ConfidenceReport(BaseModel):
@@ -358,9 +356,7 @@ class OracleRecord(BaseModel):
         if self.record_id is None:
             self.record_id = expected_id
         elif self.record_id != expected_id:
-            raise ValueError(
-                f"record_id mismatch: expected {expected_id}, got {self.record_id}"
-            )
+            raise ValueError(f"record_id mismatch: expected {expected_id}, got {self.record_id}")
         return self
 
 

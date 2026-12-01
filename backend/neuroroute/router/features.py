@@ -8,13 +8,18 @@ from neuroroute.core.schemas import Features
 
 _SENTENCE_RE = re.compile(r"[.!?]+")
 _NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)?")
-_MATH_OP_RE = re.compile(r"[+\-*/^%=]|(?:\b(?:plus|minus|times|divided|percent|percentage|sum|product|average|mean|sqrt|calculate|total|ratio)\b)", re.IGNORECASE)
+_MATH_OP_RE = re.compile(
+    r"[+\-*/^%=]|(?:\b(?:plus|minus|times|divided|percent|percentage|sum|product|average|mean|sqrt|calculate|total|ratio)\b)",
+    re.IGNORECASE,
+)
 _CODE_RE = re.compile(
-    r"```|\b(python|javascript|typescript|sql|function|class|def |bug|debug|complexity|big-o|regex|algorithm|refactor|compile|merge|intervals|array|recursion)\b",
+    r"```|\b(python|javascript|typescript|sql|function|class|def |bug|debug"
+    r"|complexity|big-o|regex|algorithm|refactor|compile|merge|intervals|array|recursion)\b",
     re.IGNORECASE,
 )
 _MULTI_STEP_RE = re.compile(
-    r"\b(first|then|finally|compare|contrast|step by step|explain why|explain its|plan|trade-off|tradeoff|recommend|pros and cons|evaluate|analyze|analyse)\b",
+    r"\b(first|then|finally|compare|contrast|step by step|explain why|explain its"
+    r"|plan|trade-off|tradeoff|recommend|pros and cons|evaluate|analyze|analyse)\b",
     re.IGNORECASE,
 )
 _PRONOUN_RE = re.compile(r"\b(it|this|that|they|them|those|these)\b", re.IGNORECASE)
@@ -69,11 +74,13 @@ _CRITICAL_CONTEXT_TERMS = (
 )
 
 _IMAGE_PHRASE_RE = re.compile(
-    r"\b(in this image|this image|attached image|the image|attached chart|this chart|this photo|this picture|screenshot)\b",
+    r"\b(in this image|this image|attached image|the image|attached chart"
+    r"|this chart|this photo|this picture|screenshot)\b",
     re.IGNORECASE,
 )
 _AUDIO_PHRASE_RE = re.compile(
-    r"\b(listen to|this audio|attached audio|the recording|this recording|voice memo|audio clip|transcribe this)\b",
+    r"\b(listen to|this audio|attached audio|the recording|this recording"
+    r"|voice memo|audio clip|transcribe this)\b",
     re.IGNORECASE,
 )
 

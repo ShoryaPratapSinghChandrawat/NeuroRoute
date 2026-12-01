@@ -132,11 +132,11 @@ def plan(
     elif est.risk == "medium":
         verification_mode = "verify"
         rationale.append("Medium risk: independent cross-model verification enabled.")
-    elif tier_score < tau_accept + 0.05:
+    elif tier_score < tau_accept + 0.05 or (start_tier in ("M", "L") and est.complexity >= 0.22):
         verification_mode = "verify"
         rationale.append(
-            f"Low risk but score ({tier_score:.2f}) near threshold ({tau_accept:.2f}): "
-            "added cross-model verification."
+            f"Verification enabled (tier={start_tier}, complexity={est.complexity:.2f}, "
+            f"score={tier_score:.2f} vs tau_accept={tau_accept:.2f})."
         )
     else:
         verification_mode = "none"
