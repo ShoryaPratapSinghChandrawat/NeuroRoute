@@ -130,7 +130,36 @@ async def test_openrouter_streaming_never_leaks_reasoning() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=sse_body.encode("utf-8"))
 
+    from datetime import UTC, datetime, timedelta
+
+    from neuroroute.providers.base import BillingVerificationEvidence
+
     prov = OpenRouterProvider(api_key="or-key", transport=httpx.MockTransport(handler))
+    # Unverified free billing must fail closed before verifying
+    with pytest.raises(NeuroRouteError) as exc_unver:
+        async for _ in prov.stream_generate(
+            GenerationRequest(
+                tier="S",
+                model_id="openai/gpt-oss-20b",
+                family="gpt-oss",
+                billing="free",
+                messages=[{"role": "user", "content": "Hi"}],
+            )
+        ):
+            pass
+    assert exc_unver.value.code == ErrorCode.PAID_PROVIDER_BLOCKED
+
+    now = datetime.now(UTC)
+    prov.spend_guard.record_billing_verification(
+        BillingVerificationEvidence(
+            provider="openrouter",
+            model_id="openai/gpt-oss-20b",
+            verified_billing="free",
+            source="openrouter_models_api",
+            verified_at=now,
+            expires_at=now + timedelta(hours=1),
+        )
+    )
     chunks = [
         c
         async for c in prov.stream_generate(

@@ -75,6 +75,10 @@ class OpenRouterProvider(LLMProvider):
         )
 
     @property
+    def spend_guard(self) -> PaidSpendGuard:
+        return self._spend_guard
+
+    @property
     def is_configured(self) -> bool:
         return bool(self.api_key)
 
@@ -282,6 +286,8 @@ class OpenRouterProvider(LLMProvider):
             "temperature": req.temperature,
             "max_tokens": req.max_tokens,
         }
+        if req.max_reasoning_tokens is not None:
+            payload["reasoning"] = {"max_tokens": req.max_reasoning_tokens}
         t0 = time.perf_counter()
         data = await self._post_chat_once(payload)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -300,6 +306,8 @@ class OpenRouterProvider(LLMProvider):
             "temperature": req.temperature,
             "max_tokens": req.max_tokens,
         }
+        if req.max_reasoning_tokens is not None:
+            payload["reasoning"] = {"max_tokens": req.max_reasoning_tokens}
         t0 = time.perf_counter()
         try:
             data = await self._post_chat(payload)
@@ -327,6 +335,8 @@ class OpenRouterProvider(LLMProvider):
             "max_tokens": req.max_tokens,
             "stream": True,
         }
+        if req.max_reasoning_tokens is not None:
+            payload["reasoning"] = {"max_tokens": req.max_reasoning_tokens}
         async with self._client() as client:
             async with client.stream(
                 "POST",

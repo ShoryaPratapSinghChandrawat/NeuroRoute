@@ -52,8 +52,11 @@ class ModelTierConfig(BaseModel):
     cost_units_per_1k_out: float = 0.3
     usd_per_1k_in: float | None = None
     usd_per_1k_out: float | None = None
+    usd_per_1k_reasoning: float | None = None
     usd_per_image: float | None = None
     max_input_tokens: int | None = None
+    max_output_tokens: int | None = None
+    max_reasoning_tokens: int = 0
     rate_limits: RateLimitConfig = Field(default_factory=RateLimitConfig)
     timeout_s: float = 30.0
     max_concurrency: int = 4
@@ -121,6 +124,8 @@ class PolicyConfig(BaseModel):
     budget: BudgetSpec = Field(default_factory=BudgetSpec)
     allow_paid_providers: bool = False
     max_actual_cost_usd: float = 0.0
+    shared_ledger_guaranteed: bool = True
+    billing_verification_ttl_s: int = 3600
     input_limits: InputLimitsConfig = Field(default_factory=InputLimitsConfig)
     features: FeaturesConfig = Field(default_factory=FeaturesConfig)
     fixed_costs: FixedCostsConfig = Field(default_factory=FixedCostsConfig)

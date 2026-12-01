@@ -172,12 +172,14 @@ class GroqProvider(LLMProvider):
                 "GROQ_API_KEY is not configured.",
                 status_code=503,
             )
-        payload = {
+        payload: dict[str, Any] = {
             "model": req.model_id,
             "messages": req.messages,
             "temperature": req.temperature,
             "max_tokens": req.max_tokens,
         }
+        if req.max_reasoning_tokens is not None:
+            payload["max_completion_tokens"] = req.max_tokens + req.max_reasoning_tokens
         t0 = time.perf_counter()
         data = await self._post_chat_once(payload)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -190,12 +192,14 @@ class GroqProvider(LLMProvider):
                 "GROQ_API_KEY is not configured.",
                 status_code=503,
             )
-        payload = {
+        payload: dict[str, Any] = {
             "model": req.model_id,
             "messages": req.messages,
             "temperature": req.temperature,
             "max_tokens": req.max_tokens,
         }
+        if req.max_reasoning_tokens is not None:
+            payload["max_completion_tokens"] = req.max_tokens + req.max_reasoning_tokens
         t0 = time.perf_counter()
         try:
             data = await self._post_chat(payload)

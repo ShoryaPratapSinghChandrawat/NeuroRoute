@@ -114,13 +114,33 @@ async def test_atomic_ledger_parallel_cap_and_accounting() -> None:
 
 @pytest.mark.asyncio
 async def test_paid_spend_guard_blocks_unknown_and_paid_allows_mock() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from neuroroute.providers.base import BillingVerificationEvidence
+
     guard = PaidSpendGuard(allow_paid_providers=False, max_actual_cost_usd=0.0)
 
     # Mock is always allowed
     assert await guard.check_and_reserve("mock", "mock-small-v1", "free") == 0.0
     assert await guard.check_and_reserve("mock", "mock-small-v1", "unknown") == 0.0
 
-    # Live free is allowed
+    # Live free WITHOUT independent verification must be blocked
+    with pytest.raises(NeuroRouteError) as exc_unver_free:
+        await guard.check_and_reserve("groq", "llama-3.1-8b-instant", "free")
+    assert exc_unver_free.value.code == ErrorCode.PAID_PROVIDER_BLOCKED
+
+    # Live free WITH fresh independent verification is allowed
+    now = datetime.now(UTC)
+    guard.record_billing_verification(
+        BillingVerificationEvidence(
+            provider="groq",
+            model_id="llama-3.1-8b-instant",
+            verified_billing="free",
+            source="groq_account_probe",
+            verified_at=now,
+            expires_at=now + timedelta(hours=1),
+        )
+    )
     assert await guard.check_and_reserve("groq", "llama-3.1-8b-instant", "free") == 0.0
 
     # Live unknown or paid is blocked
@@ -233,10 +253,25 @@ async def test_registry_retries_reserve_ledger_and_enforce_max_calls(
         )
 
     # Cap of 1 call must stop BEFORE retry #1 (total HTTP attempts == 1)
+    from datetime import UTC, datetime, timedelta
+
+    from neuroroute.providers.base import BillingVerificationEvidence
+
+    now = datetime.now(UTC)
+    ev = BillingVerificationEvidence(
+        provider="openrouter",
+        model_id=cfg.models.tiers["S"].model_id,
+        verified_billing="free",
+        source="openrouter_models_api",
+        verified_at=now,
+        expires_at=now + timedelta(hours=1),
+    )
+
     ledger_tight = ProviderCallLedger(max_calls=1)
     reg_tight = ProviderRegistry(
         cfg, ledger=ledger_tight, cache=ResponseCache(tmp_path / "c1.db", enabled=True)
     )
+    reg_tight.record_billing_verification(ev)
     reg_tight.providers["openrouter"] = OpenRouterProvider(
         api_key="or-test-key", transport=httpx.MockTransport(handler)
     )
@@ -260,6 +295,7 @@ async def test_registry_retries_reserve_ledger_and_enforce_max_calls(
     reg_ok = ProviderRegistry(
         cfg, ledger=ledger_ok, cache=ResponseCache(tmp_path / "c2.db", enabled=True)
     )
+    reg_ok.record_billing_verification(ev)
     reg_ok.providers["openrouter"] = OpenRouterProvider(
         api_key="or-test-key", transport=httpx.MockTransport(handler)
     )
@@ -366,6 +402,7 @@ async def test_financial_guard_blocks_unknown_unpriced_and_huge_bound(
     cfg.policy.max_actual_cost_usd = 0.05
     cfg.models.tiers["S"].usd_per_1k_in = 0.01
     cfg.models.tiers["S"].usd_per_1k_out = 0.02
+    cfg.models.tiers["S"].max_input_tokens = 32768
     reg_tight = ProviderRegistry(cfg, cache=ResponseCache(tmp_path / "f2.db", enabled=False))
     reg_tight.providers["openrouter"] = OpenRouterProvider(
         api_key="or-test-key",
@@ -401,6 +438,7 @@ async def test_financial_guard_conservative_reconcile_missing_cost_fail_cancel_b
     cfg.models.tiers["S"].billing = "paid"
     cfg.models.tiers["S"].usd_per_1k_in = 0.01
     cfg.models.tiers["S"].usd_per_1k_out = 0.01
+    cfg.models.tiers["S"].max_input_tokens = 4096
     req = GenerationRequest(
         messages=[{"role": "user", "content": "hello world"}],
         tier="S",
@@ -430,7 +468,8 @@ async def test_financial_guard_conservative_reconcile_missing_cost_fail_cancel_b
     assert any(
         e["event"] == "missing_actual_cost_charged_reserved" for e in reg.spend_guard.audit_events
     )
-    # 3rd call (total 3 > $0.02 cap since each ~0.0072) is blocked on budget exhaustion
+    # Exact upper bound per call is ~$0.00563 -> 3 calls ($0.01689) fit under $0.02; 4th is blocked
+    await reg.invoke("S", req, strict_live=True)
     await reg.invoke("S", req, strict_live=True)
     with pytest.raises(NeuroRouteError) as exc_cap:
         await reg.invoke("S", req, strict_live=True)
@@ -511,3 +550,316 @@ async def test_financial_guard_conservative_reconcile_missing_cost_fail_cancel_b
     assert "".join(chunks) == "hi"
     assert reg_stream.spend_guard.spent_usd > 0.0
     assert reg_stream.spend_guard.reserved_usd == 0.0
+
+
+@pytest.mark.asyncio
+async def test_f4_strict_upper_bound_blocks_missing_bounds_extreme_ratios_and_quotas(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """F4: unverified/expired free, quotas, missing prices/limits, ratios, reasoning."""
+    import base64
+    import io
+    from datetime import UTC, datetime, timedelta
+    from typing import Any
+
+    from neuroroute.providers.base import (
+        BillingVerificationEvidence,
+        compute_max_request_cost_usd,
+        compute_upper_bound_input_tokens,
+    )
+    from PIL import Image
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-test-key")
+    monkeypatch.setenv("GROQ_API_KEY", "groq-test-key")
+
+    def _new_reg(sub: str, allow_paid: bool = True, cap: float = 1.0) -> tuple[Any, Any]:
+        cfg = load_config()
+        cfg.provider_mode = "auto"
+        cfg.policy.allow_paid_providers = allow_paid
+        cfg.policy.max_actual_cost_usd = cap
+        cfg.models.tiers["S"].provider = "openrouter"
+        cfg.models.tiers["S"].billing = "paid"
+        cfg.models.tiers["S"].usd_per_1k_in = 0.01
+        cfg.models.tiers["S"].usd_per_1k_out = 0.02
+        cfg.models.tiers["S"].max_input_tokens = 2048
+        cfg.models.tiers["S"].max_reasoning_tokens = 0
+        reg = ProviderRegistry(cfg, cache=ResponseCache(tmp_path / f"{sub}.db", enabled=False))
+        return cfg, reg
+
+    # 1. Missing input pricing, missing output pricing, missing max_input_tokens -> ALL blocked
+    for field in ("usd_per_1k_in", "usd_per_1k_out", "max_input_tokens"):
+        cfg, reg = _new_reg(f"miss_{field}")
+        setattr(cfg.models.tiers["S"], field, None)
+        with pytest.raises(NeuroRouteError) as exc:
+            await reg.invoke(
+                "S",
+                GenerationRequest(messages=[{"role": "user", "content": "hi"}], max_tokens=50),
+                strict_live=True,
+                allow_mock_fallback=False,
+            )
+        assert exc.value.code == ErrorCode.PAID_PROVIDER_BLOCKED
+
+    # 2. Missing image pricing blocks image requests; valid usd_per_image charges image cost
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4), color="green").save(buf, format="PNG")
+    img_uri = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    cfg_img, reg_img = _new_reg("img")
+    cfg_img.models.tiers["S"].usd_per_image = None
+    with pytest.raises(NeuroRouteError) as exc_img:
+        await reg_img.invoke(
+            "S",
+            GenerationRequest(
+                messages=[{"role": "user", "content": "describe"}],
+                max_tokens=50,
+                image_b64=img_uri,
+            ),
+            strict_live=True,
+            allow_mock_fallback=False,
+        )
+    assert exc_img.value.code == ErrorCode.PAID_PROVIDER_BLOCKED
+
+    cfg_img.models.tiers["S"].usd_per_image = 0.05
+    cost_with_img = compute_max_request_cost_usd(
+        cfg_img.models.tiers["S"],
+        GenerationRequest(
+            messages=[{"role": "user", "content": "describe"}],
+            max_tokens=50,
+            image_b64=img_uri,
+        ),
+    )
+    assert cost_with_img >= 0.05
+
+    # 3. Extreme input token ratio (4-byte emoji storm) exceeds char/2 and enforces max_input_tokens
+    cfg_ext, reg_ext = _new_reg("ext")
+    cfg_ext.models.tiers["S"].max_input_tokens = 1000
+    emoji_msg = [{"role": "user", "content": "🎉" * 400}]  # 400 chars, 1600 UTF-8 bytes
+    assert compute_upper_bound_input_tokens(emoji_msg) >= 1600
+    with pytest.raises(NeuroRouteError) as exc_lim:
+        await reg_ext.invoke(
+            "S",
+            GenerationRequest(messages=emoji_msg, max_tokens=50),
+            strict_live=True,
+            allow_mock_fallback=False,
+        )
+    assert exc_lim.value.code == ErrorCode.PAID_PROVIDER_BLOCKED
+
+    # 4. Reasoning token budget included in max cost & sent to OpenRouter/Gemini/Groq
+    cfg_r, reg_r = _new_reg("reason")
+    cfg_r.models.tiers["S"].max_reasoning_tokens = 1000
+    cfg_r.models.tiers["S"].usd_per_1k_reasoning = 0.05
+    r_req = GenerationRequest(messages=[{"role": "user", "content": "hi"}], max_tokens=100)
+    r_cost = compute_max_request_cost_usd(cfg_r.models.tiers["S"], r_req)
+    assert r_cost >= 0.05  # includes 1000 reasoning tokens @ $0.05/1k
+
+    seen_or_bodies: list[dict] = []
+
+    def or_payload_handler(request: httpx.Request) -> httpx.Response:
+        seen_or_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "model": "m",
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 5, "cost": 0.01},
+            },
+        )
+
+    reg_r.providers["openrouter"] = OpenRouterProvider(
+        api_key="or-test-key",
+        transport=httpx.MockTransport(or_payload_handler),
+        spend_guard=reg_r.spend_guard,
+    )
+    await reg_r.invoke("S", r_req, strict_live=True, allow_mock_fallback=False)
+    assert seen_or_bodies[0]["max_tokens"] == 100
+    assert seen_or_bodies[0]["reasoning"] == {"max_tokens": 1000}
+
+    # 5. Unverified/expired free blocked; fresh verification + free quota separate from USD
+    def or_free_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "m",
+                "choices": [{"message": {"content": "free ok"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 5, "cost": 0.0},
+            },
+        )
+
+    cfg_f, reg_f = _new_reg("free", allow_paid=False, cap=0.0)
+    cfg_f.models.tiers["S"].billing = "free"
+    cfg_f.models.tiers["S"].provider = "openrouter"
+    reg_f.providers["openrouter"] = OpenRouterProvider(
+        api_key="or-test-key",
+        transport=httpx.MockTransport(or_free_handler),
+        spend_guard=reg_f.spend_guard,
+    )
+    with pytest.raises(NeuroRouteError) as exc_uf:
+        await reg_f.invoke(
+            "S",
+            GenerationRequest(messages=[{"role": "user", "content": "q1"}], max_tokens=10),
+            strict_live=True,
+            allow_mock_fallback=False,
+        )
+    assert exc_uf.value.code == ErrorCode.PAID_PROVIDER_BLOCKED
+
+    # Expired evidence must also fail closed
+    old = datetime.now(UTC) - timedelta(hours=2)
+    reg_f.record_billing_verification(
+        BillingVerificationEvidence(
+            provider="openrouter",
+            model_id=cfg_f.models.tiers["S"].model_id,
+            verified_billing="free",
+            source="openrouter_models_api",
+            verified_at=old - timedelta(hours=1),
+            expires_at=old,
+        )
+    )
+    with pytest.raises(NeuroRouteError) as exc_exp:
+        await reg_f.invoke(
+            "S",
+            GenerationRequest(messages=[{"role": "user", "content": "q2"}], max_tokens=10),
+            strict_live=True,
+            allow_mock_fallback=False,
+        )
+    assert exc_exp.value.code == ErrorCode.PAID_PROVIDER_BLOCKED
+
+    # Fresh verified free with RPM=1 quota allows 1st request ($0 spent) and rate-limits 2nd
+    now = datetime.now(UTC)
+    reg_f.record_billing_verification(
+        BillingVerificationEvidence(
+            provider="openrouter",
+            model_id=cfg_f.models.tiers["S"].model_id,
+            verified_billing="free",
+            source="openrouter_models_api",
+            verified_at=now,
+            expires_at=now + timedelta(hours=1),
+            free_rpm_limit=1,
+        )
+    )
+    await reg_f.invoke(
+        "S",
+        GenerationRequest(messages=[{"role": "user", "content": "q3"}], max_tokens=10),
+        strict_live=True,
+        allow_mock_fallback=False,
+    )
+    assert reg_f.spend_guard.spent_usd == 0.0
+    with pytest.raises(NeuroRouteError) as exc_rpm:
+        await reg_f.invoke(
+            "S",
+            GenerationRequest(messages=[{"role": "user", "content": "q4"}], max_tokens=10),
+            strict_live=True,
+            allow_mock_fallback=False,
+        )
+    assert exc_rpm.value.code == ErrorCode.RATE_LIMITED
+
+    # 6. Retry + fallback reserve separately and stop when remaining cap exhausted
+    cfg_rf, reg_rf = _new_reg("rf", allow_paid=True, cap=0.015)
+    cfg_rf.models.tiers["S"].fallback_chain = ["M"]
+    cfg_rf.models.tiers["M"].provider = "openrouter"
+    cfg_rf.models.tiers["M"].billing = "paid"
+    cfg_rf.models.tiers["M"].usd_per_1k_in = 0.01
+    cfg_rf.models.tiers["M"].usd_per_1k_out = 0.02
+    cfg_rf.models.tiers["M"].max_input_tokens = 2048
+    rf_attempts = {"n": 0}
+
+    def retry_then_cap(_req: httpx.Request) -> httpx.Response:
+        rf_attempts["n"] += 1
+        return httpx.Response(429, text="rate limit")
+
+    reg_rf.providers["openrouter"] = OpenRouterProvider(
+        api_key="or-test-key",
+        transport=httpx.MockTransport(retry_then_cap),
+        spend_guard=reg_rf.spend_guard,
+    )
+    with pytest.raises(NeuroRouteError) as exc_rf:
+        await reg_rf.invoke(
+            "S",
+            GenerationRequest(messages=[{"role": "user", "content": "retry"}], max_tokens=500),
+            strict_live=True,
+            allow_mock_fallback=False,
+        )
+    # 1st attempt charges ~0.01053; retry attempt needs another ~0.01053 (> 0.015 cap) -> stops!
+    assert exc_rf.value.code == ErrorCode.PAID_PROVIDER_BLOCKED
+    assert rf_attempts["n"] == 1
+    assert reg_rf.spend_guard.spent_usd <= 0.015
+
+
+@pytest.mark.asyncio
+async def test_f4_cross_process_shared_sqlite_ledger_and_unshared_block(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """F4: multi-worker PaidSpendGuard enforces one shared SQLite cap across OS processes."""
+    import os
+    import subprocess
+    import sys
+
+    # 1. Explicit unshared-worker / multi-host configuration must block paid execution
+    unshared_guard = PaidSpendGuard(
+        allow_paid_providers=True,
+        max_actual_cost_usd=1.0,
+        spend_ledger_path=tmp_path / "u.db",
+        shared_ledger_guaranteed=False,
+    )
+    with pytest.raises(NeuroRouteError) as exc_unshared:
+        await unshared_guard.check_and_reserve("openrouter", "m", "paid", estimated_cost_usd=0.01)
+    assert exc_unshared.value.code == ErrorCode.PAID_PROVIDER_BLOCKED
+
+    # 2. Spawn 4 concurrent OS processes sharing ONE SQLite spend_ledger.db under a $0.05 cap
+    shared_db = tmp_path / "shared_spend.db"
+    backend_dir = str(Path(__file__).resolve().parents[1])
+    worker_script = """
+import asyncio, os, pathlib
+from neuroroute.providers.base import PaidSpendGuard
+from neuroroute.core.schemas import NeuroRouteError
+
+db = pathlib.Path(os.environ['SHARED_DB'])
+guard = PaidSpendGuard(allow_paid_providers=True, max_actual_cost_usd=0.05, spend_ledger_path=db)
+
+async def run():
+    ok = 0
+    for _ in range(3):
+        try:
+            r = await guard.check_and_reserve('openrouter', 'm', 'paid', estimated_cost_usd=0.015)
+            await asyncio.sleep(0.05)
+            await guard.reconcile(
+                r,
+                None,
+                billing='paid',
+                call_dispatched=True,
+                provider='openrouter',
+                model_id='m',
+            )
+            ok += 1
+        except NeuroRouteError:
+            pass
+    print(f'OK={ok}')
+
+asyncio.run(run())
+"""
+    env = {**os.environ, "PYTHONPATH": backend_dir}
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", worker_script],
+            env={**env, "SHARED_DB": str(shared_db)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(4)
+    ]
+    total_ok = 0
+    for p in procs:
+        out, err = p.communicate(timeout=30)
+        assert p.returncode == 0, f"worker failed: {err}"
+        for ln in out.splitlines():
+            if ln.startswith("OK="):
+                total_ok += int(ln.split("=", 1)[1])
+
+    # Cap $0.05 / $0.015 per call => AT MOST 3 calls across ALL 4 OS processes combined
+    assert total_ok == 3
+    inspector = PaidSpendGuard(
+        allow_paid_providers=True, max_actual_cost_usd=0.05, spend_ledger_path=shared_db
+    )
+    assert inspector.spent_usd == pytest.approx(0.045, abs=1e-9)
+    assert inspector.reserved_usd == 0.0
+

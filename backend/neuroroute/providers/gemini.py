@@ -187,12 +187,15 @@ class GeminiProvider(LLMProvider):
                     parts.append({"inline_data": {"mime_type": mime, "data": clean_b64}})
                 contents.append({"role": g_role, "parts": parts})
 
+        gen_cfg: dict[str, Any] = {
+            "temperature": req.temperature,
+            "maxOutputTokens": req.max_tokens,
+        }
+        if req.max_reasoning_tokens is not None:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": req.max_reasoning_tokens}
         payload: dict[str, Any] = {
             "contents": contents,
-            "generationConfig": {
-                "temperature": req.temperature,
-                "maxOutputTokens": req.max_tokens,
-            },
+            "generationConfig": gen_cfg,
         }
         if system_parts:
             payload["systemInstruction"] = {"parts": [{"text": "\n".join(system_parts)}]}

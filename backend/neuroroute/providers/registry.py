@@ -7,6 +7,7 @@ import hashlib
 import os
 import random
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 from neuroroute.core.config import AppConfig, ModelTierConfig
@@ -17,6 +18,7 @@ from neuroroute.core.schemas import (
     NeuroRouteError,
 )
 from neuroroute.providers.base import (
+    BillingVerificationEvidence,
     GenerationRequest,
     GenerationResult,
     LLMProvider,
@@ -43,15 +45,21 @@ class ProviderRegistry:
         ledger: ProviderCallLedger | None = None,
         cache: ResponseCache | None = None,
         mock_provider: MockProvider | None = None,
+        spend_ledger_path: Path | None = None,
     ) -> None:
         self.config = config
         self.ledger = ledger or ProviderCallLedger()
+        cache_path = config.project_root / "backend" / "data" / "cache" / "llm_cache.db"
+        self.cache = cache or ResponseCache(cache_path, enabled=config.cache_enabled)
+        resolved_ledger_path = spend_ledger_path or self.cache.db_path.with_suffix(
+            ".spend_ledger.db"
+        )
         self.spend_guard = PaidSpendGuard(
             allow_paid_providers=config.policy.allow_paid_providers,
             max_actual_cost_usd=config.policy.max_actual_cost_usd,
+            spend_ledger_path=resolved_ledger_path,
+            shared_ledger_guaranteed=config.policy.shared_ledger_guaranteed,
         )
-        cache_path = config.project_root / "backend" / "data" / "cache" / "llm_cache.db"
-        self.cache = cache or ResponseCache(cache_path, enabled=config.cache_enabled)
 
         self.providers: dict[str, LLMProvider] = {
             "mock": mock_provider or MockProvider(),
@@ -61,6 +69,10 @@ class ProviderRegistry:
         }
         self._limiters: dict[str, TokenBucketRateLimiter] = {}
         self._breakers: dict[str, CircuitBreaker] = {}
+
+    def record_billing_verification(self, evidence: BillingVerificationEvidence) -> None:
+        """Record independently sourced billing eligibility evidence for a live model."""
+        self.spend_guard.record_billing_verification(evidence)
 
     def _get_limiter(self, key: str, rpm: int) -> TokenBucketRateLimiter:
         if key not in self._limiters:
@@ -151,12 +163,18 @@ class ProviderRegistry:
             if provider is None:
                 continue
 
+            eff_reasoning = (
+                req.max_reasoning_tokens
+                if req.max_reasoning_tokens is not None
+                else (cand.max_reasoning_tokens if cand.billing == "paid" else None)
+            )
             cand_req = req.model_copy(
                 update={
                     "tier": tier.upper(),
                     "model_id": cand.model_id,
                     "family": cand.family,
                     "billing": cand.billing,
+                    "max_reasoning_tokens": eff_reasoning,
                 }
             )
             est_usd = compute_max_request_cost_usd(cand, cand_req)
@@ -218,6 +236,16 @@ class ProviderRegistry:
                 )
                 call_dispatched = False
                 try:
+                    if cand.provider != "mock" and cand.billing == "free":
+                        ver = self.spend_guard.get_billing_verification(
+                            cand.provider, cand.model_id
+                        )
+                        await self.spend_guard.check_and_consume_free_quota(
+                            cand.provider,
+                            cand.model_id,
+                            rpm_limit=ver.get("free_rpm_limit"),
+                            rpd_limit=ver.get("free_rpd_limit"),
+                        )
                     await self.ledger.reserve_call(
                         cand.provider, is_retry=is_retry, is_fallback=is_fallback
                     )
@@ -364,12 +392,18 @@ class ProviderRegistry:
             if provider is None:
                 continue
 
+            eff_reasoning = (
+                req.max_reasoning_tokens
+                if req.max_reasoning_tokens is not None
+                else (cand.max_reasoning_tokens if cand.billing == "paid" else None)
+            )
             cand_req = req.model_copy(
                 update={
                     "tier": tier.upper(),
                     "model_id": cand.model_id,
                     "family": cand.family,
                     "billing": cand.billing,
+                    "max_reasoning_tokens": eff_reasoning,
                 }
             )
             est_usd = compute_max_request_cost_usd(cand, cand_req)
@@ -387,6 +421,16 @@ class ProviderRegistry:
             call_dispatched = False
             reconciled = False
             try:
+                if cand.provider != "mock" and cand.billing == "free":
+                    ver = self.spend_guard.get_billing_verification(
+                        cand.provider, cand.model_id
+                    )
+                    await self.spend_guard.check_and_consume_free_quota(
+                        cand.provider,
+                        cand.model_id,
+                        rpm_limit=ver.get("free_rpm_limit"),
+                        rpd_limit=ver.get("free_rpd_limit"),
+                    )
                 await self.ledger.reserve_call(
                     cand.provider, is_retry=False, is_fallback=is_fallback
                 )
