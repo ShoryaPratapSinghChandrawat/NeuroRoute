@@ -173,3 +173,26 @@ async def run_verify(
     )
     node = cost_meter.apply_cache_hit_accounting(node)
     return node, v_status
+
+
+def compute_grounding_score(answer: str, chunks: list[dict[str, Any]]) -> float | None:
+    """Compute fraction of answer content tokens supported by retrieved chunks (Section 5.4)."""
+    if not chunks or not answer or not answer.strip():
+        return None
+    stopwords = {
+        "the", "and", "for", "that", "with", "this", "from", "are", "was", "were",
+        "have", "has", "had", "not", "but", "can", "will", "your", "our", "mock",
+        "based", "retrieved", "context", "answer", "simulated", "tier",
+    }
+    ans_tokens = [
+        t for t in re.findall(r"[a-z0-9]+", answer.lower()) if len(t) > 2 and t not in stopwords
+    ]
+    if not ans_tokens:
+        return None
+    chunk_vocab: set[str] = set()
+    for ch in chunks:
+        chunk_vocab.update(re.findall(r"[a-z0-9]+", str(ch.get("text", "")).lower()))
+    if not chunk_vocab:
+        return 0.0
+    supported = sum(1 for t in ans_tokens if t in chunk_vocab)
+    return round(supported / len(ans_tokens), 4)
