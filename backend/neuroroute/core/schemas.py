@@ -23,6 +23,7 @@ class ErrorCode(str, Enum):
     RATE_LIMITED = "rate_limited"
     BUDGET_EXHAUSTED = "budget_exhausted"
     PAID_PROVIDER_BLOCKED = "paid_provider_blocked"
+    ARTIFACT_ERROR = "artifact_error"
 
 
 class NeuroRouteError(Exception):
@@ -33,6 +34,13 @@ class NeuroRouteError(Exception):
         self.code = code
         self.message = message
         self.status_code = status_code
+
+
+class ArtifactError(NeuroRouteError):
+    """Typed error raised when a required artifact is missing or corrupt (AY)."""
+
+    def __init__(self, message: str, status_code: int = 422) -> None:
+        super().__init__(ErrorCode.ARTIFACT_ERROR, message, status_code=status_code)
 
 
 class ArtifactPolicy(str, Enum):
@@ -73,6 +81,14 @@ VerificationStatus = Literal[
     "verification_unavailable",
     "skipped",
     "simulated_mock",
+]
+AbstentionReason = Literal[
+    "below_tau_accept_high",
+    "verification_unavailable",
+    "verification_failed",
+    "below_tau_abstain",
+    "budget_exhausted",
+    "no_gain_stop",
 ]
 OracleOutcome = Literal[
     "correct_answer",
@@ -228,6 +244,7 @@ class ConfidenceReport(BaseModel):
     generator_resolved_family: str | None = None
     verifier_resolved_family: str | None = None
     evidence_class: str | None = None
+    abstention_reason: AbstentionReason | None = None
 
 
 class EscalationEvent(BaseModel):
@@ -286,6 +303,7 @@ class QueryResponse(BaseModel):
     artifact_status: ArtifactStatus = ArtifactStatus.COLD_START
     verification_status: VerificationStatus = "skipped"
     evidence_class: str | None = None
+    abstention_reason: AbstentionReason | None = None
     totals: QueryTotals = Field(default_factory=QueryTotals)
     provider_mode: ProviderMode = "mock"
 

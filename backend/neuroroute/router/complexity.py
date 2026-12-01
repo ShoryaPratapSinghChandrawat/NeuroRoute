@@ -7,6 +7,7 @@ import re
 
 from neuroroute.core.config import AppConfig, load_config
 from neuroroute.core.schemas import (
+    ArtifactError,
     ArtifactPolicy,
     ArtifactStatus,
     ComplexityEstimate,
@@ -65,7 +66,7 @@ def resolve_effective_config(
             cfg.project_root / "backend" / "data" / "models" / "trusted" / "router.joblib"
         )
         if not trusted_router.exists():
-            raise FileNotFoundError(
+            raise ArtifactError(
                 f"adaptive_trained requires a trusted router artifact at {trusted_router}"
             )
         cfg.artifact_status = ArtifactStatus.TRAINED_TRUSTED

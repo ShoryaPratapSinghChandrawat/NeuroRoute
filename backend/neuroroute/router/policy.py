@@ -109,6 +109,7 @@ async def run_adaptive(
         artifact_status=eff_cfg.artifact_status,
         verification_status=outcome.confidence_report.verification_status,
         evidence_class=outcome.confidence_report.evidence_class,
+        abstention_reason=outcome.confidence_report.abstention_reason,
         totals=totals,
         provider_mode=_infer_provider_mode(outcome.trace),
     )

@@ -11,7 +11,7 @@ from neuroroute.components.calculator import calculate
 from neuroroute.components.date_math import days_between, today_iso
 from neuroroute.components.generate import run_generate
 from neuroroute.components.retriever import HybridRetriever, is_restricted_domain_query
-from neuroroute.components.verifier import run_verify
+from neuroroute.components.verifier import run_grounding_check, run_verify
 from neuroroute.components.vision import run_vision_extract
 from neuroroute.core.config import AppConfig
 from neuroroute.core.cost import CostMeter
@@ -29,9 +29,11 @@ from neuroroute.executor.graph import topological_layers
 from neuroroute.providers.registry import ProviderRegistry
 
 _CALC_EXTRACT_RE = re.compile(
-    r"(\d+(?:,\d{3})*(?:\.\d+)?\s*%\s*of\s*\d+(?:,\d{3})*(?:\.\d+)?(?:\s*(?:plus|minus|\+|-)\s*\d+(?:,\d{3})*(?:\.\d+)?)?|"
-    r"\d+(?:\.\d+)?\s*(?:km|m|cm|kg|g|lb|mi|ft|in|hr|min|s|c|f)\s+(?:to|in)\s+(?:km|m|cm|kg|g|lb|mi|ft|in|hr|min|s|c|f)|"
-    r"[\d\.\(\)\s]+(?:[+\-*/^%]|sqrt)[\d\.\(\)\s+\-*/^%]*)",
+    r"(?:\d+(?:,\d{3})*(?:\.\d+)?\s*%\s*of\s*\d+(?:,\d{3})*(?:\.\d+)?"
+    r"(?:\s*(?:plus|minus|\+|-)\s*\d+(?:,\d{3})*(?:\.\d+)?)?)"
+    r"|(?:\d+(?:\.\d+)?\s*(?:km|m|cm|kg|g|lb|mi|ft|in|hr|min|s|c|f)\s+(?:to|in)\s+"
+    r"(?:km|m|cm|kg|g|lb|mi|ft|in|hr|min|s|c|f))"
+    r"|(?:[\d\.\(\)\s]+(?:[+\-*/^]|sqrt)[\d\.\(\)\s+\-*/^]+)",
     re.IGNORECASE,
 )
 
@@ -81,7 +83,13 @@ async def execute_dag(
     shared.setdefault("verification_status", "skipped")
 
     async def run_one(node: PlanNode) -> NodeResult:
-        is_model = node.type in ("generate", "verify", "self_consistency", "vision_extract")
+        is_model = node.type in (
+            "generate",
+            "verify",
+            "grounding_check",
+            "self_consistency",
+            "vision_extract",
+        )
         is_tool = node.type == "tool_call"
         est_cu = 0.05 if node.type == "retrieve" else (0.01 if is_tool else 0.5)
 
@@ -332,5 +340,34 @@ async def _dispatch_node(
         shared["last_ver"] = ver_node
         shared["verification_status"] = v_typed
         return ver_node
+
+    if node.type == "grounding_check":
+        last_gen = shared.get("last_gen")
+        if last_gen is None or last_gen.status != "done":
+            return NodeResult(
+                node_id=node.id,
+                type="grounding_check",
+                component=node.component,
+                status="failed",
+                error="No successful generator attempt for grounding check.",
+            )
+        gen_out = last_gen.output if isinstance(last_gen.output, dict) else {}
+        answer = str(gen_out.get("answer", ""))
+        gnd_node, gnd_score = await run_grounding_check(
+            registry,
+            cost_meter,
+            node_id=node.id,
+            query=req.query,
+            answer=answer,
+            chunks=shared.get("chunks", []),
+            verifies_attempt_id=last_gen.attempt_id,
+            cache_namespace=cache_namespace,
+            strict_live=strict_live,
+            allow_mock_fallback=allow_mock_fallback,
+            scenario_context=scenario_context,
+        )
+        shared["grounding_score"] = gnd_score
+        shared["last_gnd"] = gnd_node
+        return gnd_node
 
     raise ValueError(f"Unsupported node type: {node.type}")

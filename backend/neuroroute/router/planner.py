@@ -155,6 +155,20 @@ def plan(
                 depends_on=[gen_id],
             )
         )
+    elif "ret_1" in pre_ids:
+        nodes.append(
+            PlanNode(
+                id="gnd_1",
+                type="grounding_check",
+                component="llm:V",
+                params={"verification_mode": "grounding"},
+                depends_on=["ret_1", gen_id],
+            )
+        )
+        rationale.append(
+            "Retrieval used: added grounding_check node (llm:V with lexical fallback) "
+            "to verify answer claims against retrieved chunks."
+        )
 
     # Escalation ladder starts after chosen start_tier
     if start_tier == "S":

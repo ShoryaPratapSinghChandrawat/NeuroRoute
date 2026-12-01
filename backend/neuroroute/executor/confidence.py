@@ -9,6 +9,7 @@ from typing import Any
 
 from neuroroute.core.config import AppConfig
 from neuroroute.core.schemas import (
+    AbstentionReason,
     ArtifactPolicy,
     ConfidenceReport,
     RiskLevel,
@@ -58,6 +59,7 @@ def score_attempt(
     risk: RiskLevel,
     verification_planned: bool,
     router_estimate: float,
+    grounding_planned: bool = False,
     verifier_score: float | None = None,
     grounding_score: float | None = None,
     tool_agreement: float | None = None,
@@ -75,8 +77,8 @@ def score_attempt(
     cal = _load_calibration(config)
     calibrated = bool(cal is not None)
 
-    # Case 1: Deliberate verification=none (LOW RISK ONLY, per AX)
-    if not verification_planned and risk == "low":
+    # Case 1: Deliberate verification=none AND no retrieval grounding (LOW RISK ONLY, AX)
+    if not verification_planned and not grounding_planned and risk == "low":
         signals: dict[str, float] = {"router_estimate": round(router_estimate, 4)}
         weights_raw: dict[str, float] = {"router_estimate": 0.85}
 
@@ -132,6 +134,9 @@ def score_attempt(
 
     # High risk requires independent-family verification (12C, 12V, AX)
     if risk == "high" and verification_status not in ("ok", "simulated_mock"):
+        abs_reason: AbstentionReason = (
+            "verification_failed" if verification_status == "failed" else "verification_unavailable"
+        )
         return ConfidenceReport(
             estimated_correctness_score=0.0,
             signals=present,
@@ -145,6 +150,7 @@ def score_attempt(
             generator_resolved_family=generator_resolved_family,
             verifier_resolved_family=verifier_resolved_family,
             evidence_class="insufficient_evidence",
+            abstention_reason=abs_reason,
         )
 
     # Medium/high risk or planned verification without independent signal -> insufficient evidence

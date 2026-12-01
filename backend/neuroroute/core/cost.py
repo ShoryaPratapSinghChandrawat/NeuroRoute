@@ -95,8 +95,16 @@ class CostMeter:
         tokens_out = sum(r.tokens_out for r in trace)
         sum_wall = round(sum(r.node_wall_clock_ms for r in trace), 3)
         cache_hits = sum(1 for r in trace if r.cache_hit)
-        model_types = ("generate", "verify", "self_consistency", "vision_extract")
-        n_model_calls = sum(1 for r in trace if r.type in model_types)
+        model_types = (
+            "generate",
+            "verify",
+            "grounding_check",
+            "self_consistency",
+            "vision_extract",
+        )
+        n_model_calls = sum(
+            1 for r in trace if r.type in model_types and r.provider not in (None, "local")
+        )
 
         # Combine actual_provider_cost only if all non-null currencies match (12AM)
         currencies: set[str] = set()

@@ -10,7 +10,13 @@ import yaml
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
-from neuroroute.core.schemas import ArtifactPolicy, ArtifactStatus, BillingStatus, BudgetSpec
+from neuroroute.core.schemas import (
+    ArtifactError,
+    ArtifactPolicy,
+    ArtifactStatus,
+    BillingStatus,
+    BudgetSpec,
+)
 
 
 def find_project_root() -> Path:
@@ -181,10 +187,19 @@ def load_config(
         artifact_status = ArtifactStatus.IGNORED_BY_POLICY
     elif artifact_policy == ArtifactPolicy.REQUIRED:
         if not tuned_policy_path.exists():
-            raise FileNotFoundError(
+            raise ArtifactError(
                 f"artifact_policy=required but tuned policy not found at {tuned_policy_path}"
             )
-        tuned_data = _load_yaml(tuned_policy_path)
+        try:
+            tuned_data = _load_yaml(tuned_policy_path)
+            if not tuned_data:
+                raise ArtifactError(f"Tuned policy file is empty or invalid: {tuned_policy_path}")
+        except ArtifactError:
+            raise
+        except Exception as exc:
+            raise ArtifactError(
+                f"Failed to parse tuned policy at {tuned_policy_path}: {exc}"
+            ) from exc
         policy_data.update(tuned_data)
         if trusted_router_path.exists():
             artifact_status = ArtifactStatus.TRAINED_TRUSTED

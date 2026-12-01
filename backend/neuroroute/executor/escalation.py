@@ -87,10 +87,11 @@ async def run_with_escalation(
         attempt_idx += 1
         attempt_dags.append(current_nodes)
 
-        # Determine active tier and whether verification is planned in this attempt
+        # Determine active tier and whether verification/grounding is planned
         gen_nodes = [n for n in current_nodes if n.type == "generate"]
         current_tier = str(gen_nodes[-1].params.get("tier", "S")) if gen_nodes else "S"
         ver_planned = any(n.type == "verify" for n in current_nodes)
+        gnd_planned = any(n.type == "grounding_check" for n in current_nodes)
 
         nodes_res, shared = await execute_dag(
             current_nodes,
@@ -127,7 +128,11 @@ async def run_with_escalation(
         ver_score = float(ver_out["score"]) if "score" in ver_out else None
         v_status: VerificationStatus = shared.get("verification_status", "skipped")
 
-        grounding = compute_grounding_score(answer, cached_context.get("chunks", []))
+        grounding = (
+            float(shared["grounding_score"])
+            if "grounding_score" in shared and shared["grounding_score"] is not None
+            else compute_grounding_score(answer, cached_context.get("chunks", []))
+        )
         tool_agree = compute_tool_agreement(
             answer, cached_context.get("tool_outputs", {}).get("calculator")
         )
@@ -135,6 +140,7 @@ async def run_with_escalation(
         report = score_attempt(
             risk=est.risk,
             verification_planned=ver_planned,
+            grounding_planned=gnd_planned,
             router_estimate=est.estimated_correctness_score.get(current_tier, 0.5),
             verifier_score=ver_score,
             grounding_score=grounding,
@@ -184,6 +190,11 @@ async def run_with_escalation(
             "verification_unavailable",
             "failed",
         ):
+            abs_code = (
+                "verification_failed"
+                if report.verification_status == "failed"
+                else "verification_unavailable"
+            )
             abstain_msg = (
                 "I cannot provide a reliable answer to this high-risk request because "
                 f"independent verification is unavailable ({report.verification_status}). "
@@ -193,7 +204,9 @@ async def run_with_escalation(
                 answer=abstain_msg,
                 abstained=True,
                 low_confidence=True,
-                confidence_report=report.model_copy(update={"decision": "abstain"}),
+                confidence_report=report.model_copy(
+                    update={"decision": "abstain", "abstention_reason": abs_code}
+                ),
                 trace=all_trace,
                 attempt_dags=attempt_dags,
                 score_history=score_history,
@@ -205,23 +218,37 @@ async def run_with_escalation(
         marginal_gain = (score - prev_score) if prev_score is not None else None
 
         stop_reason: str | None = None
+        stop_code: str | None = None
         if disable_escalation:
             stop_reason = "Escalation disabled by ablation."
+            stop_code = "below_tau_abstain"
         elif not remaining_ladder:
             stop_reason = "Escalation ladder exhausted."
+            stop_code = "below_tau_accept_high" if est.risk == "high" else "below_tau_abstain"
         elif marginal_gain is not None and marginal_gain < plan.stop_policy.epsilon:
             stop_reason = (
                 f"Marginal gain ({marginal_gain:.3f}) below epsilon ({plan.stop_policy.epsilon})."
             )
+            stop_code = "no_gain_stop"
         elif not await budget_tracker.reserve_escalation():
             stop_reason = "Escalation or latency budget exhausted."
+            stop_code = "budget_exhausted"
 
         if stop_reason is not None:
             final_rep = (best_report or report).model_copy()
             # Apply 5.5 / 12AK tau_abstain rule
             if est.risk == "high" or best_score < plan.stop_policy.tau_abstain:
+                typed_reason = (
+                    "below_tau_accept_high"
+                    if est.risk == "high"
+                    and stop_code in ("below_tau_accept_high", "below_tau_abstain")
+                    else (stop_code or "below_tau_abstain")
+                )
                 final_rep.decision = "abstain"
-                final_rep.reason = f"{stop_reason} Abstained (best_score={best_score:.3f})."
+                final_rep.abstention_reason = typed_reason  # type: ignore[assignment]
+                final_rep.reason = (
+                    f"{stop_reason} Abstained ({typed_reason}, best_score={best_score:.3f})."
+                )
                 abstain_ans = (
                     "I am abstaining from answering because confidence is below the required "
                     "threshold. Please consult a qualified professional or authoritative source."

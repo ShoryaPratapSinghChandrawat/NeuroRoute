@@ -8,6 +8,7 @@ import pytest
 from neuroroute.core.config import ModelTierConfig, load_config
 from neuroroute.core.cost import CostMeter
 from neuroroute.core.schemas import (
+    ArtifactError,
     ArtifactPolicy,
     ArtifactStatus,
     NodeResult,
@@ -44,8 +45,8 @@ def test_artifact_policy_modes(tmp_path: Path) -> None:
     c_never = load_config(project_root=tmp_path, artifact_policy=ArtifactPolicy.NEVER)
     assert c_never.artifact_status == ArtifactStatus.IGNORED_BY_POLICY
 
-    # REQUIRED with missing policy.tuned.yaml -> FileNotFoundError
-    with pytest.raises(FileNotFoundError):
+    # REQUIRED with missing policy.tuned.yaml -> typed ArtifactError
+    with pytest.raises(ArtifactError):
         load_config(project_root=tmp_path, artifact_policy=ArtifactPolicy.REQUIRED)
 
     # Now create policy.tuned.yaml -> REQUIRED loads it, NEVER still ignores it
