@@ -61,9 +61,16 @@ def _cmd_health(args: argparse.Namespace) -> int:
     cfg = load_config()
     registry = ProviderRegistry(cfg)
     info = asyncio.run(registry.health_models(query_live=args.models))
+    vs = info.get("verifier_status", {})
     print(f"Provider mode : {info['provider_mode']} (mock_active={info['mock_active']})")
     print(f"Artifact      : {info['artifact_status']}")
-    print(f"Indep. Verif. : {info['independent_verifier_available']}")
+    print(
+        f"Indep. Verif. : {info['independent_verifier_available']} "
+        f"(mock={vs.get('mock_verifier_available')}, "
+        f"live={vs.get('live_independent_verifier_available')}, "
+        f"access={vs.get('model_accessibility_status')}, "
+        f"billing_ok={vs.get('billing_policy_eligible')})"
+    )
     print("Providers:")
     for name, status in info["providers"].items():
         print(f"  - {name:8s}: {status}")

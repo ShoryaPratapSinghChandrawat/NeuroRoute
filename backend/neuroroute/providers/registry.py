@@ -512,6 +512,25 @@ class ProviderRegistry:
                 if accessible is True
                 else ("NOT IN ACCOUNT LIST" if accessible is False else "UNCHECKED")
             )
+            accessibility_status = (
+                "accessible"
+                if accessible is True
+                else ("not_accessible" if accessible is False else "unverified")
+            )
+            billing_verified = cfg.billing in ("free", "paid")
+            billing_policy_eligible = cfg.billing == "free" or (
+                cfg.billing == "paid"
+                and self.config.policy.allow_paid_providers
+                and self.config.policy.max_actual_cost_usd > 0.0
+                and cfg.usd_per_1k_in is not None
+                and cfg.usd_per_1k_out is not None
+            )
+            operational_tier_available = (
+                has_key
+                and (accessible is True)
+                and billing_verified
+                and billing_policy_eligible
+            )
             entry = {
                 "tier": tier_name,
                 "provider": cfg.provider,
@@ -521,11 +540,12 @@ class ProviderRegistry:
                 "capabilities": cfg.capabilities,
                 "key_configured": has_key,
                 "accessible": accessible,
+                "accessibility_status": accessibility_status,
                 "account_status": account_status,
-                "blocked_by_billing_policy": (
-                    cfg.billing in ("paid", "unknown")
-                    and not self.config.policy.allow_paid_providers
-                ),
+                "billing_verified": billing_verified,
+                "billing_policy_eligible": billing_policy_eligible,
+                "blocked_by_billing_policy": not billing_policy_eligible,
+                "operational_available": operational_tier_available,
             }
             models_info.append(entry)
             if accessible is False:
@@ -549,30 +569,103 @@ class ProviderRegistry:
                 "is approved and verified."
             )
 
-        # Check whether an independent verifier family is currently available
-        if self.config.provider_mode == "mock":
-            l_cfg = self.resolve_tier_config("L")
-            v_cfg = self.resolve_tier_config("V")
-            independent_verifier = l_cfg.family != v_cfg.family
+        by_tier_entry = {e["tier"]: e for e in models_info}
+        live_l = self.config.models.tiers.get("L")
+        live_v = self.config.models.tiers.get("V")
+        l_entry = by_tier_entry.get("L")
+        v_entry = by_tier_entry.get("V")
+
+        live_reasons: list[str] = []
+        if live_l is None or l_entry is None:
+            live_reasons.append("live tier L is not configured")
+        if live_v is None or v_entry is None:
+            live_reasons.append("live tier V is not configured")
+
+        cred_ok = bool(
+            l_entry and v_entry and l_entry["key_configured"] and v_entry["key_configured"]
+        )
+        if not cred_ok:
+            if l_entry and not l_entry["key_configured"]:
+                live_reasons.append(f"missing API key for tier L ({l_entry['provider']})")
+            if v_entry and not v_entry["key_configured"]:
+                live_reasons.append(f"missing API key for tier V ({v_entry['provider']})")
+
+        if not query_live or not cred_ok:
+            live_accessible: bool | None = None
+            access_status = "unverified"
+            if not query_live:
+                live_reasons.append("model accessibility unverified (query_live=False)")
         else:
-            live_l = self.config.models.tiers.get("L")
-            live_v = self.config.models.tiers.get("V")
-            if (
-                live_l is not None
-                and live_v is not None
-                and self._provider_has_key(live_l.provider)
-                and self._provider_has_key(live_v.provider)
-                and live_l.family != live_v.family
-            ):
-                if query_live:
-                    independent_verifier = (
-                        live_l.model_id in account_models.get(live_l.provider, [])
-                        and live_v.model_id in account_models.get(live_v.provider, [])
-                    )
-                else:
-                    independent_verifier = True
-            else:
-                independent_verifier = False
+            l_acc = l_entry["accessible"] is True if l_entry else False
+            v_acc = v_entry["accessible"] is True if v_entry else False
+            live_accessible = l_acc and v_acc
+            access_status = "accessible" if live_accessible else "not_accessible"
+            if l_entry and not l_acc:
+                live_reasons.append(f"tier L model {l_entry['model_id']} not accessible in account")
+            if v_entry and not v_acc:
+                live_reasons.append(f"tier V model {v_entry['model_id']} not accessible in account")
+
+        live_billing_verified = bool(
+            l_entry and v_entry and l_entry["billing_verified"] and v_entry["billing_verified"]
+        )
+        if l_entry and not l_entry["billing_verified"]:
+            live_reasons.append(f"tier L billing='{l_entry['billing']}' is unverified")
+        if v_entry and not v_entry["billing_verified"]:
+            live_reasons.append(f"tier V billing='{v_entry['billing']}' is unverified")
+
+        live_billing_eligible = bool(
+            l_entry
+            and v_entry
+            and l_entry["billing_policy_eligible"]
+            and v_entry["billing_policy_eligible"]
+        )
+        if l_entry and not l_entry["billing_policy_eligible"]:
+            live_reasons.append("tier L is blocked by billing policy or missing USD bounds")
+        if v_entry and not v_entry["billing_policy_eligible"]:
+            live_reasons.append("tier V is blocked by billing policy or missing USD bounds")
+
+        live_families_indep = bool(
+            live_l is not None and live_v is not None and live_l.family != live_v.family
+        )
+        if live_l is not None and live_v is not None and not live_families_indep:
+            live_reasons.append(
+                f"tier L and tier V share model family '{live_v.family}'"
+            )
+
+        live_independent_verifier = bool(
+            cred_ok
+            and live_accessible is True
+            and live_billing_verified
+            and live_billing_eligible
+            and live_families_indep
+        )
+
+        mock_verifier_available = False
+        if self.config.provider_mode == "mock":
+            m_l_cfg = self.config.models.mock_tiers.get("L")
+            m_v_cfg = self.config.models.mock_tiers.get("V")
+            mock_verifier_available = bool(
+                m_l_cfg is not None
+                and m_v_cfg is not None
+                and m_l_cfg.family != m_v_cfg.family
+            )
+            independent_verifier = mock_verifier_available
+        else:
+            independent_verifier = live_independent_verifier
+
+        verifier_status = {
+            "mode": "mock" if self.config.provider_mode == "mock" else "live",
+            "credential_configured": cred_ok,
+            "model_accessible": live_accessible,
+            "model_accessibility_status": access_status,
+            "billing_verified": live_billing_verified,
+            "billing_policy_eligible": live_billing_eligible,
+            "families_independent": live_families_indep,
+            "operational_available": live_independent_verifier,
+            "mock_verifier_available": mock_verifier_available,
+            "live_independent_verifier_available": live_independent_verifier,
+            "reasons": live_reasons,
+        }
 
         return {
             "provider_mode": self.config.provider_mode,
@@ -583,5 +676,6 @@ class ProviderRegistry:
             "account_key_info": account_key_info,
             "warnings": warnings,
             "independent_verifier_available": independent_verifier,
+            "verifier_status": verifier_status,
             "artifact_status": self.config.artifact_status.value,
         }
