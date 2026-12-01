@@ -94,3 +94,39 @@ def test_date_math_operations() -> None:
     assert add_days("2026-01-01", 10)["result_date"] == "2026-01-11"
     assert add_months("2026-01-31", 1)["result_date"] == "2026-02-28"
     assert weekday_of("2026-01-01")["weekday"] == "Thursday"
+
+
+@pytest.mark.asyncio
+async def test_zentara_pro_refund_retrieval_and_product_specific_grounding() -> None:
+    """Pro refund query retrieves 02_refund_policy and answers with Pro 14-day, not Lite 7-day."""
+    from neuroroute.core.config import load_config
+    from neuroroute.core.schemas import QueryRequest
+    from neuroroute.providers.registry import ProviderRegistry
+    from neuroroute.router.policy import run_adaptive
+
+    cfg = load_config()
+    reg = ProviderRegistry(cfg)
+    ret = HybridRetriever(
+        cfg.project_root / "backend" / "data" / "kb_docs",
+        cfg.project_root / "backend" / "data" / "index",
+        cfg.retrieval,
+    )
+    ret.load_or_build()
+
+    q = "What is the refund window for the Zentara Pro plan?"
+    chunks = ret.retrieve(q, filter_below_threshold=True)
+    assert len(chunks) >= 1
+    assert chunks[0].chunk_id == "02_refund_policy::chunk_0"
+    assert "Zentara Pro" in chunks[0].text and "14-day" in chunks[0].text
+
+    resp = await run_adaptive(
+        QueryRequest(query=q, mode="adaptive"),
+        cfg,
+        reg,
+        ret,
+        cache_namespace="test_pro_refund_grounding",
+    )
+    assert "Zentara Pro" in resp.answer
+    assert "14-day" in resp.answer
+    assert "Zentara Lite" not in resp.answer
+    assert any(n.type == "grounding_check" for n in resp.trace)

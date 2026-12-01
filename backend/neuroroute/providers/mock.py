@@ -51,10 +51,32 @@ def _extract_context_snippet(user_text: str) -> str | None:
     if not match:
         return None
     snippet = match.group(1).strip()
-    lines = [ln.strip() for ln in snippet.splitlines() if ln.strip()]
-    if not lines:
+    if not snippet:
         return None
-    return " ".join(lines[:3])[:260]
+
+    # Extract query tokens from the Question line (after END_UNTRUSTED_DATA)
+    after = user_text[match.end() :]
+    q_tokens = {
+        t
+        for t in re.findall(r"[a-z0-9]+", after.lower())
+        if len(t) >= 3
+        and t not in {"what", "the", "for", "and", "with", "does", "question", "plan"}
+    }
+
+    # Split retrieved context into bullet/sentence segments and pick highest-overlap segment
+    raw_segments = re.split(r"(?:\n+|\s+-\s+)", snippet)
+    segments = [s.strip() for s in raw_segments if s.strip()]
+    if not segments:
+        return None
+    if q_tokens:
+        scored = sorted(
+            segments,
+            key=lambda s: len(q_tokens & set(re.findall(r"[a-z0-9]+", s.lower()))),
+            reverse=True,
+        )
+        if len(q_tokens & set(re.findall(r"[a-z0-9]+", scored[0].lower()))) > 0:
+            return scored[0][:260]
+    return " ".join(segments[:3])[:260]
 
 
 class MockProvider(LLMProvider):
