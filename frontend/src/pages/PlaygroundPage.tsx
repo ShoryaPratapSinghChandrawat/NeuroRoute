@@ -82,6 +82,15 @@ export function PlaygroundPage({ health }: Props) {
     setEvents([]);
     setResult(null);
 
+    const liveTrace: Array<{
+      node_id: string;
+      type: string;
+      component: string;
+      status?: string;
+      cost_units?: number;
+      latency_ms?: number;
+    }> = [];
+
     try {
       await streamQuery(
         {
@@ -96,11 +105,59 @@ export function PlaygroundPage({ health }: Props) {
         },
         (ev) => {
           setEvents((prev) => [...prev, ev]);
-          if (ev.event === "final" || ev.event === "complete" || ev.event === "result") {
-            const resp = (ev.data.response ?? ev.data) as unknown as QueryResponse;
-            if (resp && typeof resp.answer === "string") {
-              setResult(resp);
-            }
+          if (ev.event === "node_finished") {
+            liveTrace.push({
+              node_id: String(ev.data.node_id || `node_${liveTrace.length + 1}`),
+              type: String(ev.data.type || "generate"),
+              component: String(ev.data.component || "unknown"),
+              status: String(ev.data.status || "done"),
+              cost_units: typeof ev.data.cost_units === "number" ? ev.data.cost_units : undefined,
+              latency_ms: typeof ev.data.latency_ms === "number" ? ev.data.latency_ms : undefined,
+            });
+          } else if (
+            ev.event === "finished" ||
+            ev.event === "final" ||
+            ev.event === "complete" ||
+            ev.event === "result"
+          ) {
+            const raw = (ev.data.response ?? ev.data) as Record<string, unknown>;
+            const rawTotals = (raw.totals as Record<string, unknown>) || {};
+            const score =
+              typeof raw.estimated_correctness_score === "number"
+                ? raw.estimated_correctness_score
+                : ((raw.confidence as { score?: number } | undefined)?.score ?? 0);
+            const resp: QueryResponse = {
+              request_id: String(raw.request_id || "stream"),
+              mode: String(raw.mode || mode),
+              provider_mode: String(raw.provider_mode || health?.provider_mode || "mock"),
+              answer: String(raw.answer || ""),
+              abstained: Boolean(raw.abstained),
+              abstention_reason: (raw.abstention_reason as string | null) ?? null,
+              low_confidence: Boolean(raw.low_confidence),
+              evidence_class: (raw.evidence_class as string | null) ?? null,
+              estimate: (raw.estimate as QueryResponse["estimate"]) ?? null,
+              confidence: (raw.confidence as QueryResponse["confidence"]) ?? {
+                score,
+                calibrated: false,
+                verifier_status: String(raw.verification_status || "skipped"),
+                evidence_class: String(raw.evidence_class || ""),
+              },
+              totals: {
+                relative_cost_units: Number(rawTotals.relative_cost_units ?? 0),
+                cache_neutral_latency_ms: Number(
+                  rawTotals.cache_neutral_latency_ms ??
+                    rawTotals.accumulated_attempt_latency_ms ??
+                    0,
+                ),
+                wall_clock_latency_ms: Number(
+                  rawTotals.wall_clock_latency_ms ?? rawTotals.request_wall_clock_ms ?? 0,
+                ),
+                model_calls: Number(rawTotals.model_calls ?? rawTotals.n_model_calls ?? 0),
+              },
+              escalations: (raw.escalations as Array<Record<string, unknown>>) || [],
+              trace: (raw.trace as QueryResponse["trace"]) || [...liveTrace],
+            };
+            setResult(resp);
           } else if (ev.event === "error") {
             setError(String(ev.data.message || ev.data.detail || "Stream error"));
           }
