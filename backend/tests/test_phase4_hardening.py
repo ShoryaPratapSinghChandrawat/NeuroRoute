@@ -124,3 +124,78 @@ async def test_1e_rate_limiter_and_protected_eval_endpoint() -> None:
             headers={"X-Admin-Token": "p4-secret-token"},
         )
         assert r_test.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_1b_empty_query_spoofed_image_and_disabled_modality_rejected() -> None:
+    """Task 1b: empty query, spoofed image bytes, and disabled audio/ASR modality are rejected."""
+    import base64
+
+    cfg = load_config()
+    app = create_app(cfg)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        # 1. Empty / whitespace query
+        r_empty = await client.post("/api/query", json={"query": "   ", "mode": "adaptive"})
+        assert r_empty.status_code in (400, 422)
+
+        # 2. Spoofed image format (text pretending to be PNG)
+        spoof_b64 = base64.b64encode(b"NOT_A_REAL_PNG_FILE_HEADER_12345").decode("ascii")
+        r_spoof = await client.post(
+            "/api/query",
+            json={
+                "query": "Describe this image",
+                "mode": "adaptive",
+                "attachments": [{"type": "image", "mime": "image/png", "data_b64": spoof_b64}],
+            },
+        )
+        assert r_spoof.status_code in (400, 422)
+
+        # 3. Disabled modality (audio / ASR)
+        r_audio = await client.post(
+            "/api/query",
+            json={
+                "query": "Transcribe this audio",
+                "mode": "adaptive",
+                "attachments": [{"type": "audio", "mime": "audio/wav", "data_b64": spoof_b64}],
+            },
+        )
+        assert r_audio.status_code in (400, 422)
+
+
+@pytest.mark.asyncio
+async def test_1b_billable_fallback_blocked_and_parallel_ledger_atomic() -> None:
+    """Task 1b: PaidSpendGuard blocks unknown/paid billing and serializes parallel reservations."""
+    import asyncio
+
+    from neuroroute.core.schemas import NeuroRouteError
+    from neuroroute.providers.base import PaidSpendGuard
+
+    guard = PaidSpendGuard(allow_paid_providers=False, max_actual_cost_usd=0.0)
+
+    # Unknown billing and paid billing must be blocked when allow_paid_providers=False
+    with pytest.raises(NeuroRouteError):
+        await guard.check_and_reserve(
+            provider="groq", model_id="m-unknown", billing="unknown", estimated_cost_usd=0.01
+        )
+    with pytest.raises(NeuroRouteError):
+        await guard.check_and_reserve(
+            provider="groq", model_id="m-paid", billing="paid", estimated_cost_usd=0.01
+        )
+
+    # Parallel reservation race test with allow_paid_providers=True and cap=0.50 USD
+    guard_paid = PaidSpendGuard(allow_paid_providers=True, max_actual_cost_usd=0.50)
+
+    async def try_reserve(_: int) -> bool:
+        try:
+            await guard_paid.check_and_reserve(
+                provider="groq", model_id="m-paid", billing="paid", estimated_cost_usd=0.10
+            )
+            return True
+        except NeuroRouteError:
+            return False
+
+    results = await asyncio.gather(*(try_reserve(i) for i in range(12)))
+    # At most 5 reservations of $0.10 can succeed under a $0.50 cap
+    assert sum(results) == 5
