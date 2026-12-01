@@ -251,3 +251,30 @@ async def test_sse_stream_all_public_modes_and_full_finished_payload(app_with_to
         )
         assert r_chart.status_code == 400
         assert r_chart.json()["code"] == "missing_input"
+
+
+@pytest.mark.asyncio
+async def test_sse_stream_from_queue_cancels_producer_on_disconnect() -> None:
+    """NR-CODEX-006: client disconnect cancels background SSE producer task."""
+    import asyncio
+
+    from neuroroute.api.sse import stream_from_queue
+
+    q: asyncio.Queue[dict | None] = asyncio.Queue(maxsize=4)
+    cancelled = asyncio.Event()
+
+    async def slow_producer() -> None:
+        try:
+            await q.put({"event": "plan_created", "data": {"plan_id": "p1"}})
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    task = asyncio.create_task(slow_producer())
+    gen = stream_from_queue(q, producer_task=task)
+    first = await anext(gen)
+    assert "plan_created" in first
+    await gen.aclose()
+    assert cancelled.is_set() is True
+    assert task.done() is True

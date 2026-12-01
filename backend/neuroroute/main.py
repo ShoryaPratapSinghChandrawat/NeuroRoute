@@ -126,27 +126,43 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         validate_query_request(req, cfg)
         return await _dispatch_query(req)
 
-    @app.post("/api/query/stream")
-    async def query_stream_endpoint(req: QueryRequest) -> StreamingResponse:
-        validate_query_request(req, cfg)
-        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+    def _stream_sse_response(coro_factory: Any) -> StreamingResponse:
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=256)
 
         async def producer() -> None:
             try:
-                await _dispatch_query(req, event_queue=queue)  # type: ignore[arg-type]
+                await coro_factory(queue)
+            except asyncio.CancelledError:
+                raise
             except NeuroRouteError as exc:
                 await queue.put(
                     {"event": "error", "data": {"code": exc.code.value, "message": exc.message}}
                 )
             except Exception as exc:
                 await queue.put(
-                    {"event": "error", "data": {"code": "internal", "message": str(exc)}}
+                    {
+                        "event": "error",
+                        "data": {"code": "internal", "message": str(exc) or type(exc).__name__},
+                    }
                 )
             finally:
-                await queue.put(None)
+                try:
+                    queue.put_nowait(None)
+                except asyncio.QueueFull:
+                    pass
 
-        asyncio.create_task(producer())
-        return StreamingResponse(stream_from_queue(queue), media_type="text/event-stream")
+        task = asyncio.create_task(producer())
+        return StreamingResponse(
+            stream_from_queue(queue, producer_task=task),
+            media_type="text/event-stream",
+        )
+
+    @app.post("/api/query/stream")
+    async def query_stream_endpoint(req: QueryRequest) -> StreamingResponse:
+        validate_query_request(req, cfg)
+        return _stream_sse_response(
+            lambda q: _dispatch_query(req, event_queue=q)
+        )
 
     @app.post("/api/compare")
     async def compare_endpoint(req: CompareRequest) -> dict[str, Any]:
@@ -191,32 +207,14 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         if not want_stream:
             return await run_forced_escalation_demo(cfg, retriever, store=store)
 
-        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
-
-        async def producer() -> None:
-            try:
-                await run_forced_escalation_demo(
-                    cfg,
-                    retriever,
-                    store=store,
-                    event_queue=queue,  # type: ignore[arg-type]
-                )
-            except NeuroRouteError as exc:
-                await queue.put(
-                    {"event": "error", "data": {"code": exc.code.value, "message": exc.message}}
-                )
-            except Exception as exc:
-                await queue.put(
-                    {
-                        "event": "error",
-                        "data": {"code": "internal", "message": str(exc) or type(exc).__name__},
-                    }
-                )
-            finally:
-                await queue.put(None)
-
-        asyncio.create_task(producer())
-        return StreamingResponse(stream_from_queue(queue), media_type="text/event-stream")
+        return _stream_sse_response(
+            lambda q: run_forced_escalation_demo(
+                cfg,
+                retriever,
+                store=store,
+                event_queue=q,
+            )
+        )
 
     @app.get("/api/runs")
     async def get_runs(limit: int = 50) -> dict[str, Any]:
