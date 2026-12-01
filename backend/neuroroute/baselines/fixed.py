@@ -37,74 +37,203 @@ _IMAGE_REF_RE = re.compile(
 )
 
 
-async def emit_response_sse(
+async def emit_sse(
+    event_queue: asyncio.Queue[dict[str, Any]] | None,
+    event: str,
+    data: dict[str, Any],
+) -> None:
+    """Emit a single real-time SSE frame if an event queue is attached."""
+    if event_queue is not None:
+        await event_queue.put({"event": event, "data": data})
+
+
+async def emit_plan_created(
+    event_queue: asyncio.Queue[dict[str, Any]] | None,
+    *,
+    plan_id: str,
+    plan_nodes: list[PlanNode],
+    escalation_ladder: list[str] | None = None,
+) -> None:
+    await emit_sse(
+        event_queue,
+        "plan_created",
+        {
+            "plan_id": plan_id,
+            "nodes": [n.model_dump() for n in plan_nodes],
+            "escalation_ladder": escalation_ladder or [],
+        },
+    )
+
+
+async def emit_node_started(
+    event_queue: asyncio.Queue[dict[str, Any]] | None,
+    *,
+    node_id: str,
+    node_type: str,
+    component: str,
+) -> None:
+    await emit_sse(
+        event_queue,
+        "node_started",
+        {"node_id": node_id, "type": node_type, "component": component},
+    )
+
+
+async def emit_node_finished(
+    event_queue: asyncio.Queue[dict[str, Any]] | None,
+    node: NodeResult,
+) -> None:
+    await emit_sse(
+        event_queue,
+        "node_finished",
+        {
+            "node_id": node.node_id,
+            "type": node.type,
+            "component": node.component,
+            "status": node.status,
+            "error": node.error,
+            "cost_units": node.cost_units,
+            "latency_ms": node.original_inference_latency_ms,
+            "original_inference_latency_ms": node.original_inference_latency_ms,
+            "node_wall_clock_ms": node.node_wall_clock_ms,
+            "provider": node.provider,
+            "resolved_model_id": node.resolved_model_id,
+            "resolved_model_family": node.resolved_model_family,
+            "tokens_in": node.tokens_in,
+            "tokens_out": node.tokens_out,
+            "cache_hit": node.cache_hit,
+            "billing": node.billing,
+        },
+    )
+
+
+async def emit_finished(
     event_queue: asyncio.Queue[dict[str, Any]] | None,
     resp: QueryResponse,
 ) -> None:
-    """Emit SSE events for a non-adaptive pipeline (plan_created -> nodes -> finished)."""
-    if event_queue is None:
-        return
-    await event_queue.put(
+    await emit_sse(
+        event_queue,
+        "finished",
         {
-            "event": "plan_created",
-            "data": {
-                "plan_id": resp.plan.plan_id,
-                "nodes": [n.model_dump() for n in resp.plan.nodes],
-                "escalation_ladder": resp.plan.escalation_ladder,
-            },
-        }
+            "request_id": resp.request_id,
+            "mode": resp.mode,
+            "provider_mode": resp.provider_mode,
+            "answer": resp.answer,
+            "abstained": resp.abstained,
+            "abstention_reason": resp.abstention_reason,
+            "low_confidence": resp.low_confidence,
+            "estimated_correctness_score": resp.estimated_correctness_score,
+            "confidence_report": resp.confidence_report.model_dump(),
+            "estimate": resp.estimate.model_dump() if resp.estimate else None,
+            "artifact_status": resp.artifact_status.value,
+            "verification_status": resp.verification_status,
+            "evidence_class": resp.evidence_class,
+            "escalations": [e.model_dump() for e in resp.escalations],
+            "trace": [n.model_dump() for n in resp.trace],
+            "totals": resp.totals.model_dump(),
+        },
     )
-    for node in resp.trace:
-        await event_queue.put(
-            {
-                "event": "node_started",
-                "data": {"node_id": node.node_id, "type": node.type, "component": node.component},
-            }
+
+
+async def execute_checked_generate(
+    registry: ProviderRegistry,
+    cost_meter: CostMeter,
+    *,
+    event_queue: asyncio.Queue[dict[str, Any]] | None,
+    node_id: str,
+    tier: str,
+    query: str,
+    context_chunks: list[dict[str, Any]] | None = None,
+    image_b64: str | None = None,
+    cache_namespace: str = "default",
+    strict_live: bool = False,
+    allow_mock_fallback: bool = True,
+    scenario_context: MockScenarioContext | None = None,
+) -> tuple[NodeResult, str, float | None, bool]:
+    """Execute generate with real-time SSE and reject failed/empty/whitespace outputs."""
+    component = f"llm:{tier}"
+    await emit_node_started(
+        event_queue, node_id=node_id, node_type="generate", component=component
+    )
+    t0 = time.perf_counter()
+    try:
+        gen_res = await run_generate(
+            registry,
+            cost_meter,
+            node_id=node_id,
+            tier=tier,
+            query=query,
+            context_chunks=context_chunks,
+            image_b64=image_b64,
+            cache_namespace=cache_namespace,
+            strict_live=strict_live,
+            allow_mock_fallback=allow_mock_fallback,
+            scenario_context=scenario_context,
         )
-        await event_queue.put(
-            {
-                "event": "node_finished",
-                "data": {
-                    "node_id": node.node_id,
-                    "type": node.type,
-                    "component": node.component,
-                    "status": node.status,
-                    "cost_units": node.cost_units,
-                    "latency_ms": node.original_inference_latency_ms,
-                    "original_inference_latency_ms": node.original_inference_latency_ms,
-                    "node_wall_clock_ms": node.node_wall_clock_ms,
-                    "provider": node.provider,
-                    "resolved_model_id": node.resolved_model_id,
-                    "resolved_model_family": node.resolved_model_family,
-                    "tokens_in": node.tokens_in,
-                    "tokens_out": node.tokens_out,
-                    "cache_hit": node.cache_hit,
-                    "billing": node.billing,
-                },
-            }
+    except NeuroRouteError as exc:
+        err_node = NodeResult(
+            node_id=node_id,
+            type="generate",
+            component=component,
+            status="failed",
+            error=exc.message,
+            node_wall_clock_ms=round((time.perf_counter() - t0) * 1000.0, 3),
         )
-    await event_queue.put(
-        {
-            "event": "finished",
-            "data": {
-                "request_id": resp.request_id,
-                "mode": resp.mode,
-                "provider_mode": resp.provider_mode,
-                "answer": resp.answer,
-                "abstained": resp.abstained,
-                "abstention_reason": resp.abstention_reason,
-                "low_confidence": resp.low_confidence,
-                "estimated_correctness_score": resp.estimated_correctness_score,
-                "confidence_report": resp.confidence_report.model_dump(),
-                "estimate": resp.estimate.model_dump() if resp.estimate else None,
-                "artifact_status": resp.artifact_status.value,
-                "verification_status": resp.verification_status,
-                "evidence_class": resp.evidence_class,
-                "escalations": [e.model_dump() for e in resp.escalations],
-                "trace": [n.model_dump() for n in resp.trace],
-                "totals": resp.totals.model_dump(),
-            },
-        }
+        await emit_node_finished(event_queue, err_node)
+        if strict_live or exc.code in (
+            ErrorCode.PAID_PROVIDER_BLOCKED,
+            ErrorCode.BUDGET_EXHAUSTED,
+        ):
+            raise
+        return err_node, "", None, True
+    except Exception as exc:
+        err_msg = str(exc) or type(exc).__name__
+        err_node = NodeResult(
+            node_id=node_id,
+            type="generate",
+            component=component,
+            status="failed",
+            error=err_msg,
+            node_wall_clock_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+        )
+        await emit_node_finished(event_queue, err_node)
+        return err_node, "", None, True
+
+    out = gen_res.output if isinstance(gen_res.output, dict) else {}
+    raw_answer = out.get("answer")
+    answer = raw_answer.strip() if isinstance(raw_answer, str) else ""
+    self_rep_raw = out.get("self_report")
+    self_rep = float(self_rep_raw) if isinstance(self_rep_raw, int | float) else None
+
+    gen_failed = (gen_res.status != "done") or (not answer)
+    if gen_failed:
+        gen_res.status = "failed"
+        gen_res.error = gen_res.error or "Empty or whitespace-only generation output"
+        answer = ""
+        self_rep = None
+
+    await emit_node_finished(event_queue, gen_res)
+    return gen_res, answer, self_rep, gen_failed
+
+
+def build_failed_generation_confidence(
+    gen_res: NodeResult,
+) -> ConfidenceReport:
+    """Construct abstained ConfidenceReport when baseline generation fails or is empty."""
+    return ConfidenceReport(
+        estimated_correctness_score=0.0,
+        signals={},
+        weights_used={},
+        decision="abstain",
+        reason=(
+            f"Generation failed or returned empty answer "
+            f"({gen_res.error or 'empty'})."
+        ),
+        calibrated=False,
+        verification_status="skipped",
+        abstention_reason="below_tau_abstain",
+        generator_resolved_family=gen_res.resolved_model_family,
+        verifier_resolved_family=None,
     )
 _AUDIO_REF_RE = re.compile(
     r"\b(this audio|attached audio|the recording|this recording"
@@ -188,15 +317,20 @@ async def run_fixed_pipeline(
     t_start = time.perf_counter()
     trace: list[NodeResult] = []
     plan_nodes: list[PlanNode] = []
+    abstained = False
+    abstention_reason = None
+    low_confidence = False
 
     if mode in ("fixed_small", "fixed_medium", "fixed_large"):
         tier = {"fixed_small": "S", "fixed_medium": "M", "fixed_large": "L"}[mode]
         gen_node_spec = PlanNode(id="gen_1", type="generate", component=f"llm:{tier}")
         plan_nodes.append(gen_node_spec)
+        await emit_plan_created(event_queue, plan_id=plan_id, plan_nodes=plan_nodes)
 
-        gen_res = await run_generate(
+        gen_res, answer, self_rep, gen_failed = await execute_checked_generate(
             registry,
             cost_meter,
+            event_queue=event_queue,
             node_id="gen_1",
             tier=tier,
             query=req.query,
@@ -207,24 +341,26 @@ async def run_fixed_pipeline(
             scenario_context=scenario_context,
         )
         trace.append(gen_res)
-
-        out = gen_res.output if isinstance(gen_res.output, dict) else {}
-        answer = str(out.get("answer", ""))
-        self_rep = out.get("self_report")
-        score = float(self_rep) if isinstance(self_rep, int | float) else 0.5
         v_status: VerificationStatus = "skipped"
 
-        conf_report = ConfidenceReport(
-            estimated_correctness_score=round(score, 4),
-            signals={"self_report": score} if self_rep is not None else {},
-            weights_used={"self_report": 1.0} if self_rep is not None else {},
-            decision="accept",
-            reason=f"Fixed pipeline ({mode}) without verification.",
-            calibrated=False,
-            verification_status=v_status,
-            generator_resolved_family=gen_res.resolved_model_family,
-            verifier_resolved_family=None,
-        )
+        if gen_failed:
+            abstained = True
+            abstention_reason = "below_tau_abstain"
+            low_confidence = True
+            conf_report = build_failed_generation_confidence(gen_res)
+        else:
+            score = float(self_rep) if self_rep is not None else 0.5
+            conf_report = ConfidenceReport(
+                estimated_correctness_score=round(score, 4),
+                signals={"self_report": score} if self_rep is not None else {},
+                weights_used={"self_report": 1.0} if self_rep is not None else {},
+                decision="accept",
+                reason=f"Fixed pipeline ({mode}) without verification.",
+                calibrated=False,
+                verification_status=v_status,
+                generator_resolved_family=gen_res.resolved_model_family,
+                verifier_resolved_family=None,
+            )
     else:
         # fixed_max: retrieve (inject only relevant chunks from allowed collection) -> L -> V
         ret_spec = PlanNode(id="ret_1", type="retrieve", component="retriever:zentara_kb")
@@ -241,7 +377,14 @@ async def run_fixed_pipeline(
             depends_on=["gen_1"],
         )
         plan_nodes.extend([ret_spec, gen_spec, ver_spec])
+        await emit_plan_created(event_queue, plan_id=plan_id, plan_nodes=plan_nodes)
 
+        await emit_node_started(
+            event_queue,
+            node_id="ret_1",
+            node_type="retrieve",
+            component="retriever:zentara_kb",
+        )
         t_ret = time.perf_counter()
         domain_risk = "high" if is_restricted_domain_query(req.query) else "low"
         chunks = retriever.retrieve(
@@ -265,10 +408,12 @@ async def run_fixed_pipeline(
             billing="free",
         )
         trace.append(ret_res)
+        await emit_node_finished(event_queue, ret_res)
 
-        gen_res = await run_generate(
+        gen_res, answer, self_rep, gen_failed = await execute_checked_generate(
             registry,
             cost_meter,
+            event_queue=event_queue,
             node_id="gen_1",
             tier="L",
             query=req.query,
@@ -281,48 +426,57 @@ async def run_fixed_pipeline(
         )
         trace.append(gen_res)
 
-        out = gen_res.output if isinstance(gen_res.output, dict) else {}
-        answer = str(out.get("answer", ""))
-        self_rep = out.get("self_report")
-
-        ver_res, v_status = await run_verify(
-            registry,
-            cost_meter,
-            node_id="ver_1",
-            query=req.query,
-            answer=answer,
-            generator_resolved_family=gen_res.resolved_model_family,
-            verifies_attempt_id=gen_res.attempt_id,
-            context_chunks=chunk_dicts,
-            cache_namespace=ns,
-            strict_live=strict_live,
-            allow_mock_fallback=allow_mock_fallback,
-            scenario_context=scenario_context,
-        )
-        trace.append(ver_res)
-
-        ver_out = ver_res.output if isinstance(ver_res.output, dict) else {}
-        ver_score = float(ver_out.get("score", 0.5))
-        signals: dict[str, float] = {"verifier": ver_score}
-        weights: dict[str, float] = {"verifier": 1.0}
-        if isinstance(self_rep, int | float):
-            signals["self_report"] = float(self_rep)
-            weights = {"verifier": 0.89, "self_report": 0.11}
-            score = round(0.89 * ver_score + 0.11 * float(self_rep), 4)
+        if gen_failed:
+            abstained = True
+            abstention_reason = "below_tau_abstain"
+            low_confidence = True
+            conf_report = build_failed_generation_confidence(gen_res)
         else:
-            score = round(ver_score, 4)
+            await emit_node_started(
+                event_queue,
+                node_id="ver_1",
+                node_type="verify",
+                component="llm:V",
+            )
+            ver_res, v_status = await run_verify(
+                registry,
+                cost_meter,
+                node_id="ver_1",
+                query=req.query,
+                answer=answer,
+                generator_resolved_family=gen_res.resolved_model_family,
+                verifies_attempt_id=gen_res.attempt_id,
+                context_chunks=chunk_dicts,
+                cache_namespace=ns,
+                strict_live=strict_live,
+                allow_mock_fallback=allow_mock_fallback,
+                scenario_context=scenario_context,
+            )
+            trace.append(ver_res)
+            await emit_node_finished(event_queue, ver_res)
 
-        conf_report = ConfidenceReport(
-            estimated_correctness_score=score,
-            signals=signals,
-            weights_used=weights,
-            decision="accept",
-            reason=f"Fixed max pipeline completed with verification_status={v_status}.",
-            calibrated=False,
-            verification_status=v_status,
-            generator_resolved_family=gen_res.resolved_model_family,
-            verifier_resolved_family=ver_res.resolved_model_family,
-        )
+            ver_out = ver_res.output if isinstance(ver_res.output, dict) else {}
+            ver_score = float(ver_out.get("score", 0.5))
+            signals: dict[str, float] = {"verifier": ver_score}
+            weights: dict[str, float] = {"verifier": 1.0}
+            if self_rep is not None:
+                signals["self_report"] = float(self_rep)
+                weights = {"verifier": 0.89, "self_report": 0.11}
+                score = round(0.89 * ver_score + 0.11 * float(self_rep), 4)
+            else:
+                score = round(ver_score, 4)
+
+            conf_report = ConfidenceReport(
+                estimated_correctness_score=score,
+                signals=signals,
+                weights_used=weights,
+                decision="accept",
+                reason=f"Fixed max pipeline completed with verification_status={v_status}.",
+                calibrated=False,
+                verification_status=v_status,
+                generator_resolved_family=gen_res.resolved_model_family,
+                verifier_resolved_family=ver_res.resolved_model_family,
+            )
 
     wall_ms = round((time.perf_counter() - t_start) * 1000.0, 3)
     totals = cost_meter.summarize(
@@ -347,8 +501,9 @@ async def run_fixed_pipeline(
         request_id=request_id,
         mode=mode,
         answer=answer,
-        abstained=False,
-        low_confidence=False,
+        abstained=abstained,
+        abstention_reason=abstention_reason,
+        low_confidence=low_confidence,
         estimated_correctness_score=conf_report.estimated_correctness_score,
         confidence_report=conf_report,
         estimate=None,
@@ -364,5 +519,5 @@ async def run_fixed_pipeline(
 
     if store is not None:
         store.save_run(req.query, resp)
-    await emit_response_sse(event_queue, resp)
+    await emit_finished(event_queue, resp)
     return resp
