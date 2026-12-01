@@ -162,8 +162,11 @@ def test_b_executor_parallel_independent_nodes(env_bundle) -> None:
 
 # (c.1) Forced S -> M -> L escalation
 @pytest.mark.asyncio
-async def test_c_escalation_forced_s_to_m_to_l(env_bundle) -> None:
+async def test_c_escalation_forced_s_to_m_to_l(
+    env_bundle, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     cfg, _, ret = env_bundle
+    monkeypatch.setenv("NEUROROUTE_REPLAY_OUTPUT_PATH", str(tmp_path / "forced_escalation.json"))
     demo = await run_forced_escalation_demo(cfg, ret)
     assert len(demo.escalations) == 2
     assert demo.escalations[0].from_tier == "S" and demo.escalations[0].to_tier == "M"
