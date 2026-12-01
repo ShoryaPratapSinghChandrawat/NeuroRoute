@@ -1,0 +1,26 @@
+# NeuroRoute — Architecture & Engineering Decisions Log
+
+This document records all implementation decisions, interpretations of ambiguous requirements, feature cuts, and deviations from `docs/SPEC.md`.
+
+---
+
+## Decision 001 — Private Workspace Root Location
+- **Date:** 2026-11-30
+- **Phase:** Master Brief Initialization
+- **Context:** The user requested all project files to be created inside a dedicated `workspace/` directory so the project can be packaged and downloaded privately as a single `.zip` archive without pushing to GitHub.
+- **Decision:** Initialize the NeuroRoute project root at `workspace/neuroroute/`, matching the Section 12 target repository layout inside `workspace/neuroroute/`.
+- **Impact:** All relative paths in the specification (`docs/SPEC.md`, `config/`, `backend/`, `frontend/`, etc.) resolve under `workspace/neuroroute/`. No code or artifacts will be pushed to GitHub.
+
+## Decision 002 — Read-Only User-Provided Specification
+- **Date:** 2026-11-30
+- **Phase:** Master Brief Initialization
+- **Decision:** SPEC.md is user-provided and must not be modified by the agent. All phase implementations must follow it.
+
+## Decision 003 — Git Repository Root & Phase 1 Billing Defaults
+- **Date:** 2026-11-30
+- **Phase:** Phase 1
+- **Decisions:**
+  1. Git is already initialized at the parent repository root `/home/user/NeuroRoute`; no nested `.git` directory was created inside `workspace/neuroroute/`.
+  2. All live model entries in `config/models.yaml` default to `billing: unknown` (blocked by default per 12AI/AZ) until verified against provider documentation and the user's account console. Mock models are always `billing: free`.
+  3. `MockScenarioContext` is included in cache key parameters when supplied so scenario-injected tests never collide with uninjected cache entries.
+  4. `POST /api/eval/run` is implemented as a guarded Phase 1 stub enforcing Section 7 admin protection, rejecting `split=test` / `final=true` with HTTP 403 even for a valid admin token, and returning HTTP 501 for non-final requests.
