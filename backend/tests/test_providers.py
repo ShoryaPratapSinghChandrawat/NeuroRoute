@@ -209,6 +209,7 @@ async def test_gemini_uses_header_auth_never_leaks_key_in_url_or_errors() -> Non
 @pytest.mark.asyncio
 async def test_registry_retries_reserve_ledger_and_enforce_max_calls(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
     cfg = load_config()
@@ -233,7 +234,9 @@ async def test_registry_retries_reserve_ledger_and_enforce_max_calls(
 
     # Cap of 1 call must stop BEFORE retry #1 (total HTTP attempts == 1)
     ledger_tight = ProviderCallLedger(max_calls=1)
-    reg_tight = ProviderRegistry(cfg, ledger=ledger_tight)
+    reg_tight = ProviderRegistry(
+        cfg, ledger=ledger_tight, cache=ResponseCache(tmp_path / "c1.db", enabled=True)
+    )
     reg_tight.providers["openrouter"] = OpenRouterProvider(
         api_key="or-test-key", transport=httpx.MockTransport(handler)
     )
@@ -254,7 +257,9 @@ async def test_registry_retries_reserve_ledger_and_enforce_max_calls(
     # Cap of 3 allows 1 initial + 2 retries and counts retries in ProviderUsage
     attempts["n"] = 0
     ledger_ok = ProviderCallLedger(max_calls=3)
-    reg_ok = ProviderRegistry(cfg, ledger=ledger_ok)
+    reg_ok = ProviderRegistry(
+        cfg, ledger=ledger_ok, cache=ResponseCache(tmp_path / "c2.db", enabled=True)
+    )
     reg_ok.providers["openrouter"] = OpenRouterProvider(
         api_key="or-test-key", transport=httpx.MockTransport(handler)
     )
