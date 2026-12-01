@@ -152,7 +152,7 @@ def _cmd_show_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_eval(args: argparse.Namespace) -> int:
-    from neuroroute.eval.dataset_builder import build_dataset
+    from neuroroute.eval.dataset_builder import load_dataset
     from neuroroute.eval.oracle import run_oracle
     from neuroroute.eval.report import generate_report
     from neuroroute.eval.retrieval_cal import calibrate_retrieval
@@ -196,7 +196,13 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         print(json.dumps(res, indent=2))
         return 0
 
-    items, ver = build_dataset(cfg.project_root)
+    items = load_dataset(cfg.project_root)
+    meta_path = cfg.project_root / "backend" / "data" / "eval" / "dataset_meta.json"
+    ver = (
+        json.loads(meta_path.read_text(encoding="utf-8")).get("dataset_version", "unknown")
+        if meta_path.exists()
+        else "unknown"
+    )
     train_it = [it for it in items if it.split == "train"]
     val_it = [it for it in items if it.split == "val"]
     cal = calibrate_retrieval(cfg, train_it, val_it, write_config=True)

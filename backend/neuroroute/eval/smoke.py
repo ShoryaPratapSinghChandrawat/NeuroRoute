@@ -9,6 +9,7 @@ from neuroroute.baselines.fixed import run_fixed_pipeline
 from neuroroute.components.retriever import HybridRetriever
 from neuroroute.core.config import AppConfig
 from neuroroute.core.schemas import QueryRequest
+from neuroroute.providers.base import ProviderCallLedger
 from neuroroute.providers.registry import ProviderRegistry
 from neuroroute.router.policy import run_adaptive
 
@@ -158,6 +159,9 @@ async def run_smoke_test(
             "account_models": health.get("account_models", {}),
         }
 
+    if max_live_calls is not None:
+        registry.ledger = ProviderCallLedger(max_calls=max_live_calls)
+
     results: list[dict[str, Any]] = []
     calls_used = 0
     for item in SMOKE_QUERIES:
@@ -165,9 +169,13 @@ async def run_smoke_test(
             break
         req = QueryRequest(query=item["query"], mode=item["mode"])  # type: ignore[arg-type]
         if item["mode"] == "adaptive":
-            resp = await run_adaptive(req, config, registry, retriever)
+            resp = await run_adaptive(
+                req, config, registry, retriever, strict_live=True, allow_mock_fallback=False
+            )
         else:
-            resp = await run_fixed_pipeline(req, config, registry, retriever)
+            resp = await run_fixed_pipeline(
+                req, config, registry, retriever, strict_live=True, allow_mock_fallback=False
+            )
         calls_used += len(
             [n for n in resp.trace if n.type in ("generate", "verify", "grounding_check")]
         )

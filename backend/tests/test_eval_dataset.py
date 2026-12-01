@@ -3,18 +3,27 @@
 from __future__ import annotations
 
 from collections import Counter
+from pathlib import Path
 
 from neuroroute.core.config import load_config
-from neuroroute.eval.dataset_builder import build_dataset
+from neuroroute.eval.dataset_builder import build_dataset, load_dataset
 
 
-def test_dataset_builder_reproducible_160_and_zero_split_leakage() -> None:
+def test_dataset_builder_reproducible_160_and_zero_split_leakage(tmp_path: Path) -> None:
     cfg = load_config()
-    items1, ver1 = build_dataset(cfg.project_root)
-    items2, ver2 = build_dataset(cfg.project_root)
+    kb_dst = tmp_path / "backend" / "data" / "kb_facts.json"
+    kb_dst.parent.mkdir(parents=True, exist_ok=True)
+    kb_dst.write_text(
+        (cfg.project_root / "backend" / "data" / "kb_facts.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    items1, ver1 = build_dataset(tmp_path)
+    items2, ver2 = build_dataset(tmp_path)
 
     assert ver1 == ver2
     assert len(items1) == 160
+    assert len(load_dataset(cfg.project_root)) == 160
 
     cat_counts = Counter(it.category for it in items1)
     assert dict(cat_counts) == {"A": 30, "B": 25, "C": 35, "D": 30, "E": 20, "F": 20}
@@ -44,6 +53,6 @@ def test_dataset_builder_reproducible_160_and_zero_split_leakage() -> None:
     for it in items1:
         if it.category == "F":
             assert it.image_path is not None
-            img_p = cfg.project_root / it.image_path
+            img_p = tmp_path / it.image_path
             assert img_p.exists()
             assert img_p.with_suffix(".caption.txt").exists()

@@ -193,3 +193,34 @@ def test_live_freeze_rejects_dirty_tree_and_cli_has_no_allow_dirty(tmp_path: Pat
     cfg = load_config(project_root=root)
     with pytest.raises(RuntimeError, match="dirty"):
         create_freeze_manifest(cfg, mock=False)
+
+
+def test_preflight_rejects_post_freeze_file_mutation_and_normalizes_crlf(tmp_path: Path) -> None:
+    """Freeze hashes normalize CRLF/LF on text files and preflight detects post-freeze drift."""
+    import json
+
+    from neuroroute.eval.freeze import _hash_performance_files
+
+    root = _copy_minimal_repo(tmp_path)
+    cfg = load_config(project_root=root)
+    # Canonical models.yaml LF hash matches freeze_manifest.mock.json even if disk has CRLF
+    models_p = root / "config" / "models.yaml"
+    models_lf = models_p.read_text(encoding="utf-8").replace("\r\n", "\n")
+    models_p.write_bytes(models_lf.replace("\n", "\r\n").encode("utf-8"))
+    h_crlf = _hash_performance_files(root)["config/models.yaml"]
+    models_p.write_bytes(models_lf.encode("utf-8"))
+    h_lf = _hash_performance_files(root)["config/models.yaml"]
+    assert h_crlf == h_lf == "cc31c0fc7d4d19f0"
+
+    create_freeze_manifest(cfg, mock=False, allow_dirty=True)
+    assert run_preflight(cfg, provider_mode="live", check_clean_tree=False)["ok"] is True
+
+    # Mutate config/policy.yaml after freeze -> preflight MUST fail file_hashes check
+    pol = root / "config" / "policy.yaml"
+    pol.write_text(pol.read_text(encoding="utf-8") + "\n# post-freeze-edit\n", encoding="utf-8")
+    pf_bad = run_preflight(cfg, provider_mode="live", check_clean_tree=False)
+    assert pf_bad["ok"] is False
+    assert any("file_hashes mismatch" in e for e in pf_bad["errors"])
+
+    # Sanity: manifest JSON still exists and is untouched
+    assert json.loads((root / "results" / "freeze_manifest.json").read_text(encoding="utf-8"))

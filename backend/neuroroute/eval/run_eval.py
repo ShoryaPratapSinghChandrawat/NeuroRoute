@@ -16,8 +16,10 @@ from neuroroute.components.retriever import HybridRetriever
 from neuroroute.core.config import AppConfig, load_config
 from neuroroute.core.schemas import (
     ArtifactPolicy,
+    ErrorCode,
     EvalItem,
     MockScenarioContext,
+    NeuroRouteError,
     ProviderMode,
     QueryRequest,
     QueryResponse,
@@ -25,6 +27,7 @@ from neuroroute.core.schemas import (
 )
 from neuroroute.eval.dataset_builder import load_dataset
 from neuroroute.eval.graders import grade_item
+from neuroroute.providers.base import ProviderCallLedger
 from neuroroute.providers.registry import ProviderRegistry
 from neuroroute.router.policy import run_adaptive
 
@@ -183,6 +186,8 @@ async def tune_policy_on_validation(
                 retriever,
                 internal_mode="adaptive",
                 artifact_policy=ArtifactPolicy.NEVER,
+                strict_live=(provider_mode == "live"),
+                allow_mock_fallback=(provider_mode == "mock"),
                 scenario_context=scen,
                 cache_namespace=f"tune_{provider_mode}_c{idx}",
             )
@@ -328,87 +333,120 @@ async def run_mode_evaluation(
         resp: QueryResponse
         ns = f"eval_{split}_{provider_mode}_{mode}"
 
-        if mode in ("fixed_small", "fixed_medium", "fixed_large", "fixed_max"):
-            resp = await run_fixed_pipeline(
-                req,
-                config,
-                registry,
-                retriever,
-                cache_namespace=ns,
-                scenario_context=scen,
-            )
-        elif mode == "static_rules":
-            resp = await run_static_rules(
-                req,
-                config,
-                registry,
-                retriever,
-                cache_namespace=ns,
-                scenario_context=scen,
-            )
-        elif mode == "adaptive_cold":
-            cold_cfg = load_config(
-                project_root=config.project_root, artifact_policy=ArtifactPolicy.NEVER
-            )
-            resp = await run_adaptive(
-                req,
-                cold_cfg,
-                registry,
-                retriever,
-                internal_mode="adaptive_cold",
-                cache_namespace=ns,
-                scenario_context=scen,
-            )
-        elif mode == "adaptive_tuned":
-            if provider_mode == "mock":
-                tuned_cfg = _apply_mock_tuned_policy(config)
-                resp = await run_adaptive(
+        strict_live = provider_mode == "live"
+        allow_mock_fallback = provider_mode == "mock"
+
+        try:
+            if mode in ("fixed_small", "fixed_medium", "fixed_large", "fixed_max"):
+                resp = await run_fixed_pipeline(
                     req,
-                    tuned_cfg,
+                    config,
                     registry,
                     retriever,
-                    internal_mode="adaptive",
                     cache_namespace=ns,
+                    strict_live=strict_live,
+                    allow_mock_fallback=allow_mock_fallback,
                     scenario_context=scen,
                 )
-            else:
+            elif mode == "static_rules":
+                resp = await run_static_rules(
+                    req,
+                    config,
+                    registry,
+                    retriever,
+                    cache_namespace=ns,
+                    strict_live=strict_live,
+                    allow_mock_fallback=allow_mock_fallback,
+                    scenario_context=scen,
+                )
+            elif mode == "adaptive_cold":
+                cold_cfg = load_config(
+                    project_root=config.project_root, artifact_policy=ArtifactPolicy.NEVER
+                )
+                resp = await run_adaptive(
+                    req,
+                    cold_cfg,
+                    registry,
+                    retriever,
+                    internal_mode="adaptive_cold",
+                    cache_namespace=ns,
+                    strict_live=strict_live,
+                    allow_mock_fallback=allow_mock_fallback,
+                    scenario_context=scen,
+                )
+            elif mode == "adaptive_tuned":
+                if provider_mode == "mock":
+                    tuned_cfg = _apply_mock_tuned_policy(config)
+                    resp = await run_adaptive(
+                        req,
+                        tuned_cfg,
+                        registry,
+                        retriever,
+                        internal_mode="adaptive",
+                        cache_namespace=ns,
+                        strict_live=strict_live,
+                        allow_mock_fallback=allow_mock_fallback,
+                        scenario_context=scen,
+                    )
+                else:
+                    resp = await run_adaptive(
+                        req,
+                        config,
+                        registry,
+                        retriever,
+                        internal_mode="adaptive_tuned",
+                        cache_namespace=ns,
+                        strict_live=strict_live,
+                        allow_mock_fallback=allow_mock_fallback,
+                        scenario_context=scen,
+                    )
+            elif mode == "no_escalation":
                 resp = await run_adaptive(
                     req,
                     config,
                     registry,
                     retriever,
-                    internal_mode="adaptive_tuned",
+                    internal_mode="adaptive_cold",
+                    disable_escalation=True,
                     cache_namespace=ns,
+                    strict_live=strict_live,
+                    allow_mock_fallback=allow_mock_fallback,
                     scenario_context=scen,
                 )
-        elif mode == "no_escalation":
-            resp = await run_adaptive(
-                req,
-                config,
-                registry,
-                retriever,
-                internal_mode="adaptive_cold",
-                disable_escalation=True,
-                cache_namespace=ns,
+            else:
+                raise ValueError(f"Unsupported evaluation mode: {mode}")
+
+            wall_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            calls_used += max(1, resp.totals.n_model_calls)
+
+            grade = await grade_item(
+                item=it,
+                answer=resp.answer,
+                abstained=resp.abstained,
+                config=config,
+                registry=registry,
+                provider_mode=provider_mode,
                 scenario_context=scen,
             )
-        else:
-            raise ValueError(f"Unsupported evaluation mode: {mode}")
-
-        wall_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        calls_used += max(1, resp.totals.n_model_calls)
-
-        grade = await grade_item(
-            item=it,
-            answer=resp.answer,
-            abstained=resp.abstained,
-            config=config,
-            registry=registry,
-            provider_mode=provider_mode,
-            scenario_context=scen,
-        )
-        if it.grader == "llm_rubric":
-            calls_used += 1
+            if it.grader == "llm_rubric":
+                calls_used += 1
+        except NeuroRouteError as exc:
+            if exc.code == ErrorCode.BUDGET_EXHAUSTED:
+                incomplete += 1
+                rows.append(
+                    {
+                        "id": it.id,
+                        "group_id": it.group_id,
+                        "category": it.category,
+                        "split": split,
+                        "mode": mode,
+                        "provider_mode": provider_mode,
+                        "completed": False,
+                        "incomplete_reason": "max_live_calls_reached",
+                    }
+                )
+                continue
+            raise
 
         # Determine final generator tier used
         gen_nodes = [n for n in resp.trace if n.type == "generate"]
@@ -482,6 +520,9 @@ async def run_full_validation_eval(
 
     if dry_run:
         return estimate_eval_calls(val_items, selected_modes)
+
+    if max_live_calls is not None and registry.ledger.max_calls is None:
+        registry.ledger = ProviderCallLedger(max_calls=max_live_calls)
 
     # Evaluate fixed baselines first so tuning can check feasibility vs best_fixed - 0.01
     fixed_modes = [m for m in selected_modes if m.startswith("fixed_")]

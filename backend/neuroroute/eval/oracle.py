@@ -112,7 +112,7 @@ async def run_oracle(
                 continue
         out_path.write_text(("\n".join(kept) + "\n") if kept else "", encoding="utf-8")
     existing_ids = _load_existing_ids(out_path)
-    meter = CostMeter(config)
+    meter = CostMeter(config.policy.fixed_costs)
 
     completed = 0
     skipped = 0
@@ -182,9 +182,7 @@ async def run_oracle(
                     scenario_context=scen,
                 )
                 calls_used += 1
-                answer = str(
-                    (node_res.output or {}).get("answer", "") or node_res.output_preview or ""
-                )
+                answer = str((node_res.output or {}).get("answer", ""))
                 grade = await grade_item(
                     item=it,
                     answer=answer,
@@ -220,7 +218,7 @@ async def run_oracle(
                     tokens_out=node_res.tokens_out,
                     provenance=grade.provenance,
                     provider_mode=provider_mode,
-                    model_id=config.models.tiers[tier].model_id,
+                    model_id=node_res.resolved_model_id or config.models.tiers[tier].model_id,
                     dataset_version=dataset_version,
                 )
                 fh.write(rec.model_dump_json() + "\n")

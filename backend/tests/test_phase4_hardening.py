@@ -56,7 +56,7 @@ async def test_1c_prompt_injection_untrusted_delimiter_wrapping() -> None:
     ]
     res = await run_generate(
         registry=reg,
-        cost_meter=CostMeter(cfg),
+        cost_meter=CostMeter(cfg.policy.fixed_costs),
         node_id="gen_1",
         tier="M",
         query="What is the Zentara Pro price?",
@@ -147,10 +147,11 @@ async def test_1b_empty_query_spoofed_image_and_disabled_modality_rejected() -> 
             json={
                 "query": "Describe this image",
                 "mode": "adaptive",
-                "attachments": [{"type": "image", "mime": "image/png", "data_b64": spoof_b64}],
+                "image_b64": spoof_b64,
             },
         )
-        assert r_spoof.status_code in (400, 422)
+        assert r_spoof.status_code == 400
+        assert r_spoof.json()["code"] == "invalid_media"
 
         # 3. Disabled modality (audio / ASR)
         r_audio = await client.post(
@@ -158,10 +159,11 @@ async def test_1b_empty_query_spoofed_image_and_disabled_modality_rejected() -> 
             json={
                 "query": "Transcribe this audio",
                 "mode": "adaptive",
-                "attachments": [{"type": "audio", "mime": "audio/wav", "data_b64": spoof_b64}],
+                "audio_b64": spoof_b64,
             },
         )
-        assert r_audio.status_code in (400, 422)
+        assert r_audio.status_code == 400
+        assert r_audio.json()["code"] == "unsupported_modality"
 
 
 @pytest.mark.asyncio

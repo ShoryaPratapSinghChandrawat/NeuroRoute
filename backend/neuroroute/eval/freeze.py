@@ -46,6 +46,16 @@ def check_clean_performance_tree(project_root: Path) -> list[str]:
     return dirty
 
 
+_TEXT_SUFFIXES = {".py", ".yaml", ".yml", ".json", ".md", ".txt"}
+
+
+def _canonical_bytes(path: Path) -> bytes:
+    raw = path.read_bytes()
+    if path.suffix.lower() in _TEXT_SUFFIXES:
+        return raw.replace(b"\r\n", b"\n")
+    return raw
+
+
 def _hash_performance_files(project_root: Path) -> dict[str, str]:
     hashes: dict[str, str] = {}
     for base in (project_root / "backend" / "neuroroute", project_root / "config"):
@@ -55,7 +65,7 @@ def _hash_performance_files(project_root: Path) -> dict[str, str]:
             if p.is_file() and "__pycache__" not in p.parts:
                 rel = p.relative_to(project_root).as_posix()
                 if _is_performance_affecting(rel):
-                    hashes[rel] = hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+                    hashes[rel] = hashlib.sha256(_canonical_bytes(p)).hexdigest()[:16]
     return hashes
 
 

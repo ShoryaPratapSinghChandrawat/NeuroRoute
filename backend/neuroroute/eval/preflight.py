@@ -11,7 +11,11 @@ from typing import Any
 from neuroroute.core.config import AppConfig
 from neuroroute.core.schemas import ProviderMode
 from neuroroute.eval.dataset_builder import load_dataset
-from neuroroute.eval.freeze import check_clean_performance_tree
+from neuroroute.eval.freeze import (
+    _git_head_commit,
+    _hash_performance_files,
+    check_clean_performance_tree,
+)
 from neuroroute.eval.run_eval import CORE_MODES, estimate_eval_calls
 
 
@@ -85,12 +89,31 @@ def run_preflight(
         / ("freeze_manifest.mock.json" if provider_mode == "mock" else "freeze_manifest.json")
     )
     if manifest_path.exists():
-        man_tgh = json.loads(manifest_path.read_text(encoding="utf-8")).get("test_group_hash")
+        man_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        man_tgh = man_data.get("test_group_hash")
         if man_tgh != recomputed_tgh:
             errors.append(
                 f"test_group_hash mismatch vs freeze manifest: "
                 f"manifest={man_tgh}, recomputed={recomputed_tgh}."
             )
+        man_commit = man_data.get("git_commit")
+        head_commit = _git_head_commit(config.project_root)
+        if man_commit and head_commit != "unknown" and man_commit != head_commit:
+            errors.append(
+                f"Freeze manifest commit mismatch: manifest={man_commit}, HEAD={head_commit}."
+            )
+        man_hashes = man_data.get("file_hashes")
+        if isinstance(man_hashes, dict):
+            cur_hashes = _hash_performance_files(config.project_root)
+            if cur_hashes != man_hashes:
+                changed = sorted(
+                    k
+                    for k in (set(cur_hashes) | set(man_hashes))
+                    if cur_hashes.get(k) != man_hashes.get(k)
+                )
+                errors.append(
+                    f"Freeze manifest file_hashes mismatch for: {', '.join(changed[:10])}"
+                )
 
     test_items = [it for it in all_items if it.split == "test"]
     est = estimate_eval_calls(test_items, list(CORE_MODES))

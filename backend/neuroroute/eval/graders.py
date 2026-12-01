@@ -110,6 +110,8 @@ async def grade_llm_rubric(
             cache_namespace="eval_grader",
             scenario_context=scenario_context,
         ),
+        strict_live=(provider_mode == "live"),
+        allow_mock_fallback=(provider_mode == "mock"),
     )
     try:
         parsed = json.loads(res.text)

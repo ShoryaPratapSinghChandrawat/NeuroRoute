@@ -142,3 +142,49 @@ async def test_tuner_candidate_isolation_from_disk_artifacts() -> None:
     finally:
         if dummy_tuned.exists():
             dummy_tuned.unlink()
+
+
+@pytest.mark.asyncio
+async def test_live_mode_evaluation_never_falls_back_to_mock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Strict LIVE evaluation (12H) must fail rather than silently falling back to MockProvider."""
+    from neuroroute.core.schemas import NeuroRouteError
+    from neuroroute.eval.dataset_builder import load_dataset
+    from neuroroute.eval.run_eval import run_mode_evaluation
+
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    base_cfg = load_config()
+    (tmp_path / "config" / "prompts").mkdir(parents=True, exist_ok=True)
+    for fn in ("models.yaml", "policy.yaml", "retrieval.yaml"):
+        (tmp_path / "config" / fn).write_text(
+            (base_cfg.project_root / "config" / fn).read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+    for pf in (base_cfg.project_root / "config" / "prompts").glob("*.yaml"):
+        (tmp_path / "config" / "prompts" / pf.name).write_text(
+            pf.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+    (tmp_path / "results").mkdir(parents=True, exist_ok=True)
+
+    cfg = load_config(project_root=tmp_path)
+    reg = ProviderRegistry(cfg)
+    ret = HybridRetriever(
+        base_cfg.project_root / "backend" / "data" / "kb_docs",
+        base_cfg.project_root / "backend" / "data" / "index",
+        cfg.retrieval,
+    )
+    ret.load_or_build()
+    val_one = load_dataset(base_cfg.project_root, split="val")[:1]
+
+    with pytest.raises(NeuroRouteError):
+        await run_mode_evaluation(
+            "fixed_small",
+            val_one,
+            cfg,
+            reg,
+            ret,
+            provider_mode="live",
+            split="val",
+        )
