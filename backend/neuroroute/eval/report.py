@@ -150,16 +150,30 @@ def _generate_charts(
     written.append(str(p5))
 
     # 6. Escalation rate & abstention precision
-    fig, ax = plt.subplots(figsize=(8, 4.5))
+    fig, ax = plt.subplots(figsize=(8.5, 4.8))
     esc = [mode_metrics[m]["escalation_rate"]["value"] or 0.0 for m in modes]
-    ap = [mode_metrics[m]["abstention_precision"]["value"] or 0.0 for m in modes]
+    ap_raw = [mode_metrics[m]["abstention_precision"]["value"] for m in modes]
+    ap = [v if v is not None else 0.0 for v in ap_raw]
     ax.bar(x - 0.18, esc, width=0.35, label="Escalation Rate")
-    ax.bar(x + 0.18, ap, width=0.35, label="Abstention Precision (0 if N/A)")
+    ax.bar(x + 0.18, ap, width=0.35, label="Abstention Precision (N/A labelled)")
+    for idx, v in enumerate(ap_raw):
+        if v is None:
+            ax.text(
+                x[idx] + 0.18,
+                0.02,
+                "N/A",
+                ha="center",
+                va="bottom",
+                fontsize=9,
+                fontweight="bold",
+                color="#475569",
+            )
     ax.set_xticks(x)
-    ax.set_xticklabels(modes, rotation=25, ha="right", fontsize=8)
-    ax.set_ylabel("Rate")
+    ax.set_xticklabels(modes, rotation=25, ha="right", fontsize=10)
+    ax.tick_params(axis="y", labelsize=10)
+    ax.set_ylabel("Rate", fontsize=10)
     ax.set_title(f"Escalation Rate & Abstention Precision ({banner})")
-    ax.legend(fontsize=8)
+    ax.legend(fontsize=9)
     p6 = charts_dir / "06_escalation_and_abstain.png"
     fig.tight_layout()
     fig.savefig(p6, dpi=120)

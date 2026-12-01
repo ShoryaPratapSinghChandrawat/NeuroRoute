@@ -1,5 +1,10 @@
 import { useState } from "react";
 import { postCompare } from "../api";
+import {
+  computeCnLatencyDeltaPct,
+  getCnLatencyMs,
+  shouldShowSimulatedVerification,
+} from "../compareHelpers";
 import { ExecutionGraph } from "../components/ExecutionGraph";
 import type { CompareResponse, HealthResponse, QueryResponse, RouteMode } from "../types";
 
@@ -24,20 +29,20 @@ const COMPARE_PRESETS: Array<{ label: string; query: string }> = [
 function ResultCard({
   title,
   resp,
-  isMock,
 }: {
   title: string;
   resp: QueryResponse;
-  isMock: boolean;
 }) {
   const scoreLbl = resp.confidence?.calibrated
     ? "Calibrated correctness probability"
     : "Estimated correctness score";
+  const showSimVerif = shouldShowSimulatedVerification(resp);
+  const cnLat = getCnLatencyMs(resp);
   return (
     <div className="card">
       <div className="row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
         <h3 style={{ margin: 0 }}>{title}</h3>
-        {isMock && <span className="badge badge-warn">SIMULATED VERIFICATION</span>}
+        {showSimVerif && <span className="badge badge-warn">SIMULATED VERIFICATION</span>}
       </div>
       {resp.abstained && (
         <div className="error-box">
@@ -52,26 +57,27 @@ function ResultCard({
           </span>
         )}
         <span className="badge">Cost: {resp.totals.relative_cost_units.toFixed(4)} CU</span>
-        {resp.totals.cache_neutral_latency_ms !== undefined && (
-          <span className="badge">
-            CN Latency: {resp.totals.cache_neutral_latency_ms.toFixed(1)} ms
-          </span>
-        )}
+        {cnLat !== null && <span className="badge">CN Latency: {cnLat.toFixed(1)} ms</span>}
         <span className="badge">Escalations: {resp.escalations?.length ?? 0}</span>
       </div>
-      <ExecutionGraph trace={resp.trace || []} escalations={resp.escalations || []} height={210} />
+      <ExecutionGraph
+        trace={resp.trace || []}
+        escalations={resp.escalations || []}
+        height={210}
+        showMiniMap={false}
+      />
     </div>
   );
 }
 
-export function ComparePage({ health }: Props) {
+export function ComparePage({ health: _health }: Props) {
   const [query, setQuery] = useState("");
   const [baseline, setBaseline] = useState<RouteMode>("fixed_large");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [data, setData] = useState<CompareResponse | null>(null);
 
-  const isMock = (health?.provider_mode || "mock") === "mock";
+  void _health;
 
   async function handleCompare(overrideQuery?: string) {
     const q = (overrideQuery ?? query).trim();
@@ -99,15 +105,7 @@ export function ComparePage({ health }: Props) {
         100
       : null;
 
-  const latSavingsPct =
-    data &&
-    data.baseline.totals.cache_neutral_latency_ms &&
-    data.adaptive.totals.cache_neutral_latency_ms !== undefined
-      ? ((data.baseline.totals.cache_neutral_latency_ms -
-          data.adaptive.totals.cache_neutral_latency_ms) /
-          data.baseline.totals.cache_neutral_latency_ms) *
-        100
-      : null;
+  const latSavingsPct = data ? computeCnLatencyDeltaPct(data.adaptive, data.baseline) : null;
 
   return (
     <div>
@@ -174,8 +172,8 @@ export function ComparePage({ health }: Props) {
             </span>
           </div>
           <div className="grid-2">
-            <ResultCard title="Adaptive" resp={data.adaptive} isMock={isMock} />
-            <ResultCard title={`Baseline (${baseline})`} resp={data.baseline} isMock={isMock} />
+            <ResultCard title="Adaptive" resp={data.adaptive} />
+            <ResultCard title={`Baseline (${baseline})`} resp={data.baseline} />
           </div>
         </>
       )}

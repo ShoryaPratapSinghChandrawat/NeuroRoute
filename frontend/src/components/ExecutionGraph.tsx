@@ -15,6 +15,7 @@ interface Props {
   trace: TraceNode[];
   escalations?: Array<Record<string, unknown>>;
   height?: number;
+  showMiniMap?: boolean;
 }
 
 const TYPE_COLORS: Record<string, string> = {
@@ -34,7 +35,12 @@ const STATUS_BORDER: Record<string, string> = {
   skipped: "2px dotted #64748b",
 };
 
-export function ExecutionGraph({ trace, escalations = [], height = 260 }: Props) {
+export function ExecutionGraph({
+  trace,
+  escalations = [],
+  height = 260,
+  showMiniMap = true,
+}: Props) {
   const [selected, setSelected] = useState<TraceNode | null>(null);
 
   if (!trace || trace.length === 0) {
@@ -102,7 +108,7 @@ export function ExecutionGraph({ trace, escalations = [], height = 260 }: Props)
           }}
         >
           <Background color="#334155" gap={18} />
-          <MiniMap nodeColor="#38bdf8" maskColor="rgba(15, 23, 42, 0.7)" />
+          {showMiniMap && <MiniMap nodeColor="#38bdf8" maskColor="rgba(15, 23, 42, 0.7)" />}
           <Controls />
         </ReactFlow>
       </div>

@@ -40,6 +40,7 @@ export interface QueryResponse {
   abstained: boolean;
   abstention_reason?: string | null;
   low_confidence?: boolean;
+  verification_status?: string | null;
   evidence_class?: string | null;
   estimate?: {
     complexity: number;
@@ -49,6 +50,7 @@ export interface QueryResponse {
   confidence?: ConfidenceReport | null;
   totals: {
     relative_cost_units: number;
+    accumulated_attempt_latency_ms?: number;
     cache_neutral_latency_ms?: number;
     wall_clock_latency_ms?: number;
     model_calls?: number;
