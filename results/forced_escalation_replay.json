@@ -1,5 +1,5 @@
 {
-  "request_id": "demo_a17e35c974",
+  "request_id": "demo_d47a418b11",
   "mode": "adaptive",
   "answer": "[MOCK:L] Simulated L-tier answer for: Explain the trade-offs between eventual consistency and linearizability.",
   "abstained": false,
@@ -44,7 +44,7 @@
     ]
   },
   "plan": {
-    "plan_id": "plan_demo_6e242978",
+    "plan_id": "plan_demo_e425ee43",
     "nodes": [
       {
         "id": "gen_1",
@@ -111,15 +111,15 @@
       "cache_hit": false,
       "original_inference_latency_ms": 88.07,
       "cache_lookup_latency_ms": 0.0,
-      "node_wall_clock_ms": 0.111,
+      "node_wall_clock_ms": 0.215,
       "provider": "mock",
       "resolved_model_id": "mock-small-v1",
       "resolved_model_family": "mock_gen",
       "billing": "free",
-      "attempt_id": "att_4a26c55fb5",
+      "attempt_id": "att_8a8f9176c9",
       "verifies_attempt_id": null,
       "error": null,
-      "started_at": "2026-12-01T08:17:31.047867+00:00"
+      "started_at": "2026-12-01T08:21:46.332383+00:00"
     },
     {
       "node_id": "ver_1",
@@ -146,15 +146,15 @@
       "cache_hit": false,
       "original_inference_latency_ms": 148.56,
       "cache_lookup_latency_ms": 0.0,
-      "node_wall_clock_ms": 0.08,
+      "node_wall_clock_ms": 0.103,
       "provider": "mock",
       "resolved_model_id": "mock-verifier-v1",
       "resolved_model_family": "mock_verifier",
       "billing": "free",
       "attempt_id": null,
-      "verifies_attempt_id": "att_4a26c55fb5",
+      "verifies_attempt_id": "att_8a8f9176c9",
       "error": null,
-      "started_at": "2026-12-01T08:17:31.048323+00:00"
+      "started_at": "2026-12-01T08:21:46.333005+00:00"
     },
     {
       "node_id": "gen_2",
@@ -177,15 +177,15 @@
       "cache_hit": false,
       "original_inference_latency_ms": 619.8,
       "cache_lookup_latency_ms": 0.0,
-      "node_wall_clock_ms": 0.075,
+      "node_wall_clock_ms": 0.132,
       "provider": "mock",
       "resolved_model_id": "mock-medium-v1",
       "resolved_model_family": "mock_gen",
       "billing": "free",
-      "attempt_id": "att_0d475ae2c6",
+      "attempt_id": "att_402b5e8b72",
       "verifies_attempt_id": null,
       "error": null,
-      "started_at": "2026-12-01T08:17:31.048832+00:00"
+      "started_at": "2026-12-01T08:21:46.333746+00:00"
     },
     {
       "node_id": "ver_2",
@@ -212,15 +212,15 @@
       "cache_hit": false,
       "original_inference_latency_ms": 168.29,
       "cache_lookup_latency_ms": 0.0,
-      "node_wall_clock_ms": 0.067,
+      "node_wall_clock_ms": 0.095,
       "provider": "mock",
       "resolved_model_id": "mock-verifier-v1",
       "resolved_model_family": "mock_verifier",
       "billing": "free",
       "attempt_id": null,
-      "verifies_attempt_id": "att_0d475ae2c6",
+      "verifies_attempt_id": "att_402b5e8b72",
       "error": null,
-      "started_at": "2026-12-01T08:17:31.049244+00:00"
+      "started_at": "2026-12-01T08:21:46.334316+00:00"
     },
     {
       "node_id": "gen_3",
@@ -243,15 +243,15 @@
       "cache_hit": false,
       "original_inference_latency_ms": 2306.68,
       "cache_lookup_latency_ms": 0.0,
-      "node_wall_clock_ms": 0.079,
+      "node_wall_clock_ms": 0.082,
       "provider": "mock",
       "resolved_model_id": "mock-large-v1",
       "resolved_model_family": "mock_gen",
       "billing": "free",
-      "attempt_id": "att_c27a87d4a4",
+      "attempt_id": "att_3451a84302",
       "verifies_attempt_id": null,
       "error": null,
-      "started_at": "2026-12-01T08:17:31.049792+00:00"
+      "started_at": "2026-12-01T08:21:46.334855+00:00"
     },
     {
       "node_id": "ver_3",
@@ -276,15 +276,15 @@
       "cache_hit": false,
       "original_inference_latency_ms": 311.14,
       "cache_lookup_latency_ms": 0.0,
-      "node_wall_clock_ms": 0.069,
+      "node_wall_clock_ms": 0.083,
       "provider": "mock",
       "resolved_model_id": "mock-verifier-v1",
       "resolved_model_family": "mock_verifier",
       "billing": "free",
       "attempt_id": null,
-      "verifies_attempt_id": "att_c27a87d4a4",
+      "verifies_attempt_id": "att_3451a84302",
       "error": null,
-      "started_at": "2026-12-01T08:17:31.050205+00:00"
+      "started_at": "2026-12-01T08:21:46.335359+00:00"
     }
   ],
   "estimated_correctness_history": [
@@ -319,14 +319,14 @@
       "currency": "USD"
     },
     "avoided_cost_units": 0.0,
-    "request_wall_clock_ms": 2.963,
+    "request_wall_clock_ms": 3.907,
     "attempt_critical_path_latency_ms": [
       236.63,
       788.09,
       2617.82
     ],
     "accumulated_attempt_latency_ms": 3642.54,
-    "sum_node_wall_clock_ms": 0.481,
+    "sum_node_wall_clock_ms": 0.71,
     "tokens_in": 804,
     "tokens_out": 126,
     "n_model_calls": 6,
