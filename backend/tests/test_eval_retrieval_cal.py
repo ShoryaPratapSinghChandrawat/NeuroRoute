@@ -39,3 +39,30 @@ def test_retrieval_calibration_negatives_inject_nothing() -> None:
         if it.category in ("A", "B", "D", "E"):
             out = ret.retrieve(it.query, filter_below_threshold=True)
             assert out == [], f"Negative item {it.id} injected chunks!"
+
+
+def test_retrieval_calibration_uses_canonical_metadata_no_index_meta() -> None:
+    """Calibration writes canonical metadata.json + retrieval.yaml; no index_meta.json."""
+    import json
+
+    cfg = load_config()
+    train = load_dataset(cfg.project_root, split="train")
+    val = load_dataset(cfg.project_root, split="val")
+    stale_path = cfg.project_root / "backend" / "data" / "index" / "index_meta.json"
+    if stale_path.exists():
+        stale_path.unlink()
+
+    res = calibrate_retrieval(cfg, train, val, write_config=True)
+
+    # Stale index_meta.json must not be recreated
+    assert not stale_path.exists(), "index_meta.json must not be recreated by calibration"
+
+    # Canonical metadata.json and runtime retrieval.yaml agree on calibrated bm25_norm_k & tau_kb
+    canon_meta = json.loads(
+        (cfg.project_root / "backend" / "data" / "index" / "metadata.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    cfg_rt = load_config()
+    assert canon_meta["bm25_norm_k"] == res["bm25_norm_k"] == cfg_rt.retrieval.bm25_norm_k
+    assert canon_meta["tau_kb"] == res["tau_kb"] == cfg_rt.retrieval.tau_kb

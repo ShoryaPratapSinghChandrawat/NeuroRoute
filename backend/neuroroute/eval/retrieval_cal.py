@@ -86,7 +86,7 @@ def calibrate_retrieval(
         raw_cfg["tau_kb_provisional"] = False
         cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
 
-        meta_path = config.project_root / "backend" / "data" / "index" / "index_meta.json"
+        meta_path = config.project_root / "backend" / "data" / "index" / "metadata.json"
         if meta_path.exists():
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         else:

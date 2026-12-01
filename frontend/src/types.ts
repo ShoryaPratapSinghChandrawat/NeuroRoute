@@ -102,6 +102,15 @@ export interface ModeMetrics {
     n_abstained_excluded?: number;
     bins?: unknown[];
   };
+  subgroups?: Record<
+    string,
+    {
+      n: number;
+      behavioural_accuracy?: MetricDisplay;
+      mean_cost_units?: number;
+    }
+  >;
+  tier_distribution_by_category?: Record<string, Record<string, number>>;
 }
 
 export interface EvalResultsResponse {

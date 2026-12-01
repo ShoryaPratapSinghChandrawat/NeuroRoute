@@ -155,6 +155,55 @@ export function EvaluationPage() {
         </div>
       </div>
 
+      {data.modes?.adaptive_cold?.subgroups && (
+        <div className="card">
+          <h3 style={{ marginTop: 0 }}>Subgroup Results (adaptive_cold)</h3>
+          <p className="muted">
+            Read-only validation subgroup breakdown from <code>/api/eval/results</code>. Small
+            subgroups (n &lt; 10) carry wide uncertainty intervals.
+          </p>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Category</th>
+                  <th>n</th>
+                  <th>Sample Size Note</th>
+                  <th>Beh. Acc</th>
+                  <th>Mean Cost (CU)</th>
+                  <th>Tiers (S / M / L)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {Object.entries(data.modes.adaptive_cold.subgroups).map(([cat, sg]) => {
+                  const tiers = data.modes.adaptive_cold.tier_distribution_by_category?.[cat] || {};
+                  return (
+                    <tr key={cat}>
+                      <td>{cat}</td>
+                      <td>{sg.n}</td>
+                      <td>
+                        {sg.n < 10 ? (
+                          <span className="badge badge-warn">small subgroup (n={sg.n})</span>
+                        ) : (
+                          `n=${sg.n}`
+                        )}
+                      </td>
+                      <td>{sg.behavioural_accuracy?.display ?? "N/A"}</td>
+                      <td>
+                        {sg.mean_cost_units !== undefined ? sg.mean_cost_units.toFixed(3) : "N/A"}
+                      </td>
+                      <td>
+                        {tiers.S ?? 0} / {tiers.M ?? 0} / {tiers.L ?? 0}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
       {data.charts && data.charts.length > 0 && (
         <div className="card">
           <h3 style={{ marginTop: 0 }}>Evaluation Charts ({data.charts.length})</h3>

@@ -73,6 +73,15 @@ This document records all implementation decisions, interpretations of ambiguous
   - **Low → medium items (`train: C_016`, `val: D_013`):** Both items were **already** estimated `medium` before commit `acf2425` (risk before=`medium`, risk after=`medium`, measured cost change=`0.000 CU`). Because `acf2425` only modified `_HIGH_RISK_TERMS` (not `_MODERATE_RISK_TERMS`), the classifier fix had **no validation effect** (all validation aggregates were identical before and after `acf2425`). The earlier `+0.15–0.22 CU` figure was an estimate of `M+V vs S`, not a measured delta from `acf2425`, and is retracted.
   - **Phase 4 Backlog Item:** Conduct classifier error analysis on `train+val` using general domain-risk rules only; label all validation numbers explicitly as development numbers; keep the test split untouched until the single final Phase 4 evaluation.
 
+## Decision 008 — Phase 3B Frontend Library Simplifications & Backend Route Consolidation
+- **Date:** 2026-12-01
+- **Phase:** Phase 3B
+- **Decisions:**
+  1. **Frontend library choices:** The execution graph is implemented with `@xyflow/react`; styling uses scoped handwritten CSS (`frontend/src/styles.css`) rather than Tailwind; evaluation charts are served as generated PNG artifacts from `GET /api/eval/charts/{filename}` rather than re-rendered in Recharts. This is an implementation simplification with zero change to evaluation semantics.
+  2. **Backend route consolidation:** All FastAPI HTTP routes are consolidated in `backend/neuroroute/main.py` rather than split across separate `routes_query.py` / `routes_eval.py` / `routes_admin.py` modules. Routes are kept consolidated to avoid unnecessary churn against the illustrative layout in `docs/SPEC.md`.
+  3. **Canonical retrieval index metadata:** `backend/data/index/metadata.json` is the single canonical index metadata file; the parallel `backend/data/index/index_meta.json` write path in `eval/retrieval_cal.py` has been removed while preserving calibrated `bm25_norm_k` and `tau_kb` in `config/retrieval.yaml`.
+
+
 
 
 
