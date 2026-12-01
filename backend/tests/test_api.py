@@ -208,3 +208,46 @@ async def test_eval_results_and_charts_security(app_with_token) -> None:
         r_ok = await client.get("/api/eval/charts/01_pareto_cost_vs_accuracy.png")
         assert r_ok.status_code == 200
         assert r_ok.headers["content-type"].startswith("image/png")
+
+
+@pytest.mark.asyncio
+async def test_sse_stream_all_public_modes_and_full_finished_payload(app_with_token) -> None:
+    """Verify fixed/static/adaptive SSE streams emit plan_created, node_finished, and finished."""
+    import json
+
+    transport = httpx.ASGITransport(app=app_with_token)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        for mode in ("fixed_small", "fixed_max", "static_rules", "adaptive"):
+            r = await client.post(
+                "/api/query/stream",
+                json={"query": "What is the refund window for the Zentara Pro plan?", "mode": mode},
+            )
+            assert r.status_code == 200
+            frames = [blk.strip() for blk in r.text.split("\n\n") if blk.strip()]
+            events = []
+            for blk in frames:
+                ev = ""
+                data = {}
+                for ln in blk.splitlines():
+                    if ln.startswith("event:"):
+                        ev = ln.split(":", 1)[1].strip()
+                    elif ln.startswith("data:"):
+                        data = json.loads(ln.split(":", 1)[1].strip())
+                events.append((ev, data))
+            names = [e[0] for e in events]
+            assert names[0] == "plan_created", f"{mode}: {names}"
+            assert "node_finished" in names, f"{mode}: {names}"
+            assert names[-1] == "finished", f"{mode}: {names}"
+            fin = events[-1][1]
+            assert "trace" in fin and len(fin["trace"]) >= 1
+            assert "confidence_report" in fin
+            assert "abstention_reason" in fin
+            assert "escalations" in fin
+
+        # Attached chart without image_b64 -> missing_input (12U)
+        r_chart = await client.post(
+            "/api/query",
+            json={"query": "Summarize the attached chart.", "mode": "adaptive"},
+        )
+        assert r_chart.status_code == 400
+        assert r_chart.json()["code"] == "missing_input"

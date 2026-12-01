@@ -151,6 +151,15 @@ async def execute_dag(
                     "status": res.status,
                     "cost_units": res.cost_units,
                     "latency_ms": res.original_inference_latency_ms,
+                    "original_inference_latency_ms": res.original_inference_latency_ms,
+                    "node_wall_clock_ms": res.node_wall_clock_ms,
+                    "provider": res.provider,
+                    "resolved_model_id": res.resolved_model_id,
+                    "resolved_model_family": res.resolved_model_family,
+                    "tokens_in": res.tokens_in,
+                    "tokens_out": res.tokens_out,
+                    "cache_hit": res.cache_hit,
+                    "billing": res.billing,
                 },
             )
             return res
@@ -174,18 +183,19 @@ async def execute_dag(
             return failed
         except Exception as exc:
             await budget_tracker.reconcile_cost(reserved_cu, 0.0)
+            err_msg = str(exc) or type(exc).__name__
             failed = NodeResult(
                 node_id=node.id,
                 type=node.type,
                 component=node.component,
                 status="failed",
                 node_wall_clock_ms=round((time.perf_counter() - t0) * 1000.0, 3),
-                error=str(exc),
+                error=err_msg,
             )
             await _emit(
                 event_queue,
                 "node_finished",
-                {"node_id": node.id, "status": "failed", "error": str(exc)},
+                {"node_id": node.id, "status": "failed", "error": err_msg},
             )
             return failed
 

@@ -5,11 +5,17 @@ Hand-written if/else rules: no learning, no confidence checks, no escalation.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 import uuid
+from typing import Any
 
-from neuroroute.baselines.fixed import _infer_provider_mode, check_modality_inputs
+from neuroroute.baselines.fixed import (
+    _infer_provider_mode,
+    check_modality_inputs,
+    emit_response_sse,
+)
 from neuroroute.components.calculator import calculate
 from neuroroute.components.generate import run_generate
 from neuroroute.components.retriever import HybridRetriever, is_restricted_domain_query
@@ -48,6 +54,7 @@ async def run_static_rules(
     strict_live: bool = False,
     allow_mock_fallback: bool = True,
     scenario_context: MockScenarioContext | None = None,
+    event_queue: asyncio.Queue[dict[str, Any]] | None = None,
 ) -> QueryResponse:
     """Execute the B5 static-rules baseline."""
     if not req.query or not req.query.strip():
@@ -249,4 +256,5 @@ async def run_static_rules(
     )
     if store is not None:
         store.save_run(req.query, resp)
+    await emit_response_sse(event_queue, resp)
     return resp

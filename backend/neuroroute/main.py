@@ -104,8 +104,12 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 req, cfg, registry, retriever, store=store, event_queue=event_queue
             )
         if req.mode == "static_rules":
-            return await run_static_rules(req, cfg, registry, retriever, store=store)
-        return await run_fixed_pipeline(req, cfg, registry, retriever, store=store)
+            return await run_static_rules(
+                req, cfg, registry, retriever, store=store, event_queue=event_queue
+            )
+        return await run_fixed_pipeline(
+            req, cfg, registry, retriever, store=store, event_queue=event_queue
+        )
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
@@ -196,6 +200,17 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                     retriever,
                     store=store,
                     event_queue=queue,  # type: ignore[arg-type]
+                )
+            except NeuroRouteError as exc:
+                await queue.put(
+                    {"event": "error", "data": {"code": exc.code.value, "message": exc.message}}
+                )
+            except Exception as exc:
+                await queue.put(
+                    {
+                        "event": "error",
+                        "data": {"code": "internal", "message": str(exc) or type(exc).__name__},
+                    }
                 )
             finally:
                 await queue.put(None)

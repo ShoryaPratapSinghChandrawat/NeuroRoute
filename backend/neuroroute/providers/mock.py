@@ -214,9 +214,13 @@ class MockProvider(LLMProvider):
         text = json.dumps(payload)
         tokens_out = max(12, len(text.split()) * 2)
         family = (
-            ctx.force_verifier_family
-            if (ctx is not None and ctx.force_verifier_family)
-            else (req.family or "mock_verifier")
+            "mock_gen"
+            if (ctx is not None and ctx.verifier_unavailable)
+            else (
+                ctx.force_verifier_family
+                if (ctx is not None and ctx.force_verifier_family)
+                else (req.family or "mock_verifier")
+            )
         )
         model_id = req.model_id or "mock-verifier-v1"
 

@@ -119,9 +119,12 @@ async def run_with_escalation(
         }
 
         last_gen: NodeResult | None = shared.get("last_gen")
+        gen_failed = last_gen is None or last_gen.status != "done"
         gen_out = last_gen.output if (last_gen and isinstance(last_gen.output, dict)) else {}
         answer = str(gen_out.get("answer", ""))
         self_rep = gen_out.get("self_report")
+        if not answer.strip():
+            gen_failed = True
 
         last_ver: NodeResult | None = shared.get("last_ver")
         ver_out = last_ver.output if (last_ver and isinstance(last_ver.output, dict)) else {}
@@ -151,6 +154,17 @@ async def run_with_escalation(
             verifier_resolved_family=last_ver.resolved_model_family if last_ver else None,
             config=config,
         )
+        if gen_failed:
+            err_detail = (
+                last_gen.error if (last_gen is not None and last_gen.error) else "empty output"
+            )
+            report = report.model_copy(
+                update={
+                    "estimated_correctness_score": 0.0,
+                    "decision": "abstain" if est.risk == "high" else "escalate",
+                    "reason": f"Generation attempt failed ({err_detail}); cannot accept.",
+                }
+            )
         score = report.estimated_correctness_score
         score_history.append(score)
 
@@ -167,13 +181,13 @@ async def run_with_escalation(
             },
         )
 
-        if score >= best_score:
+        if not gen_failed and score >= best_score:
             best_score = score
             best_answer = answer
             best_report = report
 
-        # 1. ACCEPT
-        if report.decision == "accept":
+        # 1. ACCEPT (never accept a failed/empty generation attempt)
+        if not gen_failed and report.decision == "accept":
             return EscalationOutcome(
                 answer=answer,
                 abstained=False,
@@ -236,8 +250,12 @@ async def run_with_escalation(
 
         if stop_reason is not None:
             final_rep = (best_report or report).model_copy()
-            # Apply 5.5 / 12AK tau_abstain rule
-            if est.risk == "high" or best_score < plan.stop_policy.tau_abstain:
+            # Apply 5.5 / 12AK tau_abstain rule (also abstain if no attempt succeeded)
+            if (
+                best_report is None
+                or est.risk == "high"
+                or best_score < plan.stop_policy.tau_abstain
+            ):
                 typed_reason = (
                     "below_tau_accept_high"
                     if est.risk == "high"

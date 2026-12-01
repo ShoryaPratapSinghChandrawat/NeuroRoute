@@ -388,6 +388,7 @@ class MockScenarioContext(BaseModel):
     force_verifier_score: float | None = Field(default=None, ge=0.0, le=1.0)
     force_verifier_verdict: Literal["supported", "unsupported", "uncertain"] | None = None
     force_verifier_family: str | None = None
+    verifier_unavailable: bool = False
 
 
 SplitName = Literal["train", "val", "test"]

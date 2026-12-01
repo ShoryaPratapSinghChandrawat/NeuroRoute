@@ -492,3 +492,33 @@ async def test_m_tau_abstain_boundary_and_static_compare(env_bundle) -> None:
         )
         assert r_cmp.status_code == 200
         assert "adaptive" in r_cmp.json() and "baseline" in r_cmp.json()
+
+
+@pytest.mark.asyncio
+async def test_low_risk_generation_failure_escalates_and_never_accepts_empty(env_bundle) -> None:
+    cfg, reg, ret = env_bundle
+    # Tier S fails -> must NOT accept empty answer; escalates to M and succeeds
+    r_esc = await run_adaptive(
+        QueryRequest(query="Hi! What is the capital of Japan?", mode="adaptive"),
+        cfg,
+        reg,
+        ret,
+        scenario_context=MockScenarioContext(force_fail_tiers=["S"]),
+        cache_namespace="test_gen_fail_esc",
+    )
+    assert r_esc.abstained is False
+    assert r_esc.answer.strip() != ""
+    assert len(r_esc.escalations) >= 1
+
+    # All tiers fail -> must abstain cleanly, never return abstained=False with empty answer
+    r_all_fail = await run_adaptive(
+        QueryRequest(query="Hi! What is the capital of Japan?", mode="adaptive"),
+        cfg,
+        reg,
+        ret,
+        scenario_context=MockScenarioContext(force_fail_tiers=["S", "M", "L"]),
+        cache_namespace="test_gen_fail_all",
+    )
+    assert r_all_fail.abstained is True
+    assert r_all_fail.low_confidence is True
+    assert r_all_fail.answer.strip() != ""

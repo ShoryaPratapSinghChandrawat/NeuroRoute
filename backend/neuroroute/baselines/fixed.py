@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 import uuid
@@ -30,10 +31,81 @@ from neuroroute.providers.registry import ProviderRegistry
 from neuroroute.storage.db import RunStore
 
 _IMAGE_REF_RE = re.compile(
-    r"\b(this image|attached image|the image|this photo|attached photo"
-    r"|this picture|screenshot|in the image)\b",
+    r"\b(this image|attached image|the image|attached chart|this chart|this photo"
+    r"|attached photo|this picture|screenshot|in the image)\b",
     re.IGNORECASE,
 )
+
+
+async def emit_response_sse(
+    event_queue: asyncio.Queue[dict[str, Any]] | None,
+    resp: QueryResponse,
+) -> None:
+    """Emit SSE events for a non-adaptive pipeline (plan_created -> nodes -> finished)."""
+    if event_queue is None:
+        return
+    await event_queue.put(
+        {
+            "event": "plan_created",
+            "data": {
+                "plan_id": resp.plan.plan_id,
+                "nodes": [n.model_dump() for n in resp.plan.nodes],
+                "escalation_ladder": resp.plan.escalation_ladder,
+            },
+        }
+    )
+    for node in resp.trace:
+        await event_queue.put(
+            {
+                "event": "node_started",
+                "data": {"node_id": node.node_id, "type": node.type, "component": node.component},
+            }
+        )
+        await event_queue.put(
+            {
+                "event": "node_finished",
+                "data": {
+                    "node_id": node.node_id,
+                    "type": node.type,
+                    "component": node.component,
+                    "status": node.status,
+                    "cost_units": node.cost_units,
+                    "latency_ms": node.original_inference_latency_ms,
+                    "original_inference_latency_ms": node.original_inference_latency_ms,
+                    "node_wall_clock_ms": node.node_wall_clock_ms,
+                    "provider": node.provider,
+                    "resolved_model_id": node.resolved_model_id,
+                    "resolved_model_family": node.resolved_model_family,
+                    "tokens_in": node.tokens_in,
+                    "tokens_out": node.tokens_out,
+                    "cache_hit": node.cache_hit,
+                    "billing": node.billing,
+                },
+            }
+        )
+    await event_queue.put(
+        {
+            "event": "finished",
+            "data": {
+                "request_id": resp.request_id,
+                "mode": resp.mode,
+                "provider_mode": resp.provider_mode,
+                "answer": resp.answer,
+                "abstained": resp.abstained,
+                "abstention_reason": resp.abstention_reason,
+                "low_confidence": resp.low_confidence,
+                "estimated_correctness_score": resp.estimated_correctness_score,
+                "confidence_report": resp.confidence_report.model_dump(),
+                "estimate": resp.estimate.model_dump() if resp.estimate else None,
+                "artifact_status": resp.artifact_status.value,
+                "verification_status": resp.verification_status,
+                "evidence_class": resp.evidence_class,
+                "escalations": [e.model_dump() for e in resp.escalations],
+                "trace": [n.model_dump() for n in resp.trace],
+                "totals": resp.totals.model_dump(),
+            },
+        }
+    )
 _AUDIO_REF_RE = re.compile(
     r"\b(this audio|attached audio|the recording|this recording"
     r"|voice memo|audio clip|transcribe this)\b",
@@ -95,6 +167,7 @@ async def run_fixed_pipeline(
     strict_live: bool = False,
     allow_mock_fallback: bool = True,
     scenario_context: MockScenarioContext | None = None,
+    event_queue: asyncio.Queue[dict[str, Any]] | None = None,
 ) -> QueryResponse:
     """Execute one of fixed_small, fixed_medium, fixed_large, or fixed_max."""
     if not req.query or not req.query.strip():
@@ -291,4 +364,5 @@ async def run_fixed_pipeline(
 
     if store is not None:
         store.save_run(req.query, resp)
+    await emit_response_sse(event_queue, resp)
     return resp
