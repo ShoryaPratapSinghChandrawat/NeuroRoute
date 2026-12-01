@@ -82,7 +82,7 @@ async def grade_llm_rubric(
         provider_mode == "live"
         and grader_tier is not None
         and v_tier is not None
-        and grader_tier.model == v_tier.model
+        and grader_tier.model_id == v_tier.model_id
         and grader_tier.provider == v_tier.provider
     ):
         raise ValueError("Grader model must differ from verifier tier V in live mode (Section 8).")

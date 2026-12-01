@@ -1,0 +1,5 @@
+record_id,case_id,route_variant,query,model_answer,gold,auto_outcome,human_outcome,human_notes
+b7a48ed3b7ea79abe4becb7e3bcb66fb,A_001,S,What is the capital of Japan?,[MOCK:S] {'any_of': ['Tokyo']},{'any_of': ['Tokyo']},correct_answer,,
+6f2e9f1331028671966fc84c70be3832,A_002,S,What is the capital city of France?,[MOCK:S] {'any_of': ['Paris']},{'any_of': ['Paris']},correct_answer,,
+df70ed0819fefa9345d695896b64ee05,A_001,M,What is the capital of Japan?,[MOCK:M] {'any_of': ['Tokyo']},{'any_of': ['Tokyo']},correct_answer,,
+5561b21b7b538be3b35ddbea0675062d,A_001,L,What is the capital of Japan?,[MOCK:L] {'any_of': ['Tokyo']},{'any_of': ['Tokyo']},correct_answer,,
