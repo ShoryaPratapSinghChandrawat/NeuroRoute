@@ -174,7 +174,7 @@ async def test_1b_billable_fallback_blocked_and_parallel_ledger_atomic(tmp_path:
     from datetime import UTC, datetime, timedelta
 
     from neuroroute.core.schemas import NeuroRouteError
-    from neuroroute.providers.base import PaidSpendGuard, PricingVerificationEvidence
+    from neuroroute.providers.base import PaidSpendGuard
 
     guard = PaidSpendGuard(allow_paid_providers=False, max_actual_cost_usd=0.0)
 
@@ -189,30 +189,43 @@ async def test_1b_billable_fallback_blocked_and_parallel_ledger_atomic(tmp_path:
         )
 
     # Parallel reservation race test with allow_paid_providers=True and cap=0.50 USD
+    from neuroroute.providers.base import issue_signed_pricing_attestation
+
+    p_secret = b"test-1b-pricing-secret"
     guard_paid = PaidSpendGuard(
         allow_paid_providers=True,
         max_actual_cost_usd=0.50,
         spend_ledger_path=tmp_path / "paid_1b.db",
+        pricing_trust_roots={"test-p": p_secret},
     )
     now = datetime.now(UTC)
-    guard_paid.record_pricing_verification(
-        PricingVerificationEvidence(
+    guard_paid.record_pricing_attestation(
+        issue_signed_pricing_attestation(
+            attestation_id="att-1b",
+            key_id="test-p",
+            secret_key=p_secret,
             provider="groq",
             model_id="m-paid",
             usd_per_1k_in=0.01,
             usd_per_1k_out=0.02,
             max_input_tokens=4096,
-            source="groq_pricing_api",
+            source_artifact_id="synthetic-1b",
+            source_digest_sha256="a" * 64,
             verified_at=now,
             effective_date=now,
             expires_at=now + timedelta(hours=1),
-        )
+        ),
+        now=now,
     )
 
     async def try_reserve(_: int) -> bool:
         try:
             res = await guard_paid.check_and_reserve(
-                provider="groq", model_id="m-paid", billing="paid", estimated_cost_usd=0.10
+                provider="groq",
+                model_id="m-paid",
+                billing="paid",
+                estimated_cost_usd=0.10,
+                token_bound_kind="exact_provider_count",
             )
             assert res.reservation_id.startswith("res_")
             return True

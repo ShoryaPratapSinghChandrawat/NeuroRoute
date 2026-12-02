@@ -97,11 +97,13 @@ async def test_health_models_verifier_eligibility_distinguishes_checks(
     from neuroroute.providers.base import (
         BillingVerificationEvidence,
         GenerationCapabilityEvidence,
+        issue_signed_capability_attestation,
     )
     from neuroroute.providers.cache import ResponseCache
 
     monkeypatch.setenv("GROQ_API_KEY", "dummy-groq")
     monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini")
+    cap_secret = b"synthetic-health-cap-secret"
 
     # 1. Mock mode exposes simulated_verifier_available separately & keeps live False
     cfg_mock = load_config()
@@ -117,7 +119,11 @@ async def test_health_models_verifier_eligibility_distinguishes_checks(
     # 2. Live/auto mode with query_live=False has no probe -> unavailable
     cfg = load_config()
     cfg.provider_mode = "auto"
-    reg = ProviderRegistry(cfg, cache=ResponseCache(tmp_path / "l1.db", enabled=False))
+    reg = ProviderRegistry(
+        cfg,
+        cache=ResponseCache(tmp_path / "l1.db", enabled=False),
+        capability_trust_roots={"test-cap-k1": cap_secret},
+    )
     info_unverified = await reg.health_models(query_live=False)
     vs_u = info_unverified["verifier_status"]
     assert vs_u["configured"] is True
@@ -183,42 +189,54 @@ async def test_health_models_verifier_eligibility_distinguishes_checks(
     assert info_list_only["verifier_status"]["operational_available"] is False
     assert info_list_only["independent_verifier_available"] is False
 
-    # list_models cannot masquerade as generation capability source
-    with pytest.raises(ValueError, match="Untrusted generation capability source"):
+    # Unsigned GenerationCapabilityEvidence (including allowlisted source) MUST be rejected
+    with pytest.raises(ValueError, match="Unsigned GenerationCapabilityEvidence"):
         reg.record_generation_capability(
             GenerationCapabilityEvidence(
                 provider=cfg.models.tiers["L"].provider,
                 model_id=l_id,
                 capable=True,
                 status="verified",
-                source="list_models",
+                source="safe_generation_probe",
                 verified_at=t0,
                 expires_at=t0 + timedelta(hours=1),
             )
         )
 
-    # 4b. Add fresh safe GenerationCapabilityEvidence for L and V -> becomes operational
-    reg.record_generation_capability(
-        GenerationCapabilityEvidence(
+    # 4b. Add fresh signed capability attestations for L and V -> becomes operational
+    reg.record_generation_capability_attestation(
+        issue_signed_capability_attestation(
+            attestation_id="cap-l-1",
+            key_id="test-cap-k1",
+            secret_key=cap_secret,
             provider=cfg.models.tiers["L"].provider,
             model_id=l_id,
             capable=True,
             status="verified",
-            source="safe_generation_probe",
+            probe_mode="bounded_generation_probe",
+            probe_request_digest_sha256="1" * 64,
+            probe_response_digest_sha256="2" * 64,
             verified_at=t0,
             expires_at=t0 + timedelta(minutes=2),
-        )
+        ),
+        now=t0,
     )
-    reg.record_generation_capability(
-        GenerationCapabilityEvidence(
+    reg.record_generation_capability_attestation(
+        issue_signed_capability_attestation(
+            attestation_id="cap-v-1",
+            key_id="test-cap-k1",
+            secret_key=cap_secret,
             provider=cfg.models.tiers["V"].provider,
             model_id=v_id,
             capable=True,
             status="verified",
-            source="safe_generation_probe",
+            probe_mode="bounded_generation_probe",
+            probe_request_digest_sha256="3" * 64,
+            probe_response_digest_sha256="4" * 64,
             verified_at=t0,
             expires_at=t0 + timedelta(minutes=2),
-        )
+        ),
+        now=t0,
     )
     info_ok = await reg.health_models(query_live=True, probe_ttl_s=60.0, now=t0)
     assert info_ok["verifier_status"]["billing_eligibility_independently_verified"] is True
@@ -264,16 +282,22 @@ async def test_health_models_verifier_eligibility_distinguishes_checks(
             expires_at=t0 + timedelta(hours=1),
         )
     )
-    reg.record_generation_capability(
-        GenerationCapabilityEvidence(
+    reg.record_generation_capability_attestation(
+        issue_signed_capability_attestation(
+            attestation_id="cap-v-fake-fam",
+            key_id="test-cap-k1",
+            secret_key=cap_secret,
             provider=cfg.models.tiers["V"].provider,
             model_id=cfg.models.tiers["V"].model_id,
             capable=True,
             status="verified",
-            source="safe_generation_probe",
+            probe_mode="bounded_generation_probe",
+            probe_request_digest_sha256="5" * 64,
+            probe_response_digest_sha256="6" * 64,
             verified_at=t0,
-            expires_at=t0 + timedelta(hours=1),
-        )
+            expires_at=t0 + timedelta(minutes=10),
+        ),
+        now=t0,
     )
     info_fake_label = await reg.health_models(query_live=True, now=t0)
     assert info_fake_label["verifier_status"]["generator_verifier_families_independent"] is False
@@ -291,17 +315,23 @@ async def test_health_models_verifier_eligibility_distinguishes_checks(
     cfg.models.tiers["L"].fallback_chain = orig_fb
 
     # 9. Denied / unsupported generation capability flips status & blocks readiness
-    reg.record_generation_capability(
-        GenerationCapabilityEvidence(
+    reg.record_generation_capability_attestation(
+        issue_signed_capability_attestation(
+            attestation_id="cap-v-denied",
+            key_id="test-cap-k1",
+            secret_key=cap_secret,
             provider=cfg.models.tiers["V"].provider,
             model_id=v_id,
             capable=False,
             status="denied_or_unsupported",
-            source="safe_generation_probe",
+            probe_mode="bounded_generation_probe",
+            probe_request_digest_sha256="7" * 64,
+            probe_response_digest_sha256="8" * 64,
             verified_at=t0,
             expires_at=t0 + timedelta(minutes=2),
             reason="quota_or_permission_denied",
-        )
+        ),
+        now=t0,
     )
     info_denied = await reg.health_models(query_live=True, now=t0)
     assert info_denied["verifier_status"]["account_model_list_accessible"] is True

@@ -28,6 +28,9 @@ from neuroroute.providers.base import (
     PricingVerificationEvidence,
     ProviderCallLedger,
     ProviderTransientError,
+    SignedCapabilityAttestation,
+    SignedPricingAttestation,
+    TokenBoundKind,
     compute_max_request_cost_usd,
     estimate_conservative_input_tokens,
 )
@@ -50,6 +53,8 @@ class ProviderRegistry:
         cache: ResponseCache | None = None,
         mock_provider: MockProvider | None = None,
         spend_ledger_path: Path | None = None,
+        pricing_trust_roots: dict[str, bytes | str] | None = None,
+        capability_trust_roots: dict[str, bytes | str] | None = None,
     ) -> None:
         self.config = config
         self.ledger = ledger or ProviderCallLedger()
@@ -61,11 +66,25 @@ class ProviderRegistry:
             resolved_ledger_path = (
                 cfg_lp if cfg_lp.is_absolute() else (config.project_root / cfg_lp)
             )
+        auth_ledger_path: Path | None = None
+        if config.policy.authoritative_spend_ledger_path:
+            alp = Path(config.policy.authoritative_spend_ledger_path)
+            auth_ledger_path = alp if alp.is_absolute() else (config.project_root / alp)
         self.spend_guard = PaidSpendGuard(
             allow_paid_providers=config.policy.allow_paid_providers,
             max_actual_cost_usd=config.policy.max_actual_cost_usd,
             spend_ledger_path=resolved_ledger_path,
+            authoritative_spend_ledger_path=auth_ledger_path,
+            expected_ledger_id=config.policy.expected_ledger_id,
+            execution_topology=config.policy.execution_topology,
+            host_id=config.policy.ledger_host_id,
             shared_ledger_guaranteed=config.policy.shared_ledger_guaranteed,
+            pricing_trust_roots=pricing_trust_roots,
+            capability_trust_roots=capability_trust_roots,
+            pricing_max_age_s=config.policy.pricing_max_age_s,
+            pricing_max_expiry_horizon_s=config.policy.pricing_max_expiry_horizon_s,
+            capability_max_age_s=config.policy.capability_max_age_s,
+            capability_max_expiry_horizon_s=config.policy.capability_max_expiry_horizon_s,
         )
 
         self.providers: dict[str, LLMProvider] = {
@@ -103,41 +122,83 @@ class ProviderRegistry:
         self.spend_guard.record_billing_verification(evidence)
 
     def record_pricing_verification(self, evidence: PricingVerificationEvidence) -> None:
-        """Record independently sourced USD pricing verification for a live paid model."""
+        """Reject unauthenticated PricingVerificationEvidence (signed attestation required)."""
         self.spend_guard.record_pricing_verification(evidence)
 
+    def record_pricing_attestation(self, attestation: SignedPricingAttestation) -> None:
+        """Verify and persist cryptographically signed USD pricing attestation."""
+        self.spend_guard.record_pricing_attestation(attestation)
+
     def record_generation_capability(self, evidence: GenerationCapabilityEvidence) -> None:
-        """Record TTL-bounded operational generation capability evidence for a live model."""
+        """Reject unauthenticated GenerationCapabilityEvidence (signed attestation required)."""
         self.spend_guard.record_generation_capability(evidence)
 
-    def _compute_candidate_est_usd(
-        self, cand: ModelTierConfig, cand_req: GenerationRequest
-    ) -> float:
-        pricing_ev = (
-            self.spend_guard.get_pricing_evidence_model(cand.provider, cand.model_id)
-            if cand.billing == "paid"
-            else None
+    def record_generation_capability_attestation(
+        self, attestation: SignedCapabilityAttestation, *, now: datetime | None = None
+    ) -> None:
+        """Verify and persist cryptographically signed generation capability attestation."""
+        self.spend_guard.record_generation_capability_attestation(attestation, now=now)
+
+    async def _prepare_candidate_dispatch(
+        self, provider: LLMProvider, cand: ModelTierConfig, cand_req: GenerationRequest
+    ) -> tuple[float, TokenBoundKind]:
+        if cand.provider == "mock" or cand.billing == "free":
+            await self.spend_guard.check_policy(
+                cand.provider, cand.model_id, cand.billing, estimated_cost_usd=0.0
+            )
+            return 0.0, "exact_provider_count"
+        await self.spend_guard.check_pre_count_policy(cand.provider, cand.model_id, cand.billing)
+        count_fn = getattr(provider, "count_input_tokens", None)
+        token_bound = await count_fn(cand_req) if callable(count_fn) else None
+        pricing_ev = self.spend_guard.get_pricing_evidence_model(cand.provider, cand.model_id)
+        est_usd = compute_max_request_cost_usd(
+            cand,
+            cand_req,
+            pricing_evidence=pricing_ev,
+            pricing_trust_roots=self.spend_guard._pricing_trust_roots,
+            token_count_result=token_bound,
+            max_age_s=self.spend_guard.pricing_max_age_s,
+            max_expiry_horizon_s=self.spend_guard.pricing_max_expiry_horizon_s,
         )
-        return compute_max_request_cost_usd(cand, cand_req, pricing_evidence=pricing_ev)
+        assert token_bound is not None
+        return est_usd, token_bound.bound_kind
 
     async def _enforce_free_quota(
-        self, cand: ModelTierConfig, cand_req: GenerationRequest
-    ) -> None:
+        self, provider: LLMProvider, cand: ModelTierConfig, cand_req: GenerationRequest
+    ) -> int:
         if cand.provider == "mock" or cand.billing != "free":
-            return
+            return 0
         ver = self.spend_guard.get_billing_verification(cand.provider, cand.model_id)
         tpm_limit = ver.get("free_tpm_limit")
         est_tokens: int | None = None
+        has_unbounded_images = False
         if tpm_limit is not None:
-            est_in = estimate_conservative_input_tokens(
+            est_res = estimate_conservative_input_tokens(
                 cand_req.messages,
                 model_id=cand_req.model_id,
                 provider=cand.provider,
                 tools=cand_req.tools,
                 tool_choice=cand_req.tool_choice,
                 image_b64=cand_req.image_b64,
-            ).tokens
-            est_tokens = est_in + int(cand_req.max_tokens) + int(cand_req.max_reasoning_tokens or 0)
+            )
+            in_tokens = est_res.tokens
+            has_unbounded_images = est_res.image_count > 0
+            count_fn = getattr(provider, "count_input_tokens", None)
+            if callable(count_fn):
+                exact = await count_fn(cand_req)
+                if (
+                    exact is not None
+                    and exact.bound_kind in ("exact_provider_count", "proven_upper_bound")
+                    and exact.request_digest_sha256 == est_res.request_digest_sha256
+                ):
+                    in_tokens = exact.tokens
+                    has_unbounded_images = has_unbounded_images and not exact.image_tokens_bounded
+            eff_r = (
+                cand_req.max_reasoning_tokens
+                if cand_req.max_reasoning_tokens is not None
+                else cand.max_reasoning_tokens
+            )
+            est_tokens = in_tokens + int(cand_req.max_tokens) + max(0, int(eff_r or 0))
         await self.spend_guard.check_and_consume_free_quota(
             cand.provider,
             cand.model_id,
@@ -145,7 +206,9 @@ class ProviderRegistry:
             rpd_limit=ver.get("free_rpd_limit"),
             tpm_limit=tpm_limit,
             estimated_tokens=est_tokens,
+            has_unbounded_images=has_unbounded_images,
         )
+        return int(est_tokens or 0)
 
     def _get_limiter(self, key: str, rpm: int) -> TokenBucketRateLimiter:
         if key not in self._limiters:
@@ -250,7 +313,7 @@ class ProviderRegistry:
                     "max_reasoning_tokens": eff_reasoning,
                 }
             )
-            est_usd = self._compute_candidate_est_usd(cand, cand_req)
+            est_usd, bound_kind = await self._prepare_candidate_dispatch(provider, cand, cand_req)
 
             # Paid-spend guard check before cache lookup (never serves blocked live tiers)
             await self.spend_guard.check_policy(
@@ -258,6 +321,7 @@ class ProviderRegistry:
                 cand.model_id,
                 cand.billing,
                 estimated_cost_usd=est_usd,
+                token_bound_kind=bound_kind,
             )
 
             params: dict[str, Any] = {
@@ -310,12 +374,16 @@ class ProviderRegistry:
                     cand.model_id,
                     cand.billing,
                     estimated_cost_usd=est_usd,
+                    token_bound_kind=bound_kind,
                 )
                 res_id = reservation.reservation_id
                 call_dispatched = False
                 reconciled = False
+                reserved_free_tokens = 0
                 try:
-                    await self._enforce_free_quota(cand, cand_req)
+                    reserved_free_tokens = await self._enforce_free_quota(
+                        provider, cand, cand_req
+                    )
                     await self.ledger.reserve_call(
                         cand.provider, is_retry=is_retry, is_fallback=is_fallback
                     )
@@ -341,6 +409,13 @@ class ProviderRegistry:
                         res = await provider.generate(cand_req)
                     breaker.record_success()
                     await self.ledger.record_tokens(cand.provider, res.tokens_in, res.tokens_out)
+                    if cand.billing == "free" and reserved_free_tokens > 0:
+                        await self.spend_guard.reconcile_free_actual_tokens(
+                            cand.provider,
+                            cand.model_id,
+                            reserved_tokens=reserved_free_tokens,
+                            actual_tokens=int(res.tokens_in) + int(res.tokens_out),
+                        )
                     actual_usd = (
                         res.actual_provider_cost.amount
                         if res.actual_provider_cost is not None
@@ -487,7 +562,7 @@ class ProviderRegistry:
                     "max_reasoning_tokens": eff_reasoning,
                 }
             )
-            est_usd = self._compute_candidate_est_usd(cand, cand_req)
+            est_usd, bound_kind = await self._prepare_candidate_dispatch(provider, cand, cand_req)
             breaker = self._get_breaker(f"{cand.provider}:{cand.model_id}")
             if breaker.is_open():
                 continue
@@ -498,13 +573,14 @@ class ProviderRegistry:
                 cand.model_id,
                 cand.billing,
                 estimated_cost_usd=est_usd,
+                token_bound_kind=bound_kind,
             )
             res_id = reservation.reservation_id
             call_dispatched = False
             reconciled = False
             yielded_any = False
             try:
-                await self._enforce_free_quota(cand, cand_req)
+                await self._enforce_free_quota(provider, cand, cand_req)
                 await self.ledger.reserve_call(
                     cand.provider, is_retry=False, is_fallback=is_fallback
                 )
@@ -708,12 +784,16 @@ class ProviderRegistry:
                     cfg.provider, cfg.model_id, now=cur_now
                 )
                 billing_verified = bool(p_ver_info.get("verified"))
+                try:
+                    self.spend_guard._check_shared_ledger_guaranteed()
+                    ledger_ready = True
+                except NeuroRouteError:
+                    ledger_ready = False
                 billing_policy_eligible = bool(
                     billing_verified
                     and self.config.policy.allow_paid_providers
                     and self.config.policy.max_actual_cost_usd > 0.0
-                    and self.spend_guard.shared_ledger_guaranteed
-                    and self.spend_guard._explicit_ledger_path
+                    and ledger_ready
                 )
             else:
                 billing_verified = False

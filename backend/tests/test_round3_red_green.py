@@ -113,10 +113,32 @@ def _record_valid_pricing_if_supported(
     model_id: str,
     usd_per_1k_reasoning: float | None = None,
 ) -> object | None:
+    issue_fn = getattr(base_mod, "issue_signed_pricing_attestation", None)
+    now = datetime.now(UTC)
+    if callable(issue_fn):
+        att = issue_fn(
+            attestation_id=f"r3_{provider}_{model_id}",
+            key_id="r3-test-p",
+            secret_key=b"r3-test-pricing-secret",
+            provider=provider,
+            model_id=model_id,
+            usd_per_1k_in=0.01,
+            usd_per_1k_out=0.02,
+            usd_per_1k_reasoning=usd_per_1k_reasoning,
+            max_input_tokens=4096,
+            source_artifact_id="r3-fixture",
+            source_digest_sha256="a" * 64,
+            verified_at=now,
+            effective_date=now,
+            expires_at=now + timedelta(hours=2),
+        )
+        rec_att = getattr(target, "record_pricing_attestation", None)
+        if callable(rec_att):
+            rec_att(att)
+        return att
     p_cls = getattr(base_mod, "PricingVerificationEvidence", None)
     if p_cls is None:
         return None
-    now = datetime.now(UTC)
     ev = p_cls(
         provider=provider,
         model_id=model_id,
@@ -322,10 +344,20 @@ async def test_r3_f4_free_tpm_limit_enforced_live_and_stream(
 async def test_r3_f4_equal_value_reservations_reconciled_strictly_by_id(tmp_path: Path) -> None:
     """6. Equal-USD reservations must be tracked and settled strictly by exact reservation_id."""
     db = tmp_path / "id.db"
-    guard = PaidSpendGuard(allow_paid_providers=True, max_actual_cost_usd=1.0, spend_ledger_path=db)
+    guard = PaidSpendGuard(
+        allow_paid_providers=True,
+        max_actual_cost_usd=1.0,
+        spend_ledger_path=db,
+        pricing_trust_roots={"r3-test-p": b"r3-test-pricing-secret"},
+    )
     _record_valid_pricing_if_supported(guard, provider="openrouter", model_id="m")
-    r1 = await guard.check_and_reserve("openrouter", "m", "paid", 0.015)
-    r2 = await guard.check_and_reserve("openrouter", "m", "paid", 0.015)
+    res_kwargs = (
+        {"token_bound_kind": "exact_provider_count"}
+        if hasattr(base_mod, "TokenBoundResult")
+        else {}
+    )
+    r1 = await guard.check_and_reserve("openrouter", "m", "paid", 0.015, **res_kwargs)
+    r2 = await guard.check_and_reserve("openrouter", "m", "paid", 0.015, **res_kwargs)
     # Must return distinct reservation identities (not plain float amounts)
     id1 = getattr(r1, "reservation_id", None)
     id2 = getattr(r2, "reservation_id", None)
@@ -348,10 +380,20 @@ async def test_r3_f4_equal_value_reservations_reconciled_strictly_by_id(tmp_path
 async def test_r3_f4_crash_recovery_distinguishes_dispatched_from_reserved(tmp_path: Path) -> None:
     """7. Never-dispatched released cleanly; dispatched crash preserves reserved exposure."""
     db = tmp_path / "crash.db"
-    guard = PaidSpendGuard(allow_paid_providers=True, max_actual_cost_usd=1.0, spend_ledger_path=db)
+    guard = PaidSpendGuard(
+        allow_paid_providers=True,
+        max_actual_cost_usd=1.0,
+        spend_ledger_path=db,
+        pricing_trust_roots={"r3-test-p": b"r3-test-pricing-secret"},
+    )
     _record_valid_pricing_if_supported(guard, provider="openrouter", model_id="m")
-    r_undisp = await guard.check_and_reserve("openrouter", "m", "paid", 0.02)
-    r_disp = await guard.check_and_reserve("openrouter", "m", "paid", 0.03)
+    res_kwargs = (
+        {"token_bound_kind": "exact_provider_count"}
+        if hasattr(base_mod, "TokenBoundResult")
+        else {}
+    )
+    r_undisp = await guard.check_and_reserve("openrouter", "m", "paid", 0.02, **res_kwargs)
+    r_disp = await guard.check_and_reserve("openrouter", "m", "paid", 0.03, **res_kwargs)
     mark_fn = getattr(guard, "mark_dispatched", None)
     recover_fn = getattr(guard, "recover_never_dispatched_reservations", None)
     assert callable(mark_fn) and callable(recover_fn)
@@ -365,7 +407,11 @@ async def test_r3_f4_crash_recovery_distinguishes_dispatched_from_reserved(tmp_p
 @pytest.mark.asyncio
 async def test_r3_f4_no_silent_temp_fallback_for_paid_guard() -> None:
     """8. Paid execution without explicit persistent shared ledger path must fail closed."""
-    guard = PaidSpendGuard(allow_paid_providers=True, max_actual_cost_usd=1.0)
+    guard = PaidSpendGuard(
+        allow_paid_providers=True,
+        max_actual_cost_usd=1.0,
+        pricing_trust_roots={"r3-test-p": b"r3-test-pricing-secret"},
+    )
     _record_valid_pricing_if_supported(guard, provider="openrouter", model_id="m")
     with pytest.raises(NeuroRouteError) as exc:
         await guard.check_and_reserve("openrouter", "m", "paid", 0.01)

@@ -18,6 +18,8 @@ from neuroroute.providers.base import (
     GenerationResult,
     LLMProvider,
     ProviderTransientError,
+    TokenBoundResult,
+    compute_request_digest,
 )
 
 
@@ -200,6 +202,50 @@ class GeminiProvider(LLMProvider):
         if system_parts:
             payload["systemInstruction"] = {"parts": [{"text": "\n".join(system_parts)}]}
         return payload
+
+    async def count_input_tokens(self, req: GenerationRequest) -> TokenBoundResult | None:
+        """Query Gemini :countTokens endpoint for an exact preflight input token count."""
+        if not self.is_configured or not req.model_id.strip():
+            return None
+        try:
+            full_payload = self._build_payload(req)
+        except Exception:
+            return None
+        count_payload: dict[str, Any] = {"contents": full_payload["contents"]}
+        if "systemInstruction" in full_payload:
+            count_payload["systemInstruction"] = full_payload["systemInstruction"]
+        url = f"{self.base_url}/models/{req.model_id}:countTokens"
+        try:
+            async with self._client() as client:
+                resp = await client.post(
+                    url, headers=self._headers(json_body=True), json=count_payload
+                )
+            self._raise_for_status(resp)
+            data = resp.json()
+            total_tokens = int(data["totalTokens"])
+        except Exception:
+            return None
+        if total_tokens <= 0:
+            return None
+        img_cnt = 1 if req.image_b64 is not None else 0
+        return TokenBoundResult(
+            tokens=total_tokens,
+            bound_kind="exact_provider_count",
+            provider="gemini",
+            model_id=req.model_id,
+            request_digest_sha256=compute_request_digest(
+                "gemini",
+                req.model_id,
+                req.messages,
+                tools=req.tools,
+                tool_choice=req.tool_choice,
+                image_b64=req.image_b64,
+            ),
+            image_count=img_cnt,
+            image_tokens_bounded=True,
+            estimation_mode="gemini_count_tokens_api",
+            reason="authoritative Gemini :countTokens endpoint",
+        )
 
     def _parse_response(
         self, req: GenerationRequest, data: dict[str, Any], elapsed_ms: float

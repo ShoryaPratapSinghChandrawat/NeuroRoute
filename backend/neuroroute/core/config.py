@@ -16,6 +16,7 @@ from neuroroute.core.schemas import (
     ArtifactStatus,
     BillingStatus,
     BudgetSpec,
+    ExecutionTopology,
 )
 
 
@@ -124,9 +125,17 @@ class PolicyConfig(BaseModel):
     budget: BudgetSpec = Field(default_factory=BudgetSpec)
     allow_paid_providers: bool = False
     max_actual_cost_usd: float = 0.0
+    execution_topology: ExecutionTopology = "single_process"
     shared_ledger_guaranteed: bool = True
     shared_spend_ledger_path: str | None = None
+    authoritative_spend_ledger_path: str | None = None
+    expected_ledger_id: str | None = None
+    ledger_host_id: str | None = None
     billing_verification_ttl_s: int = 3600
+    pricing_max_age_s: int = 86400
+    pricing_max_expiry_horizon_s: int = 86400
+    capability_max_age_s: int = 3600
+    capability_max_expiry_horizon_s: int = 3600
     input_limits: InputLimitsConfig = Field(default_factory=InputLimitsConfig)
     features: FeaturesConfig = Field(default_factory=FeaturesConfig)
     fixed_costs: FixedCostsConfig = Field(default_factory=FixedCostsConfig)
@@ -243,6 +252,25 @@ def load_config(
     env_ledger = os.getenv("NEUROROUTE_SHARED_SPEND_LEDGER")
     if env_ledger is not None and env_ledger.strip() != "":
         policy.shared_spend_ledger_path = env_ledger.strip()
+
+    env_auth_ledger = os.getenv("NEUROROUTE_AUTHORITATIVE_SPEND_LEDGER")
+    if env_auth_ledger is not None and env_auth_ledger.strip() != "":
+        policy.authoritative_spend_ledger_path = env_auth_ledger.strip()
+
+    env_exp_ledger_id = os.getenv("NEUROROUTE_EXPECTED_LEDGER_ID")
+    if env_exp_ledger_id is not None and env_exp_ledger_id.strip() != "":
+        policy.expected_ledger_id = env_exp_ledger_id.strip()
+
+    env_host_id = os.getenv("NEUROROUTE_HOST_ID")
+    if env_host_id is not None and env_host_id.strip() != "":
+        policy.ledger_host_id = env_host_id.strip()
+
+    env_topo = os.getenv("NEUROROUTE_EXECUTION_TOPOLOGY")
+    if env_topo is not None and env_topo.strip() != "":
+        topo_norm = env_topo.strip().lower()
+        if topo_norm not in ("single_process", "multi_process_single_host", "multi_host"):
+            raise ValueError(f"Unsupported NEUROROUTE_EXECUTION_TOPOLOGY: {env_topo!r}")
+        policy.execution_topology = topo_norm  # type: ignore[assignment]
 
     provider_mode = os.getenv("NEUROROUTE_PROVIDER_MODE", "mock").strip().lower()
     if provider_mode not in ("auto", "mock"):

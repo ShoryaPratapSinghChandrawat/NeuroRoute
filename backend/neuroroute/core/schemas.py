@@ -62,6 +62,7 @@ class ArtifactStatus(str, Enum):
 
 
 BillingStatus = Literal["free", "paid", "unknown"]
+ExecutionTopology = Literal["single_process", "multi_process_single_host", "multi_host"]
 ProviderMode = Literal["live", "mock", "mixed"]
 RiskLevel = Literal["low", "medium", "high"]
 TierName = Literal["S", "M", "L"]

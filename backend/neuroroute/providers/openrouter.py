@@ -18,6 +18,7 @@ from neuroroute.providers.base import (
     LLMProvider,
     PaidSpendGuard,
     ProviderTransientError,
+    TokenBoundKind,
     compute_max_request_cost_usd,
     estimate_conservative_input_tokens,
 )
@@ -361,13 +362,25 @@ class OpenRouterProvider(LLMProvider):
     ) -> AsyncIterator[str]:
         """Guarded streaming entry point (blocks paid/unknown without policy & bounds)."""
         est_usd: float | None
+        bound_kind: TokenBoundKind = "conservative_estimate"
         if req.billing == "free":
             est_usd = 0.0
-        elif tier_config is not None:
+            bound_kind = "exact_provider_count"
+        elif req.billing == "paid" and tier_config is not None:
+            await self._spend_guard.check_pre_count_policy("openrouter", req.model_id, req.billing)
+            token_bound = await self.count_input_tokens(req)
             pricing_ev = self._spend_guard.get_pricing_evidence_model("openrouter", req.model_id)
             est_usd = compute_max_request_cost_usd(
-                tier_config, req, pricing_evidence=pricing_ev
+                tier_config,
+                req,
+                pricing_evidence=pricing_ev,
+                pricing_trust_roots=self._spend_guard._pricing_trust_roots,
+                token_count_result=token_bound,
+                max_age_s=self._spend_guard.pricing_max_age_s,
+                max_expiry_horizon_s=self._spend_guard.pricing_max_expiry_horizon_s,
             )
+            assert token_bound is not None
+            bound_kind = token_bound.bound_kind
         else:
             est_usd = None
 
@@ -376,6 +389,7 @@ class OpenRouterProvider(LLMProvider):
             req.model_id,
             req.billing,
             estimated_cost_usd=est_usd,
+            token_bound_kind=bound_kind,
         )
         call_dispatched = False
         reconciled = False
@@ -384,16 +398,25 @@ class OpenRouterProvider(LLMProvider):
                 ver = self._spend_guard.get_billing_verification("openrouter", req.model_id)
                 tpm_limit = ver.get("free_tpm_limit")
                 est_tokens: int | None = None
+                has_unbounded_images = False
                 if tpm_limit is not None:
-                    est_in = estimate_conservative_input_tokens(
+                    est_res = estimate_conservative_input_tokens(
                         req.messages,
                         model_id=req.model_id,
                         provider="openrouter",
                         tools=req.tools,
                         tool_choice=req.tool_choice,
                         image_b64=req.image_b64,
-                    ).tokens
-                    est_tokens = est_in + int(req.max_tokens) + int(req.max_reasoning_tokens or 0)
+                    )
+                    has_unbounded_images = est_res.image_count > 0
+                    eff_r = (
+                        req.max_reasoning_tokens
+                        if req.max_reasoning_tokens is not None
+                        else (tier_config.max_reasoning_tokens if tier_config else 0)
+                    )
+                    est_tokens = (
+                        est_res.tokens + int(req.max_tokens) + max(0, int(eff_r or 0))
+                    )
                 await self._spend_guard.check_and_consume_free_quota(
                     "openrouter",
                     req.model_id,
@@ -401,6 +424,7 @@ class OpenRouterProvider(LLMProvider):
                     rpd_limit=ver.get("free_rpd_limit"),
                     tpm_limit=tpm_limit,
                     estimated_tokens=est_tokens,
+                    has_unbounded_images=has_unbounded_images,
                 )
             await self._spend_guard.mark_dispatched(reservation.reservation_id)
             call_dispatched = True

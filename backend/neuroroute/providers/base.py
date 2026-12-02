@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import math
 import os
+import re
+import socket
 import sqlite3
 import tempfile
 import uuid
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -21,6 +25,7 @@ from neuroroute.core.schemas import (
     ActualProviderCost,
     BillingStatus,
     ErrorCode,
+    ExecutionTopology,
     MockScenarioContext,
     NeuroRouteError,
     ProviderUsage,
@@ -59,11 +64,18 @@ TRUSTED_CAPABILITY_SOURCES = frozenset(
         "provider_invoke_receipt",
     }
 )
-_CONSERVATIVE_IMAGE_TOKENS = 765
+MAX_PRICING_AGE_S = 86400
+MAX_PRICING_EXPIRY_HORIZON_S = 86400
+MAX_CAPABILITY_AGE_S = 3600
+MAX_CAPABILITY_EXPIRY_HORIZON_S = 3600
+_PRICING_SIGN_DOMAIN = "neuroroute:pricing:v1:"
+_CAPABILITY_SIGN_DOMAIN = "neuroroute:capability:v1:"
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _OPENAI_ALLOWED_ROLES = frozenset({"system", "user", "assistant", "tool", "developer"})
 _OPENAI_ALLOWED_MSG_KEYS = frozenset({"role", "content", "name", "tool_call_id", "tool_calls"})
 _GEMINI_ALLOWED_ROLES = frozenset({"system", "user", "assistant"})
 _GEMINI_ALLOWED_MSG_KEYS = frozenset({"role", "content"})
+TokenBoundKind = Literal["exact_provider_count", "proven_upper_bound", "conservative_estimate"]
 
 
 class ProviderTransientError(Exception):
@@ -124,7 +136,7 @@ class BillingVerificationEvidence(BaseModel):
 
 
 class GenerationCapabilityEvidence(BaseModel):
-    """TTL-bounded operational generation capability evidence (separate from model listing)."""
+    """Legacy unsigned capability model (rejected by Round 4 verifier)."""
 
     provider: str
     model_id: str
@@ -137,7 +149,7 @@ class GenerationCapabilityEvidence(BaseModel):
 
 
 class PricingVerificationEvidence(BaseModel):
-    """Independently verified USD pricing & token limits for a specific live model."""
+    """Legacy unsigned pricing model (rejected by Round 4 verifier)."""
 
     provider: str
     model_id: str
@@ -155,17 +167,69 @@ class PricingVerificationEvidence(BaseModel):
     expires_at: datetime
 
 
-class InputTokenEstimate(BaseModel):
-    """Provider-specific conservative input token bound (conservative estimate, not proof)."""
+class SignedPricingAttestation(BaseModel):
+    """Cryptographically signed pricing attestation bound to provider, model, and artifacts."""
+
+    schema_version: Literal["1.0"] = "1.0"
+    attestation_id: str
+    key_id: str
+    provider: str
+    model_id: str
+    usd_per_1k_in: float
+    usd_per_1k_out: float
+    usd_per_1k_reasoning: float | None = None
+    usd_per_image: float | None = None
+    currency: str = "USD"
+    pricing_units: str = "per_1k_tokens"
+    max_input_tokens: int
+    max_output_tokens: int | None = None
+    source_artifact_id: str
+    source_digest_sha256: str
+    origin: str
+    verified_at: datetime
+    effective_date: datetime
+    expires_at: datetime
+    signature_alg: Literal["hmac-sha256"] = "hmac-sha256"
+    signature_hex: str
+
+
+class SignedCapabilityAttestation(BaseModel):
+    """Cryptographically signed generation-capability attestation bound to a probe execution."""
+
+    schema_version: Literal["1.0"] = "1.0"
+    attestation_id: str
+    key_id: str
+    provider: str
+    model_id: str
+    capable: bool
+    status: Literal["verified", "denied_or_unsupported"] = "verified"
+    probe_mode: Literal["bounded_generation_probe", "invoke_receipt"]
+    probe_request_digest_sha256: str
+    probe_response_digest_sha256: str
+    origin: str
+    verified_at: datetime
+    expires_at: datetime
+    reason: str = "ok"
+    signature_alg: Literal["hmac-sha256"] = "hmac-sha256"
+    signature_hex: str
+
+
+class TokenBoundResult(BaseModel):
+    """Input token bound distinguishing estimates from proven/provider-exact counts."""
 
     tokens: int
+    bound_kind: TokenBoundKind
     provider: str
-    estimation_mode: Literal["conservative_byte_framing_estimate"] = (
-        "conservative_byte_framing_estimate"
-    )
+    model_id: str = ""
+    request_digest_sha256: str = ""
     image_count: int = 0
-    image_token_allowance: int = 0
+    image_tokens_bounded: bool = False
     tool_schema_tokens: int = 0
+    estimation_mode: str = "conservative_estimate"
+    reason: str = ""
+
+
+InputTokenEstimate = TokenBoundResult
 
 
 class SpendReservation(BaseModel):
@@ -195,9 +259,99 @@ class LLMProvider(ABC):
         """Return model IDs accessible to this provider's credentials."""
         return []
 
+    async def count_input_tokens(self, req: GenerationRequest) -> TokenBoundResult | None:
+        """Return exact preflight input token count when authoritatively supported, else None."""
+        _ = req
+        return None
+
 
 def _block_unbounded(msg: str) -> NeuroRouteError:
     return NeuroRouteError(ErrorCode.PAID_PROVIDER_BLOCKED, msg, status_code=403)
+
+
+def _normalize_dt(dt: datetime) -> datetime:
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def _canonical_json(obj: dict[str, Any]) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _sign_payload(domain: str, payload: dict[str, Any], secret: bytes) -> str:
+    msg = (domain + _canonical_json(payload)).encode("utf-8")
+    return hmac.new(secret, msg, hashlib.sha256).hexdigest()
+
+
+def _verify_signature(
+    domain: str,
+    payload: dict[str, Any],
+    signature_hex: str,
+    key_id: str,
+    trust_roots: dict[str, bytes],
+) -> None:
+    if not trust_roots:
+        raise ValueError("No attestation trust roots configured; cannot authenticate evidence.")
+    if not key_id or key_id not in trust_roots:
+        raise ValueError(f"Untrusted attestation key_id: {key_id!r}.")
+    secret = trust_roots[key_id]
+    if not isinstance(secret, bytes) or not secret:
+        raise ValueError(f"Invalid trust-root secret for key_id={key_id!r}.")
+    sig_norm = signature_hex.strip().lower()
+    if not _HEX64_RE.match(sig_norm):
+        raise ValueError("Attestation signature_hex must be 64-char hex HMAC-SHA256.")
+    expected = _sign_payload(domain, payload, secret)
+    if not hmac.compare_digest(expected, sig_norm):
+        raise ValueError("Attestation signature verification failed (invalid or tampered).")
+
+
+def normalize_trust_roots(
+    trust_roots: dict[str, bytes | str] | None = None,
+    *,
+    env_var: str = "",
+) -> dict[str, bytes]:
+    """Build normalized {key_id: bytes} keyring from explicit mapping or env path."""
+    out: dict[str, bytes] = {}
+    if env_var:
+        raw_path = os.getenv(env_var, "").strip()
+        if raw_path:
+            p = Path(raw_path)
+            if p.is_file():
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    for k, v in loaded.items():
+                        if isinstance(k, str) and isinstance(v, str) and k.strip() and v:
+                            out[k.strip()] = v.encode("utf-8")
+    if trust_roots:
+        for k, v in trust_roots.items():
+            if isinstance(k, str) and k.strip():
+                b = v if isinstance(v, bytes) else str(v).encode("utf-8")
+                if b:
+                    out[k.strip()] = b
+    return out
+
+
+def compute_request_digest(
+    provider: str,
+    model_id: str,
+    messages: list[dict[str, Any]],
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: Any = None,
+    image_b64: str | None = None,
+) -> str:
+    """Compute canonical SHA-256 digest binding a token bound to the exact request."""
+    img_digest = (
+        hashlib.sha256(image_b64.encode("utf-8")).hexdigest() if image_b64 is not None else None
+    )
+    payload = {
+        "provider": provider.strip().lower(),
+        "model_id": model_id,
+        "messages": messages,
+        "tools": tools,
+        "tool_choice": tool_choice,
+        "image_sha256": img_digest,
+    }
+    return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
 
 
 def estimate_conservative_input_tokens(
@@ -208,25 +362,26 @@ def estimate_conservative_input_tokens(
     tools: list[dict[str, Any]] | None = None,
     tool_choice: Any = None,
     image_b64: str | None = None,
-) -> InputTokenEstimate:
-    """Compute a provider-specific conservative input token estimate.
+) -> TokenBoundResult:
+    """Validate provider request shape and compute a conservative estimate (NOT a universal proof).
 
-    NOTE: This is an explicit conservative byte-level + framing estimate (NOT a claimed
-    mathematical universal tokenizer proof across undisclosed third-party models). Unrecognized
-    providers or unsupported message/content/tool structures fail closed.
+    Returns `bound_kind='conservative_estimate'`. Paid dispatch rejects conservative estimates
+    unless an exact provider token count (`exact_provider_count`) or proven bound is verified.
+    Multimodal images are NEVER claimed to be bounded by an arbitrary constant allowance.
     """
-    _ = model_id
     prov = provider.strip().lower()
     if prov not in SUPPORTED_UPPER_BOUND_PROVIDERS:
         raise _block_unbounded(
-            f"Unsupported provider '{provider}' for conservative input token estimation."
+            f"Unsupported provider '{provider}' for request validation and token bounding."
         )
     if not isinstance(messages, list) or not messages:
         raise _block_unbounded("Request messages must be a non-empty list.")
 
+    req_digest = compute_request_digest(
+        prov, model_id, messages, tools=tools, tool_choice=tool_choice, image_b64=image_b64
+    )
     total = 32
     image_count = 1 if image_b64 is not None else 0
-    image_tokens = _CONSERVATIVE_IMAGE_TOKENS if image_b64 is not None else 0
     tool_tokens = 0
 
     if prov == "gemini":
@@ -256,13 +411,22 @@ def estimate_conservative_input_tokens(
             total += len(role.encode("utf-8")) + len(content.encode("utf-8")) + 24
         if has_system:
             total += 16
-        total += image_tokens
-        return InputTokenEstimate(
+        reason = (
+            "unbounded multimodal image tokens (no fixed constant allowance)"
+            if image_count > 0
+            else "utf8 byte framing estimate (not a proven universal tokenizer upper bound)"
+        )
+        return TokenBoundResult(
             tokens=total,
+            bound_kind="conservative_estimate",
             provider=prov,
+            model_id=model_id,
+            request_digest_sha256=req_digest,
             image_count=image_count,
-            image_token_allowance=image_tokens,
+            image_tokens_bounded=False,
             tool_schema_tokens=0,
+            estimation_mode="conservative_estimate",
+            reason=reason,
         )
 
     # OpenAI-compatible chat schema (openrouter / groq)
@@ -320,9 +484,11 @@ def estimate_conservative_input_tokens(
                     url_str = img_val.get("url") if isinstance(img_val, dict) else img_val
                     if not isinstance(url_str, str) or not url_str.strip():
                         raise _block_unbounded("Invalid 'image_url' content part.")
+                    if not url_str.strip().lower().startswith("data:"):
+                        raise _block_unbounded(
+                            "External non-data image_url inputs cannot be bounded safely."
+                        )
                     image_count += 1
-                    image_tokens += _CONSERVATIVE_IMAGE_TOKENS
-                    total += _CONSERVATIVE_IMAGE_TOKENS + 16
                 else:
                     raise _block_unbounded(
                         f"Unsupported structured content part type {ptype!r} for '{prov}'."
@@ -358,15 +524,22 @@ def estimate_conservative_input_tokens(
         tool_tokens += tc_tokens
         total += tc_tokens
 
-    if image_b64 is not None:
-        total += _CONSERVATIVE_IMAGE_TOKENS
-
-    return InputTokenEstimate(
+    reason = (
+        "unbounded multimodal image tokens (no fixed constant allowance)"
+        if image_count > 0
+        else "utf8 byte framing estimate (not a proven universal tokenizer upper bound)"
+    )
+    return TokenBoundResult(
         tokens=total,
+        bound_kind="conservative_estimate",
         provider=prov,
+        model_id=model_id,
+        request_digest_sha256=req_digest,
         image_count=image_count,
-        image_token_allowance=image_tokens,
+        image_tokens_bounded=False,
         tool_schema_tokens=tool_tokens,
+        estimation_mode="conservative_estimate",
+        reason=reason,
     )
 
 
@@ -379,7 +552,7 @@ def compute_upper_bound_input_tokens(
     tool_choice: Any = None,
     image_b64: str | None = None,
 ) -> int:
-    """Return conservative input token estimate for a supported provider request."""
+    """Return conservative byte-framing input token estimate (NOT a proven universal bound)."""
     return estimate_conservative_input_tokens(
         messages,
         model_id=model_id,
@@ -390,77 +563,309 @@ def compute_upper_bound_input_tokens(
     ).tokens
 
 
-def _normalize_dt(dt: datetime) -> datetime:
-    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+def _pricing_signing_payload(att_dict: dict[str, Any]) -> dict[str, Any]:
+    fields = {k: v for k, v in att_dict.items() if k != "signature_hex"}
+    return fields
 
 
-def validate_pricing_evidence(
-    evidence: PricingVerificationEvidence,
+def issue_signed_pricing_attestation(
     *,
+    attestation_id: str,
+    key_id: str,
+    secret_key: bytes | str,
+    provider: str,
+    model_id: str,
+    usd_per_1k_in: float,
+    usd_per_1k_out: float,
+    usd_per_1k_reasoning: float | None = None,
+    usd_per_image: float | None = None,
+    max_input_tokens: int,
+    max_output_tokens: int | None = None,
+    source_artifact_id: str,
+    source_digest_sha256: str,
+    origin: str = "signed_pricing_pipeline",
+    verified_at: datetime,
+    effective_date: datetime,
+    expires_at: datetime,
+) -> SignedPricingAttestation:
+    """Issue an HMAC-SHA256 signed pricing attestation (for trusted pipeline / test fixtures)."""
+    v_at = _normalize_dt(verified_at)
+    eff = _normalize_dt(effective_date)
+    exp = _normalize_dt(expires_at)
+    base_data: dict[str, Any] = {
+        "schema_version": "1.0",
+        "attestation_id": attestation_id,
+        "key_id": key_id,
+        "provider": provider,
+        "model_id": model_id,
+        "usd_per_1k_in": float(usd_per_1k_in),
+        "usd_per_1k_out": float(usd_per_1k_out),
+        "usd_per_1k_reasoning": (
+            float(usd_per_1k_reasoning) if usd_per_1k_reasoning is not None else None
+        ),
+        "usd_per_image": float(usd_per_image) if usd_per_image is not None else None,
+        "currency": "USD",
+        "pricing_units": "per_1k_tokens",
+        "max_input_tokens": int(max_input_tokens),
+        "max_output_tokens": int(max_output_tokens) if max_output_tokens is not None else None,
+        "source_artifact_id": source_artifact_id,
+        "source_digest_sha256": source_digest_sha256.lower(),
+        "origin": origin,
+        "verified_at": v_at.isoformat(),
+        "effective_date": eff.isoformat(),
+        "expires_at": exp.isoformat(),
+        "signature_alg": "hmac-sha256",
+    }
+    sec = secret_key if isinstance(secret_key, bytes) else secret_key.encode("utf-8")
+    sig = _sign_payload(_PRICING_SIGN_DOMAIN, base_data, sec)
+    return SignedPricingAttestation.model_validate({**base_data, "signature_hex": sig})
+
+
+def verify_pricing_attestation(
+    attestation: SignedPricingAttestation,
+    *,
+    trust_roots: dict[str, bytes],
     now: datetime | None = None,
-    check_active_window: bool = True,
+    max_age_s: int = MAX_PRICING_AGE_S,
+    max_expiry_horizon_s: int = MAX_PRICING_EXPIRY_HORIZON_S,
 ) -> None:
-    """Validate pricing evidence source, units, currency, numbers, and timestamps."""
-    if not evidence.provider.strip() or not evidence.model_id.strip():
+    """Verify pricing attestation signature, source binding, rates, limits, and temporal bounds."""
+    if not isinstance(attestation, SignedPricingAttestation):
+        raise ValueError("Pricing verification requires a SignedPricingAttestation.")
+    if attestation.schema_version != "1.0":
+        raise ValueError(f"Unsupported pricing schema_version: {attestation.schema_version!r}.")
+    if attestation.signature_alg != "hmac-sha256":
+        raise ValueError(f"Unsupported pricing signature_alg: {attestation.signature_alg!r}.")
+    if not attestation.attestation_id.strip():
+        raise ValueError("Pricing attestation_id must be non-empty.")
+    if not attestation.provider.strip() or not attestation.model_id.strip():
         raise ValueError("Pricing verification requires non-empty provider and model_id.")
-    src = evidence.source.strip().lower()
-    if src not in TRUSTED_PRICING_SOURCES:
-        raise ValueError(f"Untrusted pricing verification source: {evidence.source!r}.")
-    if evidence.currency != "USD":
-        raise ValueError(f"Pricing currency must be 'USD', got {evidence.currency!r}.")
-    if evidence.pricing_units != "per_1k_tokens":
+    if not attestation.source_artifact_id.strip():
+        raise ValueError("Pricing source_artifact_id must be non-empty.")
+    if not _HEX64_RE.match(attestation.source_digest_sha256.strip().lower()):
+        raise ValueError("Pricing source_digest_sha256 must be a valid 64-char SHA-256 hex digest.")
+    if not attestation.origin.strip():
+        raise ValueError("Pricing origin must be non-empty.")
+    if attestation.currency != "USD":
+        raise ValueError(f"Pricing currency must be 'USD', got {attestation.currency!r}.")
+    if attestation.pricing_units != "per_1k_tokens":
         raise ValueError(
-            f"Pricing units must be 'per_1k_tokens', got {evidence.pricing_units!r}."
+            f"Pricing units must be 'per_1k_tokens', got {attestation.pricing_units!r}."
         )
     for fname, val in (
-        ("usd_per_1k_in", evidence.usd_per_1k_in),
-        ("usd_per_1k_out", evidence.usd_per_1k_out),
+        ("usd_per_1k_in", attestation.usd_per_1k_in),
+        ("usd_per_1k_out", attestation.usd_per_1k_out),
     ):
         if not math.isfinite(val) or val < 0.0:
             raise ValueError(f"Invalid {fname}={val!r}.")
-    if evidence.usd_per_1k_reasoning is not None and (
-        not math.isfinite(evidence.usd_per_1k_reasoning) or evidence.usd_per_1k_reasoning < 0.0
+    if attestation.usd_per_1k_reasoning is not None and (
+        not math.isfinite(attestation.usd_per_1k_reasoning)
+        or attestation.usd_per_1k_reasoning < 0.0
     ):
-        raise ValueError(f"Invalid usd_per_1k_reasoning={evidence.usd_per_1k_reasoning!r}.")
-    if evidence.usd_per_image is not None and (
-        not math.isfinite(evidence.usd_per_image) or evidence.usd_per_image < 0.0
+        raise ValueError(f"Invalid usd_per_1k_reasoning={attestation.usd_per_1k_reasoning!r}.")
+    if attestation.usd_per_image is not None and (
+        not math.isfinite(attestation.usd_per_image) or attestation.usd_per_image < 0.0
     ):
-        raise ValueError(f"Invalid usd_per_image={evidence.usd_per_image!r}.")
-    if evidence.max_input_tokens <= 0:
+        raise ValueError(f"Invalid usd_per_image={attestation.usd_per_image!r}.")
+    if attestation.max_input_tokens <= 0:
         raise ValueError("Pricing max_input_tokens must be > 0.")
-    if evidence.max_output_tokens is not None and evidence.max_output_tokens <= 0:
+    if attestation.max_output_tokens is not None and attestation.max_output_tokens <= 0:
         raise ValueError("Pricing max_output_tokens must be > 0 when provided.")
 
-    v_at = _normalize_dt(evidence.verified_at)
-    eff = _normalize_dt(evidence.effective_date)
-    exp = _normalize_dt(evidence.expires_at)
+    v_at = _normalize_dt(attestation.verified_at)
+    eff = _normalize_dt(attestation.effective_date)
+    exp = _normalize_dt(attestation.expires_at)
+    cur_now = _normalize_dt(now or datetime.now(UTC))
+
+    # Reconstruct canonical signed representation (reject tampered timestamps/floats/fields)
+    canonical_payload = _pricing_signing_payload(
+        {
+            "schema_version": attestation.schema_version,
+            "attestation_id": attestation.attestation_id,
+            "key_id": attestation.key_id,
+            "provider": attestation.provider,
+            "model_id": attestation.model_id,
+            "usd_per_1k_in": float(attestation.usd_per_1k_in),
+            "usd_per_1k_out": float(attestation.usd_per_1k_out),
+            "usd_per_1k_reasoning": (
+                float(attestation.usd_per_1k_reasoning)
+                if attestation.usd_per_1k_reasoning is not None
+                else None
+            ),
+            "usd_per_image": (
+                float(attestation.usd_per_image)
+                if attestation.usd_per_image is not None
+                else None
+            ),
+            "currency": attestation.currency,
+            "pricing_units": attestation.pricing_units,
+            "max_input_tokens": int(attestation.max_input_tokens),
+            "max_output_tokens": (
+                int(attestation.max_output_tokens)
+                if attestation.max_output_tokens is not None
+                else None
+            ),
+            "source_artifact_id": attestation.source_artifact_id,
+            "source_digest_sha256": attestation.source_digest_sha256.lower(),
+            "origin": attestation.origin,
+            "verified_at": v_at.isoformat(),
+            "effective_date": eff.isoformat(),
+            "expires_at": exp.isoformat(),
+            "signature_alg": attestation.signature_alg,
+        }
+    )
+    _verify_signature(
+        _PRICING_SIGN_DOMAIN,
+        canonical_payload,
+        attestation.signature_hex,
+        attestation.key_id,
+        trust_roots,
+    )
+
+    if v_at > cur_now:
+        raise ValueError("Pricing verified_at timestamp cannot be in the future.")
+    if eff > cur_now:
+        raise ValueError("Pricing effective_date cannot be in the future.")
     if exp <= v_at or exp <= eff:
         raise ValueError("Pricing expires_at must be after verified_at and effective_date.")
-    if check_active_window:
-        cur_now = _normalize_dt(now or datetime.now(UTC))
-        if eff > cur_now:
-            raise ValueError("Pricing evidence is not yet effective.")
-        if exp <= cur_now:
-            raise ValueError("Pricing evidence has expired.")
+    if (cur_now - v_at) > timedelta(seconds=max(1, int(max_age_s))):
+        raise ValueError("Pricing attestation exceeds maximum approved age.")
+    if (exp - v_at) > timedelta(seconds=max(1, int(max_expiry_horizon_s))):
+        raise ValueError("Pricing attestation expires_at exceeds maximum approved expiry horizon.")
+    if exp <= cur_now:
+        raise ValueError("Pricing attestation has expired.")
+
+
+def issue_signed_capability_attestation(
+    *,
+    attestation_id: str,
+    key_id: str,
+    secret_key: bytes | str,
+    provider: str,
+    model_id: str,
+    capable: bool,
+    status: Literal["verified", "denied_or_unsupported"] = "verified",
+    probe_mode: Literal["bounded_generation_probe", "invoke_receipt"] = "bounded_generation_probe",
+    probe_request_digest_sha256: str,
+    probe_response_digest_sha256: str,
+    origin: str = "controlled_generation_probe_runner",
+    verified_at: datetime,
+    expires_at: datetime,
+    reason: str = "ok",
+) -> SignedCapabilityAttestation:
+    """Issue an HMAC-SHA256 signed generation capability attestation."""
+    v_at = _normalize_dt(verified_at)
+    exp = _normalize_dt(expires_at)
+    base_data: dict[str, Any] = {
+        "schema_version": "1.0",
+        "attestation_id": attestation_id,
+        "key_id": key_id,
+        "provider": provider,
+        "model_id": model_id,
+        "capable": bool(capable),
+        "status": status,
+        "probe_mode": probe_mode,
+        "probe_request_digest_sha256": probe_request_digest_sha256.lower(),
+        "probe_response_digest_sha256": probe_response_digest_sha256.lower(),
+        "origin": origin,
+        "verified_at": v_at.isoformat(),
+        "expires_at": exp.isoformat(),
+        "reason": reason,
+        "signature_alg": "hmac-sha256",
+    }
+    sec = secret_key if isinstance(secret_key, bytes) else secret_key.encode("utf-8")
+    sig = _sign_payload(_CAPABILITY_SIGN_DOMAIN, base_data, sec)
+    return SignedCapabilityAttestation.model_validate({**base_data, "signature_hex": sig})
+
+
+def verify_capability_attestation(
+    attestation: SignedCapabilityAttestation,
+    *,
+    trust_roots: dict[str, bytes],
+    now: datetime | None = None,
+    max_age_s: int = MAX_CAPABILITY_AGE_S,
+    max_expiry_horizon_s: int = MAX_CAPABILITY_EXPIRY_HORIZON_S,
+) -> None:
+    """Verify generation capability attestation signature, provenance, and freshness."""
+    if not isinstance(attestation, SignedCapabilityAttestation):
+        raise ValueError("Capability verification requires SignedCapabilityAttestation.")
+    if attestation.schema_version != "1.0" or attestation.signature_alg != "hmac-sha256":
+        raise ValueError("Unsupported capability attestation version or algorithm.")
+    if not attestation.attestation_id.strip() or not attestation.origin.strip():
+        raise ValueError("Capability attestation missing attestation_id or origin.")
+    if not attestation.provider.strip() or not attestation.model_id.strip():
+        raise ValueError("Capability attestation missing provider or model_id.")
+    if not _HEX64_RE.match(attestation.probe_request_digest_sha256.strip().lower()):
+        raise ValueError("Invalid probe_request_digest_sha256.")
+    if not _HEX64_RE.match(attestation.probe_response_digest_sha256.strip().lower()):
+        raise ValueError("Invalid probe_response_digest_sha256.")
+    if not attestation.capable and attestation.status == "verified":
+        raise ValueError("Cannot attest status='verified' when capable=False.")
+    if attestation.capable and attestation.status == "denied_or_unsupported":
+        raise ValueError("Cannot attest status='denied_or_unsupported' when capable=True.")
+
+    v_at = _normalize_dt(attestation.verified_at)
+    exp = _normalize_dt(attestation.expires_at)
+    cur_now = _normalize_dt(now or datetime.now(UTC))
+
+    canonical_payload = {
+        "schema_version": attestation.schema_version,
+        "attestation_id": attestation.attestation_id,
+        "key_id": attestation.key_id,
+        "provider": attestation.provider,
+        "model_id": attestation.model_id,
+        "capable": bool(attestation.capable),
+        "status": attestation.status,
+        "probe_mode": attestation.probe_mode,
+        "probe_request_digest_sha256": attestation.probe_request_digest_sha256.lower(),
+        "probe_response_digest_sha256": attestation.probe_response_digest_sha256.lower(),
+        "origin": attestation.origin,
+        "verified_at": v_at.isoformat(),
+        "expires_at": exp.isoformat(),
+        "reason": attestation.reason,
+        "signature_alg": attestation.signature_alg,
+    }
+    _verify_signature(
+        _CAPABILITY_SIGN_DOMAIN,
+        canonical_payload,
+        attestation.signature_hex,
+        attestation.key_id,
+        trust_roots,
+    )
+
+    if v_at > cur_now:
+        raise ValueError("Capability verified_at timestamp cannot be in the future.")
+    if exp <= v_at:
+        raise ValueError("Capability expires_at must be after verified_at.")
+    if (cur_now - v_at) > timedelta(seconds=max(1, int(max_age_s))):
+        raise ValueError("Capability attestation exceeds maximum approved age.")
+    if (exp - v_at) > timedelta(seconds=max(1, int(max_expiry_horizon_s))):
+        raise ValueError("Capability attestation expires_at exceeds maximum approved horizon.")
+    if exp <= cur_now:
+        raise ValueError("Capability attestation has expired.")
 
 
 def compute_max_request_cost_usd(
     tier_cfg: ModelTierConfig,
     req: GenerationRequest,
     *,
-    pricing_evidence: PricingVerificationEvidence | None = None,
+    pricing_evidence: SignedPricingAttestation | PricingVerificationEvidence | None = None,
+    pricing_trust_roots: dict[str, bytes] | None = None,
+    token_count_result: TokenBoundResult | None = None,
     now: datetime | None = None,
+    max_age_s: int = MAX_PRICING_AGE_S,
+    max_expiry_horizon_s: int = MAX_PRICING_EXPIRY_HORIZON_S,
 ) -> float:
-    """Compute conservative worst-case USD request cost from verified pricing evidence.
+    """Compute worst-case USD cost using authenticated pricing and a proven/exact token bound.
 
     Fail-closed on:
     - unknown billing
-    - unverified pricing evidence (YAML prices alone NEVER unlock paid dispatch)
-    - mismatched provider/model_id, untrusted source, wrong units/currency, expired pricing
-    - unsupported provider / unrecognized message/content/tool request structure
-    - missing/exceeded max_input_tokens or max_output_tokens
-    - missing explicit usd_per_1k_reasoning when reasoning tokens > 0 (never falls back to output)
-    - missing usd_per_image when request contains image inputs
+    - unsigned PricingVerificationEvidence or missing/invalid SignedPricingAttestation
+    - untrusted/tampered/expired/future/old pricing attestations
+    - missing exact/proven token bound (NEVER accepts unverified estimates for paid dispatch)
+    - unbounded image requests (NEVER accepts fixed arbitrary image token constants)
+    - missing explicit usd_per_1k_reasoning when reasoning tokens > 0
+    - missing usd_per_image when request contains images
     """
     if tier_cfg.provider == "mock" or tier_cfg.billing == "free":
         return 0.0
@@ -473,14 +878,14 @@ def compute_max_request_cost_usd(
 
     if tier_cfg.provider not in SUPPORTED_UPPER_BOUND_PROVIDERS or not tier_cfg.model_id.strip():
         raise _block_unbounded(
-            f"No conservative upper-bound cost estimator exists for provider "
+            f"No verified cost estimator exists for provider "
             f"'{tier_cfg.provider}' / model '{tier_cfg.model_id}'."
         )
 
-    if pricing_evidence is None:
+    if not isinstance(pricing_evidence, SignedPricingAttestation):
         raise _block_unbounded(
             f"Paid model '{tier_cfg.model_id}' on '{tier_cfg.provider}' blocked: "
-            "explicit PricingVerificationEvidence is required (YAML pricing alone is insufficient)."
+            "cryptographically signed SignedPricingAttestation is required."
         )
 
     if (
@@ -488,21 +893,24 @@ def compute_max_request_cost_usd(
         or pricing_evidence.model_id != tier_cfg.model_id
     ):
         raise _block_unbounded(
-            f"Pricing verification target mismatch: expected "
+            f"Pricing attestation target mismatch: expected "
             f"({tier_cfg.provider}, {tier_cfg.model_id}), got "
             f"({pricing_evidence.provider}, {pricing_evidence.model_id})."
         )
 
     try:
-        validate_pricing_evidence(pricing_evidence, now=now, check_active_window=True)
+        verify_pricing_attestation(
+            pricing_evidence,
+            trust_roots=pricing_trust_roots or {},
+            now=now,
+            max_age_s=max_age_s,
+            max_expiry_horizon_s=max_expiry_horizon_s,
+        )
     except ValueError as exc:
         raise _block_unbounded(
             f"Paid model '{tier_cfg.model_id}' on '{tier_cfg.provider}' has invalid/stale "
-            f"pricing verification: {exc}"
+            f"pricing attestation: {exc}"
         ) from exc
-
-    usd_in = float(pricing_evidence.usd_per_1k_in)
-    usd_out = float(pricing_evidence.usd_per_1k_out)
 
     est = estimate_conservative_input_tokens(
         req.messages,
@@ -513,6 +921,32 @@ def compute_max_request_cost_usd(
         image_b64=req.image_b64,
     )
 
+    if (
+        token_count_result is None
+        or token_count_result.bound_kind not in ("exact_provider_count", "proven_upper_bound")
+        or token_count_result.provider != tier_cfg.provider
+        or token_count_result.model_id != tier_cfg.model_id
+        or token_count_result.request_digest_sha256 != est.request_digest_sha256
+        or token_count_result.tokens <= 0
+    ):
+        raise _block_unbounded(
+            f"Paid model '{tier_cfg.model_id}' on '{tier_cfg.provider}' blocked: "
+            "an exact provider token count or proven upper bound matching the request is required "
+            "(heuristic/conservative estimate is insufficient for paid financial guarantees)."
+        )
+
+    if est.image_count > 0 and (
+        not token_count_result.image_tokens_bounded
+        or token_count_result.bound_kind != "exact_provider_count"
+    ):
+        raise _block_unbounded(
+            f"Paid image request on '{tier_cfg.model_id}' blocked: image tokens lack an "
+            "authoritative provider token count."
+        )
+
+    usd_in = float(pricing_evidence.usd_per_1k_in)
+    usd_out = float(pricing_evidence.usd_per_1k_out)
+
     eff_max_in = int(pricing_evidence.max_input_tokens)
     if tier_cfg.max_input_tokens is not None:
         if tier_cfg.max_input_tokens <= 0:
@@ -521,9 +955,9 @@ def compute_max_request_cost_usd(
             )
         eff_max_in = min(eff_max_in, int(tier_cfg.max_input_tokens))
 
-    if est.tokens > eff_max_in:
+    if token_count_result.tokens > eff_max_in:
         raise _block_unbounded(
-            f"Conservative input token estimate ({est.tokens}) exceeds model "
+            f"Verified input token count ({token_count_result.tokens}) exceeds model "
             f"max_input_tokens ({eff_max_in})."
         )
 
@@ -576,7 +1010,7 @@ def compute_max_request_cost_usd(
         usd_reasoning = float(pricing_evidence.usd_per_1k_reasoning)
 
     upper_cost = round(
-        (est.tokens / 1000.0) * usd_in
+        (token_count_result.tokens / 1000.0) * usd_in
         + (max_out_tokens / 1000.0) * usd_out
         + (eff_reasoning_tokens / 1000.0) * usd_reasoning
         + usd_img_total,
@@ -591,7 +1025,7 @@ def compute_max_request_cost_usd(
 
 
 class PaidSpendGuard:
-    """Transactional SQLite cross-process paid-spend, verification, and free-quota guard."""
+    """Transactional SQLite cross-process paid-spend, attestation, topology, and quota guard."""
 
     def __init__(
         self,
@@ -599,10 +1033,40 @@ class PaidSpendGuard:
         max_actual_cost_usd: float = 0.0,
         *,
         spend_ledger_path: Path | None = None,
+        authoritative_spend_ledger_path: Path | None = None,
+        expected_ledger_id: str | None = None,
+        execution_topology: ExecutionTopology = "single_process",
+        host_id: str | None = None,
         shared_ledger_guaranteed: bool = True,
+        pricing_trust_roots: dict[str, bytes | str] | None = None,
+        capability_trust_roots: dict[str, bytes | str] | None = None,
+        pricing_max_age_s: int = MAX_PRICING_AGE_S,
+        pricing_max_expiry_horizon_s: int = MAX_PRICING_EXPIRY_HORIZON_S,
+        capability_max_age_s: int = MAX_CAPABILITY_AGE_S,
+        capability_max_expiry_horizon_s: int = MAX_CAPABILITY_EXPIRY_HORIZON_S,
     ) -> None:
         self.allow_paid_providers = allow_paid_providers
         self.max_actual_cost_usd = max(0.0, float(max_actual_cost_usd))
+        self.execution_topology: ExecutionTopology = execution_topology
+        self.host_id = (
+            host_id.strip()
+            if host_id and host_id.strip()
+            else (os.getenv("NEUROROUTE_HOST_ID", "").strip() or socket.gethostname())
+        )
+        env_exp_id = os.getenv("NEUROROUTE_EXPECTED_LEDGER_ID", "").strip()
+        self.expected_ledger_id = (
+            expected_ledger_id.strip()
+            if expected_ledger_id and expected_ledger_id.strip()
+            else (env_exp_id or None)
+        )
+        env_auth_path = os.getenv("NEUROROUTE_AUTHORITATIVE_SPEND_LEDGER", "").strip()
+        auth_raw = (
+            str(authoritative_spend_ledger_path).strip()
+            if authoritative_spend_ledger_path is not None
+            else env_auth_path
+        )
+        self.authoritative_ledger_path = Path(auth_raw).resolve() if auth_raw else None
+
         raw_path = str(spend_ledger_path).strip() if spend_ledger_path is not None else ""
         self._explicit_ledger_path = bool(raw_path) and raw_path.lower() != ":memory:"
         if not self._explicit_ledger_path:
@@ -613,6 +1077,16 @@ class PaidSpendGuard:
             self.ledger_path = Path(spend_ledger_path)
             self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
         self.shared_ledger_guaranteed = shared_ledger_guaranteed
+        self._pricing_trust_roots = normalize_trust_roots(
+            pricing_trust_roots, env_var="NEUROROUTE_PRICING_TRUST_ROOT_PATH"
+        )
+        self._capability_trust_roots = normalize_trust_roots(
+            capability_trust_roots, env_var="NEUROROUTE_CAPABILITY_TRUST_ROOT_PATH"
+        )
+        self.pricing_max_age_s = max(1, int(pricing_max_age_s))
+        self.pricing_max_expiry_horizon_s = max(1, int(pricing_max_expiry_horizon_s))
+        self.capability_max_age_s = max(1, int(capability_max_age_s))
+        self.capability_max_expiry_horizon_s = max(1, int(capability_max_expiry_horizon_s))
         self._lock = asyncio.Lock()
         self._init_db()
 
@@ -635,6 +1109,9 @@ class PaidSpendGuard:
                         CREATE TABLE IF NOT EXISTS ledger_state (
                             id INTEGER PRIMARY KEY CHECK (id = 1),
                             ledger_id TEXT,
+                            host_id TEXT,
+                            canonical_path TEXT,
+                            topology TEXT,
                             spent_usd REAL NOT NULL,
                             reserved_usd REAL NOT NULL,
                             breached INTEGER NOT NULL,
@@ -646,22 +1123,39 @@ class PaidSpendGuard:
                         r["name"]
                         for r in conn.execute("PRAGMA table_info(ledger_state)").fetchall()
                     }
-                    if "ledger_id" not in ls_cols:
-                        conn.execute("ALTER TABLE ledger_state ADD COLUMN ledger_id TEXT")
+                    for col_name in ("ledger_id", "host_id", "canonical_path", "topology"):
+                        if col_name not in ls_cols:
+                            conn.execute(f"ALTER TABLE ledger_state ADD COLUMN {col_name} TEXT")
+                    resolved_canon = str(self.ledger_path.resolve())
                     conn.execute(
                         """
                         INSERT OR IGNORE INTO ledger_state (
-                            id, ledger_id, spent_usd, reserved_usd, breached, breach_reason
-                        ) VALUES (1, ?, 0.0, 0.0, 0, NULL)
+                            id, ledger_id, host_id, canonical_path, topology,
+                            spent_usd, reserved_usd, breached, breach_reason
+                        ) VALUES (1, ?, ?, ?, ?, 0.0, 0.0, 0, NULL)
                         """,
-                        (f"ldg_{uuid.uuid4().hex[:16]}",),
+                        (
+                            f"ldg_{uuid.uuid4().hex[:16]}",
+                            self.host_id,
+                            resolved_canon,
+                            self.execution_topology,
+                        ),
                     )
                     conn.execute(
                         """
-                        UPDATE ledger_state SET ledger_id = ?
-                        WHERE id = 1 AND (ledger_id IS NULL OR ledger_id = '')
+                        UPDATE ledger_state
+                        SET ledger_id = COALESCE(NULLIF(ledger_id, ''), ?),
+                            host_id = COALESCE(NULLIF(host_id, ''), ?),
+                            canonical_path = COALESCE(NULLIF(canonical_path, ''), ?),
+                            topology = COALESCE(NULLIF(topology, ''), ?)
+                        WHERE id = 1
                         """,
-                        (f"ldg_{uuid.uuid4().hex[:16]}",),
+                        (
+                            f"ldg_{uuid.uuid4().hex[:16]}",
+                            self.host_id,
+                            resolved_canon,
+                            self.execution_topology,
+                        ),
                     )
                     conn.execute(
                         """
@@ -735,10 +1229,20 @@ class PaidSpendGuard:
                             verified_at TEXT NOT NULL,
                             effective_date TEXT NOT NULL,
                             expires_at TEXT NOT NULL,
+                            attestation_json TEXT NOT NULL DEFAULT '',
                             PRIMARY KEY (provider, model_id)
                         )
                         """
                     )
+                    pv_cols = {
+                        r["name"]
+                        for r in conn.execute("PRAGMA table_info(pricing_verifications)").fetchall()
+                    }
+                    if "attestation_json" not in pv_cols:
+                        conn.execute(
+                            "ALTER TABLE pricing_verifications ADD COLUMN "
+                            "attestation_json TEXT NOT NULL DEFAULT ''"
+                        )
                     conn.execute(
                         """
                         CREATE TABLE IF NOT EXISTS free_quota_counters (
@@ -773,10 +1277,22 @@ class PaidSpendGuard:
                             verified_at TEXT NOT NULL,
                             expires_at TEXT NOT NULL,
                             reason TEXT NOT NULL,
+                            attestation_json TEXT NOT NULL DEFAULT '',
                             PRIMARY KEY (provider, model_id)
                         )
                         """
                     )
+                    gc_cols = {
+                        r["name"]
+                        for r in conn.execute(
+                            "PRAGMA table_info(generation_capabilities)"
+                        ).fetchall()
+                    }
+                    if "attestation_json" not in gc_cols:
+                        conn.execute(
+                            "ALTER TABLE generation_capabilities ADD COLUMN "
+                            "attestation_json TEXT NOT NULL DEFAULT ''"
+                        )
                 return
             except sqlite3.OperationalError:
                 if attempt == 19:
@@ -784,10 +1300,10 @@ class PaidSpendGuard:
                 time.sleep(0.05)
 
     def _check_shared_ledger_guaranteed(self) -> None:
-        if not self._explicit_ledger_path:
+        if self.execution_topology == "multi_host":
             raise _block_unbounded(
-                "Paid execution blocked: an explicit, persistent shared spend_ledger_path "
-                "is required (no silent temp fallback)."
+                "Paid execution blocked: SQLite WAL cannot guarantee cross-host shared "
+                "accounting in 'multi_host' topology (no centralized transactional ledger backend)."
             )
         unshared_env = os.getenv("NEUROROUTE_UNSHARED_WORKERS", "").strip().lower() in (
             "1",
@@ -799,16 +1315,45 @@ class PaidSpendGuard:
                 "Paid execution blocked: cross-process/multi-host shared spend ledger "
                 "cannot be guaranteed in this configuration."
             )
+        if not self._explicit_ledger_path:
+            raise _block_unbounded(
+                "Paid execution blocked: an explicit, persistent shared spend_ledger_path "
+                "is required (no silent temp fallback)."
+            )
+        resolved_self = self.ledger_path.resolve()
+        if (
+            self.authoritative_ledger_path is not None
+            and self.authoritative_ledger_path != resolved_self
+        ):
+            raise _block_unbounded(
+                "Paid execution blocked: configured spend_ledger_path conflicts with "
+                "authoritative deployment ledger path."
+            )
+        state = self._read_state()
+        if self.expected_ledger_id is not None and state["ledger_id"] != self.expected_ledger_id:
+            raise _block_unbounded(
+                f"Paid execution blocked: conflicting ledger identity "
+                f"(expected={self.expected_ledger_id!r}, actual={state['ledger_id']!r})."
+            )
+        if state["host_id"] and state["host_id"] != self.host_id:
+            raise _block_unbounded(
+                f"Paid execution blocked: SQLite ledger is bound to host {state['host_id']!r}, "
+                f"refusing cross-host access from {self.host_id!r}."
+            )
 
     def _read_state(self) -> dict[str, Any]:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT ledger_id, spent_usd, reserved_usd, breached, breach_reason "
+                "SELECT ledger_id, host_id, canonical_path, topology, "
+                "spent_usd, reserved_usd, breached, breach_reason "
                 "FROM ledger_state WHERE id = 1"
             ).fetchone()
             assert row is not None
             return {
                 "ledger_id": str(row["ledger_id"] or ""),
+                "host_id": str(row["host_id"] or ""),
+                "canonical_path": str(row["canonical_path"] or ""),
+                "topology": str(row["topology"] or ""),
                 "spent_usd": float(row["spent_usd"]),
                 "reserved_usd": float(row["reserved_usd"]),
                 "breached": bool(row["breached"]),
@@ -940,8 +1485,27 @@ class PaidSpendGuard:
         }
 
     def record_pricing_verification(self, evidence: PricingVerificationEvidence) -> None:
-        """Persist independently verified model pricing into shared ledger."""
-        validate_pricing_evidence(evidence, check_active_window=False)
+        """Reject unauthenticated PricingVerificationEvidence (signature is mandatory)."""
+        _ = evidence
+        raise ValueError(
+            "Unsigned PricingVerificationEvidence is rejected; pass a cryptographically "
+            "signed SignedPricingAttestation via record_pricing_attestation()."
+        )
+
+    def record_pricing_attestation(
+        self,
+        attestation: SignedPricingAttestation,
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        """Verify and persist a signed pricing attestation into the shared ledger."""
+        verify_pricing_attestation(
+            attestation,
+            trust_roots=self._pricing_trust_roots,
+            now=now,
+            max_age_s=self.pricing_max_age_s,
+            max_expiry_horizon_s=self.pricing_max_expiry_horizon_s,
+        )
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -951,36 +1515,37 @@ class PaidSpendGuard:
                         provider, model_id, usd_per_1k_in, usd_per_1k_out,
                         usd_per_1k_reasoning, usd_per_image, currency, pricing_units,
                         max_input_tokens, max_output_tokens, source,
-                        verified_at, effective_date, expires_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        verified_at, effective_date, expires_at, attestation_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        evidence.provider,
-                        evidence.model_id,
-                        float(evidence.usd_per_1k_in),
-                        float(evidence.usd_per_1k_out),
+                        attestation.provider,
+                        attestation.model_id,
+                        float(attestation.usd_per_1k_in),
+                        float(attestation.usd_per_1k_out),
                         (
-                            float(evidence.usd_per_1k_reasoning)
-                            if evidence.usd_per_1k_reasoning is not None
+                            float(attestation.usd_per_1k_reasoning)
+                            if attestation.usd_per_1k_reasoning is not None
                             else None
                         ),
                         (
-                            float(evidence.usd_per_image)
-                            if evidence.usd_per_image is not None
+                            float(attestation.usd_per_image)
+                            if attestation.usd_per_image is not None
                             else None
                         ),
-                        evidence.currency,
-                        evidence.pricing_units,
-                        int(evidence.max_input_tokens),
+                        attestation.currency,
+                        attestation.pricing_units,
+                        int(attestation.max_input_tokens),
                         (
-                            int(evidence.max_output_tokens)
-                            if evidence.max_output_tokens is not None
+                            int(attestation.max_output_tokens)
+                            if attestation.max_output_tokens is not None
                             else None
                         ),
-                        evidence.source,
-                        _normalize_dt(evidence.verified_at).isoformat(),
-                        _normalize_dt(evidence.effective_date).isoformat(),
-                        _normalize_dt(evidence.expires_at).isoformat(),
+                        attestation.origin,
+                        _normalize_dt(attestation.verified_at).isoformat(),
+                        _normalize_dt(attestation.effective_date).isoformat(),
+                        _normalize_dt(attestation.expires_at).isoformat(),
+                        attestation.model_dump_json(),
                     ),
                 )
                 conn.execute("COMMIT")
@@ -994,51 +1559,13 @@ class PaidSpendGuard:
         model_id: str,
         *,
         now: datetime | None = None,
-    ) -> PricingVerificationEvidence | None:
-        """Return valid fresh PricingVerificationEvidence for exact (provider, model_id) or None."""
-        with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT provider, model_id, usd_per_1k_in, usd_per_1k_out,
-                       usd_per_1k_reasoning, usd_per_image, currency, pricing_units,
-                       max_input_tokens, max_output_tokens, source,
-                       verified_at, effective_date, expires_at
-                FROM pricing_verifications
-                WHERE provider = ? AND model_id = ?
-                """,
-                (provider, model_id),
-            ).fetchone()
-        if row is None:
+    ) -> SignedPricingAttestation | None:
+        """Return and re-verify persisted SignedPricingAttestation for exact model, or None."""
+        info = self.get_pricing_verification(provider, model_id, now=now)
+        if not info.get("verified"):
             return None
-        ev = PricingVerificationEvidence(
-            provider=row["provider"],
-            model_id=row["model_id"],
-            usd_per_1k_in=float(row["usd_per_1k_in"]),
-            usd_per_1k_out=float(row["usd_per_1k_out"]),
-            usd_per_1k_reasoning=(
-                float(row["usd_per_1k_reasoning"])
-                if row["usd_per_1k_reasoning"] is not None
-                else None
-            ),
-            usd_per_image=(
-                float(row["usd_per_image"]) if row["usd_per_image"] is not None else None
-            ),
-            currency=row["currency"],
-            pricing_units=row["pricing_units"],
-            max_input_tokens=int(row["max_input_tokens"]),
-            max_output_tokens=(
-                int(row["max_output_tokens"]) if row["max_output_tokens"] is not None else None
-            ),
-            source=row["source"],
-            verified_at=datetime.fromisoformat(row["verified_at"]),
-            effective_date=datetime.fromisoformat(row["effective_date"]),
-            expires_at=datetime.fromisoformat(row["expires_at"]),
-        )
-        try:
-            validate_pricing_evidence(ev, now=now, check_active_window=True)
-        except ValueError:
-            return None
-        return ev
+        ev = info.get("evidence")
+        return ev if isinstance(ev, SignedPricingAttestation) else None
 
     def get_pricing_verification(
         self,
@@ -1047,7 +1574,7 @@ class PaidSpendGuard:
         *,
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        """Inspect independent pricing verification and freshness for a live paid model."""
+        """Inspect and re-verify cryptographic pricing attestation for a live paid model."""
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT * FROM pricing_verifications WHERE provider = ? AND model_id = ?",
@@ -1055,53 +1582,52 @@ class PaidSpendGuard:
             ).fetchone()
         if row is None:
             return {"verified": False, "reason": "no_pricing_evidence"}
-        ev = PricingVerificationEvidence(
-            provider=row["provider"],
-            model_id=row["model_id"],
-            usd_per_1k_in=float(row["usd_per_1k_in"]),
-            usd_per_1k_out=float(row["usd_per_1k_out"]),
-            usd_per_1k_reasoning=(
-                float(row["usd_per_1k_reasoning"])
-                if row["usd_per_1k_reasoning"] is not None
-                else None
-            ),
-            usd_per_image=(
-                float(row["usd_per_image"]) if row["usd_per_image"] is not None else None
-            ),
-            currency=row["currency"],
-            pricing_units=row["pricing_units"],
-            max_input_tokens=int(row["max_input_tokens"]),
-            max_output_tokens=(
-                int(row["max_output_tokens"]) if row["max_output_tokens"] is not None else None
-            ),
-            source=row["source"],
-            verified_at=datetime.fromisoformat(row["verified_at"]),
-            effective_date=datetime.fromisoformat(row["effective_date"]),
-            expires_at=datetime.fromisoformat(row["expires_at"]),
-        )
+        raw_att = str(row["attestation_json"] or "").strip()
+        if not raw_att:
+            return {"verified": False, "reason": "missing_signed_pricing_attestation"}
         try:
-            validate_pricing_evidence(ev, now=now, check_active_window=True)
-        except ValueError as exc:
+            att = SignedPricingAttestation.model_validate_json(raw_att)
+            if att.provider != provider or att.model_id != model_id:
+                return {"verified": False, "reason": "pricing_attestation_target_mismatch"}
+            verify_pricing_attestation(
+                att,
+                trust_roots=self._pricing_trust_roots,
+                now=now,
+                max_age_s=self.pricing_max_age_s,
+                max_expiry_horizon_s=self.pricing_max_expiry_horizon_s,
+            )
+        except Exception as exc:
             return {"verified": False, "reason": str(exc), "source": row["source"]}
-        return {"verified": True, "reason": "ok", "evidence": ev}
+        return {
+            "verified": True,
+            "reason": "ok",
+            "evidence": att,
+            "source_artifact_id": att.source_artifact_id,
+            "source_digest_sha256": att.source_digest_sha256,
+        }
 
     def record_generation_capability(self, evidence: GenerationCapabilityEvidence) -> None:
-        """Persist TTL-bounded operational generation capability evidence (NOT list_models)."""
-        if not evidence.provider.strip() or not evidence.model_id.strip():
-            raise ValueError("Generation capability requires non-empty provider and model_id.")
-        src = evidence.source.strip().lower()
-        if src not in TRUSTED_CAPABILITY_SOURCES:
-            raise ValueError(
-                f"Untrusted generation capability source {evidence.source!r}; "
-                "model listing cannot assert generation capability."
-            )
-        if _normalize_dt(evidence.expires_at) <= _normalize_dt(evidence.verified_at):
-            raise ValueError("Generation capability expires_at must be after verified_at.")
-        if not evidence.capable and evidence.status == "verified":
-            raise ValueError("Cannot record status='verified' when capable=False.")
-        if evidence.capable and evidence.status == "denied_or_unsupported":
-            raise ValueError("Cannot record status='denied_or_unsupported' when capable=True.")
+        """Reject unauthenticated GenerationCapabilityEvidence (signed attestation required)."""
+        _ = evidence
+        raise ValueError(
+            "Unsigned GenerationCapabilityEvidence is rejected; pass a cryptographically signed "
+            "SignedCapabilityAttestation via record_generation_capability_attestation()."
+        )
 
+    def record_generation_capability_attestation(
+        self,
+        attestation: SignedCapabilityAttestation,
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        """Verify and persist a signed generation capability attestation."""
+        verify_capability_attestation(
+            attestation,
+            trust_roots=self._capability_trust_roots,
+            now=now,
+            max_age_s=self.capability_max_age_s,
+            max_expiry_horizon_s=self.capability_max_expiry_horizon_s,
+        )
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -1109,18 +1635,19 @@ class PaidSpendGuard:
                     """
                     INSERT OR REPLACE INTO generation_capabilities (
                         provider, model_id, capable, status, source,
-                        verified_at, expires_at, reason
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        verified_at, expires_at, reason, attestation_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        evidence.provider,
-                        evidence.model_id,
-                        1 if evidence.capable else 0,
-                        evidence.status,
-                        evidence.source,
-                        _normalize_dt(evidence.verified_at).isoformat(),
-                        _normalize_dt(evidence.expires_at).isoformat(),
-                        evidence.reason,
+                        attestation.provider,
+                        attestation.model_id,
+                        1 if attestation.capable else 0,
+                        attestation.status,
+                        attestation.origin,
+                        _normalize_dt(attestation.verified_at).isoformat(),
+                        _normalize_dt(attestation.expires_at).isoformat(),
+                        attestation.reason,
+                        attestation.model_dump_json(),
                     ),
                 )
                 conn.execute("COMMIT")
@@ -1135,7 +1662,7 @@ class PaidSpendGuard:
         *,
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        """Inspect whether generation capability is verified, denied, expired, or unverified."""
+        """Inspect and re-verify cryptographic generation capability attestation."""
         if provider == "mock":
             return {
                 "verified": True,
@@ -1150,7 +1677,7 @@ class PaidSpendGuard:
             row = conn.execute(
                 """
                 SELECT provider, model_id, capable, status, source,
-                       verified_at, expires_at, reason
+                       verified_at, expires_at, reason, attestation_json
                 FROM generation_capabilities
                 WHERE provider = ? AND model_id = ?
                 """,
@@ -1165,48 +1692,65 @@ class PaidSpendGuard:
                 "source": None,
                 "reason": "no_generation_capability_evidence",
             }
-        if str(row["source"]).strip().lower() not in TRUSTED_CAPABILITY_SOURCES:
+        raw_att = str(row["attestation_json"] or "").strip()
+        if not raw_att:
             return {
                 "verified": False,
                 "capable": False,
                 "status": "unverified",
                 "expired": False,
-                "source": row["source"],
-                "reason": "untrusted_capability_source",
+                "source": None,
+                "reason": "unsigned_capability_record_rejected",
             }
-        expires = _normalize_dt(datetime.fromisoformat(row["expires_at"]))
-        if expires <= cur_now:
+        try:
+            att = SignedCapabilityAttestation.model_validate_json(raw_att)
+            if att.provider != provider or att.model_id != model_id:
+                raise ValueError("Capability attestation target mismatch.")
+            verify_capability_attestation(
+                att,
+                trust_roots=self._capability_trust_roots,
+                now=cur_now,
+                max_age_s=self.capability_max_age_s,
+                max_expiry_horizon_s=self.capability_max_expiry_horizon_s,
+            )
+        except Exception as exc:
+            reason_str = str(exc)
+            expired_flag = "expired" in reason_str.lower()
+            status_val = "expired" if expired_flag else "unverified"
             return {
                 "verified": False,
                 "capable": False,
-                "status": "expired",
-                "expired": True,
-                "source": row["source"],
+                "status": status_val,
+                "expired": expired_flag,
+                "source": None,
                 "verified_at": row["verified_at"],
                 "expires_at": row["expires_at"],
-                "reason": "generation_capability_expired",
+                "reason": reason_str,
             }
-        is_cap = bool(int(row["capable"])) and row["status"] == "verified"
-        if not is_cap:
+
+        if not att.capable or att.status == "denied_or_unsupported":
             return {
                 "verified": False,
                 "capable": False,
                 "status": "denied_or_unsupported",
                 "expired": False,
-                "source": row["source"],
-                "verified_at": row["verified_at"],
-                "expires_at": row["expires_at"],
-                "reason": row["reason"] or "denied_or_unsupported",
+                "source": att.origin,
+                "attestation_id": att.attestation_id,
+                "verified_at": att.verified_at.isoformat(),
+                "expires_at": att.expires_at.isoformat(),
+                "reason": att.reason or "denied_or_unsupported",
             }
         return {
             "verified": True,
             "capable": True,
             "status": "verified",
             "expired": False,
-            "source": row["source"],
-            "verified_at": row["verified_at"],
-            "expires_at": row["expires_at"],
-            "reason": row["reason"] or "ok",
+            "source": att.origin,
+            "attestation_id": att.attestation_id,
+            "probe_mode": att.probe_mode,
+            "verified_at": att.verified_at.isoformat(),
+            "expires_at": att.expires_at.isoformat(),
+            "reason": att.reason or "ok",
         }
 
     def check_free_billing_eligible(
@@ -1242,12 +1786,18 @@ class PaidSpendGuard:
         rpd_limit: int | None = None,
         tpm_limit: int | None = None,
         estimated_tokens: int | None = None,
+        has_unbounded_images: bool = False,
         now: datetime | None = None,
     ) -> None:
         """Enforce free-tier RPM, RPD, and TPM quotas atomically across processes."""
         if provider == "mock":
             return
         if tpm_limit is not None:
+            if has_unbounded_images:
+                raise _block_unbounded(
+                    f"Free-tier TPM quota check for '{provider}/{model_id}' blocked: "
+                    "multimodal image token usage cannot be bounded."
+                )
             if estimated_tokens is None or int(estimated_tokens) <= 0:
                 raise _block_unbounded(
                     f"Free-tier TPM quota check for '{provider}/{model_id}' blocked: "
@@ -1323,6 +1873,45 @@ class PaidSpendGuard:
                     conn.execute("ROLLBACK")
                     raise
 
+    async def reconcile_free_actual_tokens(
+        self,
+        provider: str,
+        model_id: str,
+        *,
+        reserved_tokens: int,
+        actual_tokens: int,
+        now: datetime | None = None,
+    ) -> None:
+        """Record any positive overage between actual provider tokens and reserved free TPM."""
+        if provider == "mock":
+            return
+        overage = max(0, int(actual_tokens) - max(0, int(reserved_tokens)))
+        if overage <= 0:
+            return
+        cur_now = _normalize_dt(now or datetime.now(UTC))
+        min_key = f"rpm:{cur_now.strftime('%Y%m%d%H%M')}"
+        day_key = f"rpd:{cur_now.strftime('%Y%m%d')}"
+        async with self._lock:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    for wk in (min_key, day_key):
+                        conn.execute(
+                            """
+                            INSERT INTO free_quota_counters (
+                                provider, model_id, window_key, requests_used, tokens_used
+                            )
+                            VALUES (?, ?, ?, 0, ?)
+                            ON CONFLICT(provider, model_id, window_key)
+                            DO UPDATE SET tokens_used = tokens_used + excluded.tokens_used
+                            """,
+                            (provider, model_id, wk, overage),
+                        )
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+
     def _validate_paid_request(
         self,
         provider: str,
@@ -1330,6 +1919,8 @@ class PaidSpendGuard:
         billing: BillingStatus,
         estimated_cost_usd: float | None,
         *,
+        token_bound_kind: TokenBoundKind = "conservative_estimate",
+        require_cost_estimate: bool = True,
         now: datetime | None = None,
     ) -> float:
         if provider == "mock":
@@ -1356,8 +1947,17 @@ class PaidSpendGuard:
         p_info = self.get_pricing_verification(provider, model_id, now=now)
         if not p_info.get("verified"):
             raise _block_unbounded(
-                f"Paid model '{model_id}' on provider '{provider}' blocked without verified "
-                f"PricingVerificationEvidence ({p_info.get('reason')})."
+                f"Paid model '{model_id}' on provider '{provider}' blocked without signed "
+                f"pricing attestation ({p_info.get('reason')})."
+            )
+
+        if not require_cost_estimate:
+            return 0.0
+
+        if token_bound_kind not in ("exact_provider_count", "proven_upper_bound"):
+            raise _block_unbounded(
+                f"Paid model '{model_id}' on provider '{provider}' blocked: "
+                f"token_bound_kind={token_bound_kind!r} is not a proven/exact upper bound."
             )
 
         if (
@@ -1371,6 +1971,31 @@ class PaidSpendGuard:
             )
         return float(estimated_cost_usd)
 
+    async def check_pre_count_policy(
+        self,
+        provider: str,
+        model_id: str,
+        billing: BillingStatus,
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        """Verify paid policy, ledger topology, and signed pricing BEFORE calling countTokens."""
+        self._validate_paid_request(
+            provider,
+            model_id,
+            billing,
+            estimated_cost_usd=None,
+            token_bound_kind="exact_provider_count",
+            require_cost_estimate=False,
+            now=now,
+        )
+        if billing == "paid" and provider != "mock":
+            state = self._read_state()
+            if state["breached"]:
+                raise _block_unbounded(
+                    f"Paid spend cap previously breached ({state['breach_reason']})."
+                )
+
     async def check_policy(
         self,
         provider: str,
@@ -1378,10 +2003,18 @@ class PaidSpendGuard:
         billing: BillingStatus,
         estimated_cost_usd: float | None = None,
         *,
+        token_bound_kind: TokenBoundKind = "conservative_estimate",
         now: datetime | None = None,
     ) -> float:
-        """Validate billing/pricing verification, shared ledger guarantee, and headroom."""
-        est = self._validate_paid_request(provider, model_id, billing, estimated_cost_usd, now=now)
+        """Validate billing/pricing attestation, topology, bound kind, and headroom."""
+        est = self._validate_paid_request(
+            provider,
+            model_id,
+            billing,
+            estimated_cost_usd,
+            token_bound_kind=token_bound_kind,
+            now=now,
+        )
         if est == 0.0:
             return 0.0
         state = self._read_state()
@@ -1403,10 +2036,18 @@ class PaidSpendGuard:
         billing: BillingStatus,
         estimated_cost_usd: float | None = None,
         *,
+        token_bound_kind: TokenBoundKind = "conservative_estimate",
         now: datetime | None = None,
     ) -> SpendReservation:
         """Atomically verify eligibility and reserve worst-case USD with unique reservation_id."""
-        est = self._validate_paid_request(provider, model_id, billing, estimated_cost_usd, now=now)
+        est = self._validate_paid_request(
+            provider,
+            model_id,
+            billing,
+            estimated_cost_usd,
+            token_bound_kind=token_bound_kind,
+            now=now,
+        )
         if est == 0.0:
             return SpendReservation(
                 reservation_id=f"free_{uuid.uuid4().hex[:12]}",

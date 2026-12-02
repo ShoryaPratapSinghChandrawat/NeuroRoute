@@ -7,7 +7,9 @@ import base64
 import io
 import json
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -17,6 +19,11 @@ from neuroroute.providers.base import (
     GenerationRequest,
     PaidSpendGuard,
     ProviderCallLedger,
+    SignedPricingAttestation,
+    TokenBoundResult,
+    compute_request_digest,
+    compute_upper_bound_input_tokens,
+    issue_signed_pricing_attestation,
 )
 from neuroroute.providers.cache import ResponseCache
 from neuroroute.providers.gemini import GeminiProvider
@@ -25,6 +32,85 @@ from neuroroute.providers.openrouter import OpenRouterProvider
 from neuroroute.providers.ratelimit import TokenBucketRateLimiter
 from neuroroute.providers.registry import ProviderRegistry
 from PIL import Image
+
+_TEST_PRICING_KEY_ID = "test-pricing-k1"
+_TEST_PRICING_SECRET = b"test-pricing-secret-value-round4"
+_TEST_PRICING_ROOTS: dict[str, bytes] = {_TEST_PRICING_KEY_ID: _TEST_PRICING_SECRET}
+
+
+def _sign_test_pricing(
+    *,
+    provider: str,
+    model_id: str,
+    usd_per_1k_in: float = 0.01,
+    usd_per_1k_out: float = 0.02,
+    usd_per_1k_reasoning: float | None = None,
+    usd_per_image: float | None = None,
+    max_input_tokens: int = 4096,
+    now: datetime | None = None,
+) -> SignedPricingAttestation:
+    ts = now or datetime.now(UTC)
+    return issue_signed_pricing_attestation(
+        attestation_id=f"att_{provider}_{model_id}_{int(ts.timestamp())}",
+        key_id=_TEST_PRICING_KEY_ID,
+        secret_key=_TEST_PRICING_SECRET,
+        provider=provider,
+        model_id=model_id,
+        usd_per_1k_in=usd_per_1k_in,
+        usd_per_1k_out=usd_per_1k_out,
+        usd_per_1k_reasoning=usd_per_1k_reasoning,
+        usd_per_image=usd_per_image,
+        max_input_tokens=max_input_tokens,
+        source_artifact_id="test_pricing_snapshot",
+        source_digest_sha256="a" * 64,
+        verified_at=ts,
+        effective_date=ts,
+        expires_at=ts + timedelta(hours=1),
+    )
+
+
+def _attach_exact_mock_counter(
+    provider: Any,
+    *,
+    tokens: int | None = None,
+    image_bounded: bool = True,
+) -> Any:
+    async def _count_input_tokens(
+        req: GenerationRequest, model_id: str | None = None
+    ) -> TokenBoundResult:
+        resolved_model = model_id or req.model_id or ""
+        digest = compute_request_digest(
+            provider.name,
+            resolved_model,
+            req.messages,
+            tools=req.tools,
+            tool_choice=req.tool_choice,
+            image_b64=req.image_b64,
+        )
+        base_tokens = (
+            tokens
+            if tokens is not None
+            else compute_upper_bound_input_tokens(
+                req.messages,
+                model_id=resolved_model,
+                provider=provider.name,
+                tools=req.tools,
+                tool_choice=req.tool_choice,
+            )
+        )
+        return TokenBoundResult(
+            tokens=base_tokens,
+            bound_kind="exact_provider_count",
+            provider=provider.name,
+            model_id=resolved_model,
+            request_digest_sha256=digest,
+            image_count=1 if req.image_b64 else 0,
+            image_tokens_bounded=image_bounded if req.image_b64 else False,
+            estimation_mode="exact_provider_count",
+        )
+
+    provider.count_input_tokens = _count_input_tokens
+    return provider
 
 
 @pytest.mark.asyncio
@@ -365,12 +451,9 @@ async def test_financial_guard_blocks_unknown_unpriced_and_huge_bound(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """NR-CODEX-004: block unknown/unpriced paid calls and pre-reserve conservative bounds."""
-    from datetime import UTC, datetime, timedelta
+    from datetime import UTC, datetime
 
-    from neuroroute.providers.base import (
-        PricingVerificationEvidence,
-        compute_max_request_cost_usd,
-    )
+    from neuroroute.providers.base import compute_max_request_cost_usd
 
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
     http_calls = {"n": 0}
@@ -412,31 +495,53 @@ async def test_financial_guard_blocks_unknown_unpriced_and_huge_bound(
     cfg.models.tiers["S"].usd_per_1k_in = 0.01
     cfg.models.tiers["S"].usd_per_1k_out = 0.02
     cfg.models.tiers["S"].max_input_tokens = 32768
-    reg_tight = ProviderRegistry(cfg, cache=ResponseCache(tmp_path / "f2.db", enabled=False))
+    reg_tight = ProviderRegistry(
+        cfg,
+        cache=ResponseCache(tmp_path / "f2.db", enabled=False),
+        pricing_trust_roots=dict(_TEST_PRICING_ROOTS),
+    )
     now = datetime.now(UTC)
-    p_ev = PricingVerificationEvidence(
+    p_ev = _sign_test_pricing(
         provider="openrouter",
         model_id=cfg.models.tiers["S"].model_id,
         usd_per_1k_in=0.01,
         usd_per_1k_out=0.02,
         max_input_tokens=32768,
-        source="openrouter_pricing_api",
-        verified_at=now,
-        effective_date=now,
-        expires_at=now + timedelta(hours=1),
+        now=now,
     )
-    reg_tight.record_pricing_verification(p_ev)
-    reg_tight.providers["openrouter"] = OpenRouterProvider(
-        api_key="or-test-key",
-        transport=httpx.MockTransport(handler),
-        spend_guard=reg_tight.spend_guard,
+    reg_tight.record_pricing_attestation(p_ev)
+    reg_tight.providers["openrouter"] = _attach_exact_mock_counter(
+        OpenRouterProvider(
+            api_key="or-test-key",
+            transport=httpx.MockTransport(handler),
+            spend_guard=reg_tight.spend_guard,
+        )
     )
     huge_req = GenerationRequest(
         messages=[{"role": "user", "content": "x" * 20000}],
         tier="S",
         max_tokens=4096,
     )
-    est = compute_max_request_cost_usd(cfg.models.tiers["S"], huge_req, pricing_evidence=p_ev)
+    est = compute_max_request_cost_usd(
+        cfg.models.tiers["S"],
+        huge_req,
+        pricing_evidence=p_ev,
+        pricing_trust_roots=_TEST_PRICING_ROOTS,
+        token_count_result=TokenBoundResult(
+            tokens=10000,
+            bound_kind="exact_provider_count",
+            provider="openrouter",
+            model_id=cfg.models.tiers["S"].model_id,
+            request_digest_sha256=compute_request_digest(
+                "openrouter",
+                cfg.models.tiers["S"].model_id,
+                huge_req.messages,
+                tools=huge_req.tools,
+                tool_choice=huge_req.tool_choice,
+                image_b64=huge_req.image_b64,
+            ),
+        ),
+    )
     assert est > 0.05
     with pytest.raises(NeuroRouteError) as exc3:
         await reg_tight.invoke("S", huge_req, strict_live=True)
@@ -450,9 +555,7 @@ async def test_financial_guard_conservative_reconcile_missing_cost_fail_cancel_b
 ) -> None:
     """NR-CODEX-004: missing cost, dispatched fail/cancel, overrun breach, guarded streaming."""
     import asyncio
-    from datetime import UTC, datetime, timedelta
-
-    from neuroroute.providers.base import PricingVerificationEvidence
+    from datetime import UTC, datetime
 
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
     cfg = load_config()
@@ -470,25 +573,25 @@ async def test_financial_guard_conservative_reconcile_missing_cost_fail_cancel_b
         max_tokens=500,
     )
     now = datetime.now(UTC)
-    s_pricing = PricingVerificationEvidence(
+    s_pricing = _sign_test_pricing(
         provider="openrouter",
         model_id=cfg.models.tiers["S"].model_id,
         usd_per_1k_in=0.01,
         usd_per_1k_out=0.01,
         max_input_tokens=4096,
-        source="openrouter_pricing_api",
-        verified_at=now,
-        effective_date=now,
-        expires_at=now + timedelta(hours=1),
+        now=now,
     )
 
     def _new_paid_reg(name: str, max_usd: float, ledger=None) -> ProviderRegistry:
         cfg.policy.max_actual_cost_usd = max_usd
         cfg.policy.shared_spend_ledger_path = str(tmp_path / f"{name}_spend.db")
         r = ProviderRegistry(
-            cfg, ledger=ledger, cache=ResponseCache(tmp_path / f"{name}.db", enabled=False)
+            cfg,
+            ledger=ledger,
+            cache=ResponseCache(tmp_path / f"{name}.db", enabled=False),
+            pricing_trust_roots=dict(_TEST_PRICING_ROOTS),
         )
-        r.record_pricing_verification(s_pricing)
+        r.record_pricing_attestation(s_pricing)
         return r
 
     # 1. Missing actual cost (no usage.cost) -> charges conservative reserved bound, NOT $0.00
@@ -503,10 +606,12 @@ async def test_financial_guard_conservative_reconcile_missing_cost_fail_cancel_b
         )
 
     reg = _new_paid_reg("r1", 0.02)
-    reg.providers["openrouter"] = OpenRouterProvider(
-        api_key="or-test-key",
-        transport=httpx.MockTransport(no_cost_handler),
-        spend_guard=reg.spend_guard,
+    reg.providers["openrouter"] = _attach_exact_mock_counter(
+        OpenRouterProvider(
+            api_key="or-test-key",
+            transport=httpx.MockTransport(no_cost_handler),
+            spend_guard=reg.spend_guard,
+        )
     )
     await reg.invoke("S", req, strict_live=True)
     assert reg.spend_guard.spent_usd > 0.0
@@ -523,10 +628,12 @@ async def test_financial_guard_conservative_reconcile_missing_cost_fail_cancel_b
 
     # 2. Failed dispatched HTTP 400 still retains reserved bound; pre-dispatch cap releases
     reg_err = _new_paid_reg("r2", 0.05)
-    reg_err.providers["openrouter"] = OpenRouterProvider(
-        api_key="or-test-key",
-        transport=httpx.MockTransport(lambda _: httpx.Response(400, text="bad request")),
-        spend_guard=reg_err.spend_guard,
+    reg_err.providers["openrouter"] = _attach_exact_mock_counter(
+        OpenRouterProvider(
+            api_key="or-test-key",
+            transport=httpx.MockTransport(lambda _: httpx.Response(400, text="bad request")),
+            spend_guard=reg_err.spend_guard,
+        )
     )
     with pytest.raises(NeuroRouteError):
         await reg_err.invoke("S", req, strict_live=True)
@@ -535,6 +642,9 @@ async def test_financial_guard_conservative_reconcile_missing_cost_fail_cancel_b
 
     # Pre-dispatch rejection (ledger cap=0) releases reservation to $0 spent
     reg_predisp = _new_paid_reg("r3", 0.05, ledger=ProviderCallLedger(max_calls=0))
+    reg_predisp.providers["openrouter"] = _attach_exact_mock_counter(
+        reg_predisp.providers["openrouter"]
+    )
     with pytest.raises(NeuroRouteError) as exc_budget:
         await reg_predisp.invoke("S", req, strict_live=True)
     assert exc_budget.value.code == ErrorCode.BUDGET_EXHAUSTED
@@ -550,7 +660,7 @@ async def test_financial_guard_conservative_reconcile_missing_cost_fail_cancel_b
         async def generate_once(self, _req):
             raise asyncio.CancelledError()
 
-    reg_cancel.providers["openrouter"] = _CancelProv()  # type: ignore[assignment]
+    reg_cancel.providers["openrouter"] = _attach_exact_mock_counter(_CancelProv())  # type: ignore[assignment]
     with pytest.raises(asyncio.CancelledError):
         await reg_cancel.invoke("S", req, strict_live=True)
     assert reg_cancel.spend_guard.spent_usd > 0.0
@@ -568,10 +678,12 @@ async def test_financial_guard_conservative_reconcile_missing_cost_fail_cancel_b
         )
 
     reg_breach = _new_paid_reg("r5", 0.05)
-    reg_breach.providers["openrouter"] = OpenRouterProvider(
-        api_key="or-test-key",
-        transport=httpx.MockTransport(overrun_handler),
-        spend_guard=reg_breach.spend_guard,
+    reg_breach.providers["openrouter"] = _attach_exact_mock_counter(
+        OpenRouterProvider(
+            api_key="or-test-key",
+            transport=httpx.MockTransport(overrun_handler),
+            spend_guard=reg_breach.spend_guard,
+        )
     )
     await reg_breach.invoke("S", req, strict_live=True)
     assert reg_breach.spend_guard.is_breached is True
@@ -582,10 +694,14 @@ async def test_financial_guard_conservative_reconcile_missing_cost_fail_cancel_b
     # 5. Guarded ProviderRegistry.stream_generate enforces spend bounds and reconciles
     sse = 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n'
     reg_stream = _new_paid_reg("r6", 0.05)
-    reg_stream.providers["openrouter"] = OpenRouterProvider(
-        api_key="or-test-key",
-        transport=httpx.MockTransport(lambda _: httpx.Response(200, content=sse.encode("utf-8"))),
-        spend_guard=reg_stream.spend_guard,
+    reg_stream.providers["openrouter"] = _attach_exact_mock_counter(
+        OpenRouterProvider(
+            api_key="or-test-key",
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, content=sse.encode("utf-8"))
+            ),
+            spend_guard=reg_stream.spend_guard,
+        )
     )
     chunks = [c async for c in reg_stream.stream_generate("S", req, strict_live=True)]
     assert "".join(chunks) == "hi"
@@ -601,11 +717,9 @@ async def test_f4_strict_upper_bound_blocks_missing_bounds_extreme_ratios_and_qu
     import base64
     import io
     from datetime import UTC, datetime, timedelta
-    from typing import Any
 
     from neuroroute.providers.base import (
         BillingVerificationEvidence,
-        PricingVerificationEvidence,
         compute_max_request_cost_usd,
         compute_upper_bound_input_tokens,
     )
@@ -624,7 +738,7 @@ async def test_f4_strict_upper_bound_blocks_missing_bounds_extreme_ratios_and_qu
         usd_per_1k_reasoning: float | None = 0.05,
         usd_per_image: float | None = 0.05,
         max_input_tokens: int = 2048,
-    ) -> tuple[Any, Any, PricingVerificationEvidence]:
+    ) -> tuple[Any, Any, SignedPricingAttestation]:
         cfg = load_config()
         cfg.provider_mode = "auto"
         cfg.policy.allow_paid_providers = allow_paid
@@ -636,9 +750,14 @@ async def test_f4_strict_upper_bound_blocks_missing_bounds_extreme_ratios_and_qu
         cfg.models.tiers["S"].usd_per_1k_out = 0.02
         cfg.models.tiers["S"].max_input_tokens = max_input_tokens
         cfg.models.tiers["S"].max_reasoning_tokens = 0
-        reg = ProviderRegistry(cfg, cache=ResponseCache(tmp_path / f"{sub}.db", enabled=False))
+        reg = ProviderRegistry(
+            cfg,
+            cache=ResponseCache(tmp_path / f"{sub}.db", enabled=False),
+            pricing_trust_roots=dict(_TEST_PRICING_ROOTS),
+        )
+        reg.providers["openrouter"] = _attach_exact_mock_counter(reg.providers["openrouter"])
         now = datetime.now(UTC)
-        ev = PricingVerificationEvidence(
+        ev = _sign_test_pricing(
             provider="openrouter",
             model_id=cfg.models.tiers["S"].model_id,
             usd_per_1k_in=0.01,
@@ -646,13 +765,10 @@ async def test_f4_strict_upper_bound_blocks_missing_bounds_extreme_ratios_and_qu
             usd_per_1k_reasoning=usd_per_1k_reasoning,
             usd_per_image=usd_per_image,
             max_input_tokens=max_input_tokens,
-            source="openrouter_pricing_api",
-            verified_at=now,
-            effective_date=now,
-            expires_at=now + timedelta(hours=1),
+            now=now,
         )
         if record_pricing:
-            reg.record_pricing_verification(ev)
+            reg.record_pricing_attestation(ev)
         return cfg, reg, ev
 
     # 1. Missing pricing verification blocks paid invocation even when YAML has rates
@@ -687,26 +803,39 @@ async def test_f4_strict_upper_bound_blocks_missing_bounds_extreme_ratios_and_qu
     assert ev_img_none.usd_per_image is None
 
     now_img = datetime.now(UTC)
-    ev_with_img = PricingVerificationEvidence(
+    ev_with_img = _sign_test_pricing(
         provider="openrouter",
         model_id=cfg_img.models.tiers["S"].model_id,
         usd_per_1k_in=0.01,
         usd_per_1k_out=0.02,
         usd_per_image=0.05,
         max_input_tokens=2048,
-        source="openrouter_pricing_api",
-        verified_at=now_img,
-        effective_date=now_img,
-        expires_at=now_img + timedelta(hours=1),
+        now=now_img,
+    )
+    img_req = GenerationRequest(
+        messages=[{"role": "user", "content": "describe"}],
+        max_tokens=50,
+        image_b64=img_uri,
     )
     cost_with_img = compute_max_request_cost_usd(
         cfg_img.models.tiers["S"],
-        GenerationRequest(
-            messages=[{"role": "user", "content": "describe"}],
-            max_tokens=50,
-            image_b64=img_uri,
-        ),
+        img_req,
         pricing_evidence=ev_with_img,
+        pricing_trust_roots=_TEST_PRICING_ROOTS,
+        token_count_result=TokenBoundResult(
+            tokens=300,
+            bound_kind="exact_provider_count",
+            provider="openrouter",
+            model_id=cfg_img.models.tiers["S"].model_id,
+            request_digest_sha256=compute_request_digest(
+                "openrouter",
+                cfg_img.models.tiers["S"].model_id,
+                img_req.messages,
+                image_b64=img_uri,
+            ),
+            image_count=1,
+            image_tokens_bounded=True,
+        ),
     )
     assert cost_with_img >= 0.05
 
@@ -728,7 +857,23 @@ async def test_f4_strict_upper_bound_blocks_missing_bounds_extreme_ratios_and_qu
     cfg_r.models.tiers["S"].max_reasoning_tokens = 1000
     cfg_r.models.tiers["S"].usd_per_1k_reasoning = 0.05
     r_req = GenerationRequest(messages=[{"role": "user", "content": "hi"}], max_tokens=100)
-    r_cost = compute_max_request_cost_usd(cfg_r.models.tiers["S"], r_req, pricing_evidence=ev_r)
+    r_cost = compute_max_request_cost_usd(
+        cfg_r.models.tiers["S"],
+        r_req,
+        pricing_evidence=ev_r,
+        pricing_trust_roots=_TEST_PRICING_ROOTS,
+        token_count_result=TokenBoundResult(
+            tokens=50,
+            bound_kind="exact_provider_count",
+            provider="openrouter",
+            model_id=cfg_r.models.tiers["S"].model_id,
+            request_digest_sha256=compute_request_digest(
+                "openrouter",
+                cfg_r.models.tiers["S"].model_id,
+                r_req.messages,
+            ),
+        ),
+    )
     assert r_cost >= 0.05  # includes 1000 reasoning tokens @ $0.05/1k
 
     seen_or_bodies: list[dict] = []
@@ -744,10 +889,12 @@ async def test_f4_strict_upper_bound_blocks_missing_bounds_extreme_ratios_and_qu
             },
         )
 
-    reg_r.providers["openrouter"] = OpenRouterProvider(
-        api_key="or-test-key",
-        transport=httpx.MockTransport(or_payload_handler),
-        spend_guard=reg_r.spend_guard,
+    reg_r.providers["openrouter"] = _attach_exact_mock_counter(
+        OpenRouterProvider(
+            api_key="or-test-key",
+            transport=httpx.MockTransport(or_payload_handler),
+            spend_guard=reg_r.spend_guard,
+        )
     )
     await reg_r.invoke("S", r_req, strict_live=True, allow_mock_fallback=False)
     assert seen_or_bodies[0]["max_tokens"] == 100
@@ -840,17 +987,14 @@ async def test_f4_strict_upper_bound_blocks_missing_bounds_extreme_ratios_and_qu
     cfg_rf.models.tiers["M"].usd_per_1k_out = 0.02
     cfg_rf.models.tiers["M"].max_input_tokens = 2048
     now_m = datetime.now(UTC)
-    reg_rf.record_pricing_verification(
-        PricingVerificationEvidence(
+    reg_rf.record_pricing_attestation(
+        _sign_test_pricing(
             provider="openrouter",
             model_id=cfg_rf.models.tiers["M"].model_id,
             usd_per_1k_in=0.01,
             usd_per_1k_out=0.02,
             max_input_tokens=2048,
-            source="openrouter_pricing_api",
-            verified_at=now_m,
-            effective_date=now_m,
-            expires_at=now_m + timedelta(hours=1),
+            now=now_m,
         )
     )
     rf_attempts = {"n": 0}
@@ -859,10 +1003,12 @@ async def test_f4_strict_upper_bound_blocks_missing_bounds_extreme_ratios_and_qu
         rf_attempts["n"] += 1
         return httpx.Response(429, text="rate limit")
 
-    reg_rf.providers["openrouter"] = OpenRouterProvider(
-        api_key="or-test-key",
-        transport=httpx.MockTransport(retry_then_cap),
-        spend_guard=reg_rf.spend_guard,
+    reg_rf.providers["openrouter"] = _attach_exact_mock_counter(
+        OpenRouterProvider(
+            api_key="or-test-key",
+            transport=httpx.MockTransport(retry_then_cap),
+            spend_guard=reg_rf.spend_guard,
+        )
     )
     with pytest.raises(NeuroRouteError) as exc_rf:
         await reg_rf.invoke(
@@ -885,9 +1031,7 @@ async def test_f4_cross_process_shared_sqlite_ledger_and_unshared_block(
     import os
     import subprocess
     import sys
-    from datetime import UTC, datetime, timedelta
-
-    from neuroroute.providers.base import PricingVerificationEvidence
+    from datetime import UTC, datetime
 
     # 1. Explicit unshared-worker / multi-host configuration must block paid execution
     unshared_guard = PaidSpendGuard(
@@ -903,20 +1047,20 @@ async def test_f4_cross_process_shared_sqlite_ledger_and_unshared_block(
     # 2. Spawn 4 concurrent OS processes sharing ONE SQLite spend_ledger.db under a $0.05 cap
     shared_db = tmp_path / "shared_spend.db"
     setup_guard = PaidSpendGuard(
-        allow_paid_providers=True, max_actual_cost_usd=0.05, spend_ledger_path=shared_db
+        allow_paid_providers=True,
+        max_actual_cost_usd=0.05,
+        spend_ledger_path=shared_db,
+        pricing_trust_roots=_TEST_PRICING_ROOTS,
     )
     now = datetime.now(UTC)
-    setup_guard.record_pricing_verification(
-        PricingVerificationEvidence(
+    setup_guard.record_pricing_attestation(
+        _sign_test_pricing(
             provider="openrouter",
             model_id="m",
             usd_per_1k_in=0.01,
             usd_per_1k_out=0.02,
             max_input_tokens=4096,
-            source="openrouter_pricing_api",
-            verified_at=now,
-            effective_date=now,
-            expires_at=now + timedelta(hours=1),
+            now=now,
         )
     )
     backend_dir = str(Path(__file__).resolve().parents[1])
@@ -926,13 +1070,24 @@ from neuroroute.providers.base import PaidSpendGuard
 from neuroroute.core.schemas import NeuroRouteError
 
 db = pathlib.Path(os.environ['SHARED_DB'])
-guard = PaidSpendGuard(allow_paid_providers=True, max_actual_cost_usd=0.05, spend_ledger_path=db)
+guard = PaidSpendGuard(
+    allow_paid_providers=True,
+    max_actual_cost_usd=0.05,
+    spend_ledger_path=db,
+    pricing_trust_roots={'test-pricing-k1': b'test-pricing-secret-value-round4'},
+)
 
 async def run():
     ok = 0
     for _ in range(3):
         try:
-            r = await guard.check_and_reserve('openrouter', 'm', 'paid', estimated_cost_usd=0.015)
+            r = await guard.check_and_reserve(
+                'openrouter',
+                'm',
+                'paid',
+                estimated_cost_usd=0.015,
+                token_bound_kind='exact_provider_count',
+            )
             await asyncio.sleep(0.05)
             await guard.mark_dispatched(r.reservation_id)
             await guard.reconcile(
@@ -1034,10 +1189,12 @@ async def test_f4_round3_structured_bounds_pricing_tpm_ids_crash_and_streaming(
         tools=tools_def,
         tool_choice="auto",
     )
-    assert est_or.estimation_mode == "conservative_byte_framing_estimate"
+    assert est_or.bound_kind == "conservative_estimate"
+    assert est_or.estimation_mode == "conservative_estimate"
     assert est_or.image_count == 1
+    assert est_or.image_tokens_bounded is False
     assert est_or.tool_schema_tokens > 64
-    assert est_or.tokens > 800
+    assert est_or.tokens > 200
 
     # Unsupported content part type / unsupported provider / Gemini+tools must fail closed
     with pytest.raises(NeuroRouteError):
@@ -1054,7 +1211,7 @@ async def test_f4_round3_structured_bounds_pricing_tpm_ids_crash_and_streaming(
             [{"role": "user", "content": "hi"}], provider="gemini", tools=tools_def
         )
 
-    # B. Explicit PricingVerificationEvidence (no silent reasoning fallback, trusted sources)
+    # B. Explicit SignedPricingAttestation (no silent reasoning fallback)
     tier_paid = ModelTierConfig(
         provider="openrouter",
         model_id="openai/gpt-oss-120b",
@@ -1066,27 +1223,36 @@ async def test_f4_round3_structured_bounds_pricing_tpm_ids_crash_and_streaming(
         max_reasoning_tokens=500,
     )
     # Missing reasoning pricing MUST fail even though usd_per_1k_out=0.02 exists!
-    ev_no_reason = PricingVerificationEvidence(
+    ev_no_reason = _sign_test_pricing(
         provider="openrouter",
         model_id="openai/gpt-oss-120b",
         usd_per_1k_in=0.01,
         usd_per_1k_out=0.02,
         usd_per_1k_reasoning=None,
         max_input_tokens=4096,
-        source="openrouter_pricing_api",
-        verified_at=now,
-        effective_date=now,
-        expires_at=now + timedelta(hours=1),
+        now=now,
     )
     with pytest.raises(NeuroRouteError, match="usd_per_1k_reasoning"):
         compute_max_request_cost_usd(
             tier_paid,
             GenerationRequest(messages=[{"role": "user", "content": "hi"}], max_tokens=50),
             pricing_evidence=ev_no_reason,
+            pricing_trust_roots=_TEST_PRICING_ROOTS,
+            token_count_result=TokenBoundResult(
+                tokens=50,
+                bound_kind="exact_provider_count",
+                provider="openrouter",
+                model_id="openai/gpt-oss-120b",
+                request_digest_sha256=compute_request_digest(
+                    "openrouter",
+                    "openai/gpt-oss-120b",
+                    [{"role": "user", "content": "hi"}],
+                ),
+            ),
         )
 
-    # Untrusted source & non-USD currency rejected
-    with pytest.raises(ValueError, match="Untrusted pricing verification source"):
+    # Unsigned PricingVerificationEvidence rejected
+    with pytest.raises(ValueError, match="Unsigned PricingVerificationEvidence"):
         PaidSpendGuard(
             allow_paid_providers=True, max_actual_cost_usd=1.0, spend_ledger_path=tmp_path / "b.db"
         ).record_pricing_verification(
@@ -1196,23 +1362,27 @@ asyncio.run(main())
     # D. Exact reservation_id lookup (equal-value reservations do not collide; duplicate rejected)
     id_db = tmp_path / "id_ledger.db"
     id_guard = PaidSpendGuard(
-        allow_paid_providers=True, max_actual_cost_usd=1.0, spend_ledger_path=id_db
+        allow_paid_providers=True,
+        max_actual_cost_usd=1.0,
+        spend_ledger_path=id_db,
+        pricing_trust_roots=_TEST_PRICING_ROOTS,
     )
-    id_guard.record_pricing_verification(
-        PricingVerificationEvidence(
+    id_guard.record_pricing_attestation(
+        _sign_test_pricing(
             provider="openrouter",
             model_id="m-eq",
             usd_per_1k_in=0.01,
             usd_per_1k_out=0.02,
             max_input_tokens=4096,
-            source="openrouter_pricing_api",
-            verified_at=now,
-            effective_date=now,
-            expires_at=now + timedelta(hours=1),
+            now=now,
         )
     )
-    r_a = await id_guard.check_and_reserve("openrouter", "m-eq", "paid", 0.015)
-    r_b = await id_guard.check_and_reserve("openrouter", "m-eq", "paid", 0.015)
+    r_a = await id_guard.check_and_reserve(
+        "openrouter", "m-eq", "paid", 0.015, token_bound_kind="exact_provider_count"
+    )
+    r_b = await id_guard.check_and_reserve(
+        "openrouter", "m-eq", "paid", 0.015, token_bound_kind="exact_provider_count"
+    )
     assert r_a.reservation_id != r_b.reservation_id
     await id_guard.mark_dispatched(r_b.reservation_id)
     await id_guard.reconcile(
@@ -1234,7 +1404,9 @@ asyncio.run(main())
     assert released == [r_a.reservation_id]
     assert id_guard.reserved_usd == 0.0
 
-    r_crash = await id_guard.check_and_reserve("openrouter", "m-eq", "paid", 0.02)
+    r_crash = await id_guard.check_and_reserve(
+        "openrouter", "m-eq", "paid", 0.02, token_bound_kind="exact_provider_count"
+    )
     await id_guard.mark_dispatched(r_crash.reservation_id)
     assert await id_guard.recover_never_dispatched_reservations() == []
     assert id_guard.reserved_usd == pytest.approx(0.02)
@@ -1256,22 +1428,24 @@ asyncio.run(main())
     cfg_no_ledger.models.tiers["S"].provider = "openrouter"
     cfg_no_ledger.models.tiers["S"].billing = "paid"
     reg_no_ledger = ProviderRegistry(
-        cfg_no_ledger, cache=ResponseCache(tmp_path / "cache_only.db", enabled=False)
+        cfg_no_ledger,
+        cache=ResponseCache(tmp_path / "cache_only.db", enabled=False),
+        pricing_trust_roots=dict(_TEST_PRICING_ROOTS),
     )
-    reg_no_ledger.record_pricing_verification(
-        PricingVerificationEvidence(
+    reg_no_ledger.providers["openrouter"] = _attach_exact_mock_counter(
+        reg_no_ledger.providers["openrouter"]
+    )
+    reg_no_ledger.record_pricing_attestation(
+        _sign_test_pricing(
             provider="openrouter",
             model_id=cfg_no_ledger.models.tiers["S"].model_id,
             usd_per_1k_in=0.01,
             usd_per_1k_out=0.02,
             max_input_tokens=4096,
-            source="openrouter_pricing_api",
-            verified_at=now,
-            effective_date=now,
-            expires_at=now + timedelta(hours=1),
+            now=now,
         )
     )
-    with pytest.raises(NeuroRouteError, match="shared spend_ledger_path"):
+    with pytest.raises(NeuroRouteError, match="spend_ledger_path"):
         await reg_no_ledger.invoke(
             "S",
             GenerationRequest(messages=[{"role": "user", "content": "hi"}], max_tokens=50),
@@ -1298,19 +1472,20 @@ asyncio.run(main())
     cfg_st.models.tiers["S"].fallback_chain = ["M"]
     cfg_st.models.tiers["M"].provider = "openrouter"
     cfg_st.models.tiers["M"].billing = "paid"
-    reg_st = ProviderRegistry(cfg_st, cache=ResponseCache(tmp_path / "sc1.db", enabled=False))
+    reg_st = ProviderRegistry(
+        cfg_st,
+        cache=ResponseCache(tmp_path / "sc1.db", enabled=False),
+        pricing_trust_roots=dict(_TEST_PRICING_ROOTS),
+    )
     for t_name in ("S", "M"):
-        reg_st.record_pricing_verification(
-            PricingVerificationEvidence(
+        reg_st.record_pricing_attestation(
+            _sign_test_pricing(
                 provider="openrouter",
                 model_id=cfg_st.models.tiers[t_name].model_id,
                 usd_per_1k_in=0.01,
                 usd_per_1k_out=0.02,
                 max_input_tokens=4096,
-                source="openrouter_pricing_api",
-                verified_at=now,
-                effective_date=now,
-                expires_at=now + timedelta(hours=1),
+                now=now,
             )
         )
 
@@ -1325,10 +1500,12 @@ asyncio.run(main())
             b"data: [DONE]\n\n",
         )
 
-    reg_st.providers["openrouter"] = OpenRouterProvider(
-        api_key="or-test-key",
-        transport=httpx.MockTransport(stream_fb_handler),
-        spend_guard=reg_st.spend_guard,
+    reg_st.providers["openrouter"] = _attach_exact_mock_counter(
+        OpenRouterProvider(
+            api_key="or-test-key",
+            transport=httpx.MockTransport(stream_fb_handler),
+            spend_guard=reg_st.spend_guard,
+        )
     )
     st_req = GenerationRequest(messages=[{"role": "user", "content": "stream"}], max_tokens=100)
     fb_chunks = [c async for c in reg_st.stream_generate("S", st_req, strict_live=True)]
@@ -1341,31 +1518,34 @@ asyncio.run(main())
 
     # Client cancellation mid-stream retains conservative spend accounting
     cfg_st.policy.shared_spend_ledger_path = str(tmp_path / "stream_cancel.db")
-    reg_sc = ProviderRegistry(cfg_st, cache=ResponseCache(tmp_path / "sc2.db", enabled=False))
-    reg_sc.record_pricing_verification(
-        PricingVerificationEvidence(
+    reg_sc = ProviderRegistry(
+        cfg_st,
+        cache=ResponseCache(tmp_path / "sc2.db", enabled=False),
+        pricing_trust_roots=dict(_TEST_PRICING_ROOTS),
+    )
+    reg_sc.record_pricing_attestation(
+        _sign_test_pricing(
             provider="openrouter",
             model_id=cfg_st.models.tiers["S"].model_id,
             usd_per_1k_in=0.01,
             usd_per_1k_out=0.02,
             max_input_tokens=4096,
-            source="openrouter_pricing_api",
-            verified_at=now,
-            effective_date=now,
-            expires_at=now + timedelta(hours=1),
+            now=now,
         )
     )
-    reg_sc.providers["openrouter"] = OpenRouterProvider(
-        api_key="or-test-key",
-        transport=httpx.MockTransport(
-            lambda _: httpx.Response(
-                200,
-                content=b'data: {"choices":[{"delta":{"content":"c1"}}]}\n\n'
-                b'data: {"choices":[{"delta":{"content":"c2"}}]}\n\n'
-                b"data: [DONE]\n\n",
-            )
-        ),
-        spend_guard=reg_sc.spend_guard,
+    reg_sc.providers["openrouter"] = _attach_exact_mock_counter(
+        OpenRouterProvider(
+            api_key="or-test-key",
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(
+                    200,
+                    content=b'data: {"choices":[{"delta":{"content":"c1"}}]}\n\n'
+                    b'data: {"choices":[{"delta":{"content":"c2"}}]}\n\n'
+                    b"data: [DONE]\n\n",
+                )
+            ),
+            spend_guard=reg_sc.spend_guard,
+        )
     )
     gen = reg_sc.stream_generate("S", st_req, strict_live=True)
     first = await anext(gen)
@@ -1377,28 +1557,28 @@ asyncio.run(main())
     # Injected reconciliation failure during stream retains conservative reserved_usd exposure!
     cfg_st.models.tiers["S"].fallback_chain = []
     cfg_st.policy.shared_spend_ledger_path = str(tmp_path / "stream_rec_fail.db")
-    reg_rf = ProviderRegistry(cfg_st, cache=ResponseCache(tmp_path / "sc3.db", enabled=False))
-    reg_rf.record_pricing_verification(
-        PricingVerificationEvidence(
+    reg_rf = ProviderRegistry(
+        cfg_st,
+        cache=ResponseCache(tmp_path / "sc3.db", enabled=False),
+        pricing_trust_roots=dict(_TEST_PRICING_ROOTS),
+    )
+    reg_rf.record_pricing_attestation(
+        _sign_test_pricing(
             provider="openrouter",
             model_id=cfg_st.models.tiers["S"].model_id,
             usd_per_1k_in=0.01,
             usd_per_1k_out=0.02,
             max_input_tokens=4096,
-            source="openrouter_pricing_api",
-            verified_at=now,
-            effective_date=now,
-            expires_at=now + timedelta(hours=1),
+            now=now,
         )
     )
-    reg_rf.providers["openrouter"] = OpenRouterProvider(
-        api_key="or-test-key",
-        transport=httpx.MockTransport(
-            lambda _: httpx.Response(
-                200, content=b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n'
-            )
-        ),
-        spend_guard=reg_rf.spend_guard,
+    sse_ok = b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n'
+    reg_rf.providers["openrouter"] = _attach_exact_mock_counter(
+        OpenRouterProvider(
+            api_key="or-test-key",
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, content=sse_ok)),
+            spend_guard=reg_rf.spend_guard,
+        )
     )
 
     async def _boom_reconcile(*args, **kwargs):
