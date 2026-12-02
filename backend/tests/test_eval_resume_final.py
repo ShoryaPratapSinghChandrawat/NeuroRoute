@@ -642,3 +642,179 @@ print(res['status'])
     # Live lock file was never created during mock tests
     assert not lock_path_for(root, "live").exists()
 
+
+def _replace_with_v2_dataset_and_manifest(root: Path) -> str:
+    """Replace synthetic dataset/meta/manifest with a valid, consistent V2 snapshot."""
+    import subprocess
+
+    from neuroroute.core.config import load_config
+    from neuroroute.eval.dataset_builder import (
+        compute_dataset_version_from_file,
+        compute_test_group_hash,
+        load_dataset,
+    )
+    from neuroroute.eval.freeze import create_freeze_manifest
+
+    v2_items = [
+        {
+            "id": "SYN_TR_1",
+            "group_id": "g_tr_1",
+            "split": "train",
+            "category": "A",
+            "risk": "low",
+            "query": "Compute 2 + 2.",
+            "gold": "4",
+            "grader": "numeric",
+            "should_abstain": False,
+        },
+        {
+            "id": "SYN_VA_1",
+            "group_id": "g_va_1",
+            "split": "val",
+            "category": "A",
+            "risk": "low",
+            "query": "Compute 3 + 3.",
+            "gold": "6",
+            "grader": "numeric",
+            "should_abstain": False,
+        },
+        {
+            "id": "V2_TE_101",
+            "group_id": "g_v2_101",
+            "split": "test",
+            "category": "A",
+            "risk": "low",
+            "query": "Compute 100 + 1.",
+            "gold": "101",
+            "grader": "numeric",
+            "should_abstain": False,
+        },
+        {
+            "id": "V2_TE_202",
+            "group_id": "g_v2_202",
+            "split": "test",
+            "category": "A",
+            "risk": "low",
+            "query": "Compute 200 + 2.",
+            "gold": "202",
+            "grader": "numeric",
+            "should_abstain": False,
+        },
+    ]
+    ds_file = root / "backend" / "data" / "eval" / "dataset.jsonl"
+    ds_file.write_text("\n".join(json.dumps(x) for x in v2_items) + "\n", encoding="utf-8")
+    all_v2 = load_dataset(root)
+    meta_v2 = {
+        "dataset_version": compute_dataset_version_from_file(ds_file),
+        "test_group_hash": compute_test_group_hash(all_v2),
+    }
+    (root / "backend" / "data" / "eval" / "dataset_meta.json").write_text(
+        json.dumps(meta_v2, indent=2) + "\n", encoding="utf-8"
+    )
+    subprocess.run(
+        [
+            "git",
+            "add",
+            "backend/data/eval/dataset.jsonl",
+            "backend/data/eval/dataset_meta.json",
+        ],
+        cwd=root,
+        check=True,
+    )
+    subprocess.run(["git", "commit", "-q", "-m", "v2 dataset"], cwd=root, check=True)
+    cfg = load_config(project_root=root)
+    v2_manifest = create_freeze_manifest(cfg, mock=True, allow_dirty=False)["manifest"]
+    return str(v2_manifest["manifest_hash"])
+
+
+def test_f1_in_guard_snapshot_reload_prevents_stale_eval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 3 F1: run_final_test_eval reloads and verifies dataset INSIDE ExclusiveProcessGuard."""
+    import asyncio
+
+    import neuroroute.eval.preflight as pf_mod
+    import neuroroute.eval.run_eval as run_eval_mod
+    from neuroroute.components.retriever import HybridRetriever
+    from neuroroute.core.config import load_config
+    from neuroroute.eval.freeze import create_freeze_manifest
+    from neuroroute.eval.preflight import lock_path_for
+    from neuroroute.providers.registry import ProviderRegistry
+
+    root = _make_synthetic_final_repo(tmp_path)
+    monkeypatch.setenv("NEUROROUTE_ROOT", str(root))
+    monkeypatch.setenv("NEUROROUTE_PROVIDER_MODE", "mock")
+    cfg = load_config(project_root=root)
+    v1_manifest = create_freeze_manifest(cfg, mock=True, allow_dirty=False)["manifest"]
+    v1_manifest_hash = str(v1_manifest["manifest_hash"])
+    reg = ProviderRegistry(cfg)
+    ret = HybridRetriever(root / "backend/data/kb_docs", root / "backend/data/index", cfg.retrieval)
+    ret.load_or_build()
+
+    # Scenario A: Swap dataset + meta + manifest AFTER pre-guard preflight, BEFORE guarded preflight
+    swapped_manifest_holder: dict[str, str] = {}
+    orig_guard_enter = pf_mod.ExclusiveProcessGuard.__enter__
+
+    def _swap_on_guard_enter(self):
+        if not swapped_manifest_holder:
+            swapped_manifest_holder["v2_hash"] = _replace_with_v2_dataset_and_manifest(root)
+        return orig_guard_enter(self)
+
+    monkeypatch.setattr(pf_mod.ExclusiveProcessGuard, "__enter__", _swap_on_guard_enter)
+    res_a = asyncio.run(
+        run_eval_mod.run_final_test_eval(
+            cfg, reg, ret, provider_mode="mock", modes=["fixed_small"]
+        )
+    )
+    assert res_a["status"] == "COMPLETED"
+    v2_hash = swapped_manifest_holder["v2_hash"]
+    assert v2_hash != v1_manifest_hash
+    # Lock MUST bind to V2 manifest, and evaluated records MUST ONLY be V2 items (not SYN_TE_1/2)
+    assert res_a["lock"]["manifest_hash"] == v2_hash
+    runs_file = root / "results" / "final_mock" / "runs_fixed_small.mock.jsonl"
+    eval_ids = [
+        json.loads(ln)["id"]
+        for ln in runs_file.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert eval_ids == ["V2_TE_101", "V2_TE_202"]
+    assert "SYN_TE_1" not in eval_ids and "SYN_TE_2" not in eval_ids
+
+    # Scenario B: If in-guard load_dataset returns a stale snapshot vs guarded preflight manifest,
+    # run_final_test_eval fails closed BEFORE acquiring lock or marking complete.
+    monkeypatch.undo()
+    monkeypatch.setenv("NEUROROUTE_ROOT", str(root))
+    monkeypatch.setenv("NEUROROUTE_PROVIDER_MODE", "mock")
+    mock_lock_p = lock_path_for(root, "mock")
+    if mock_lock_p.exists():
+        mock_lock_p.unlink()
+    if runs_file.exists():
+        runs_file.unlink()
+
+    stale_v1_items = run_eval_mod.load_dataset(root, allow_build=False)
+    for it in stale_v1_items:
+        if it.split == "test":
+            it.id = it.id.replace("V2_TE_", "STALE_TE_")
+    calls_in_load = {"n": 0}
+    orig_load_in_mod = run_eval_mod.load_dataset
+
+    def _stale_load(*args, **kwargs):
+        calls_in_load["n"] += 1
+        return stale_v1_items
+
+    monkeypatch.setattr(run_eval_mod, "load_dataset", _stale_load)
+    # Guarded preflight sees real V2 file via preflight.load_dataset, while in-guard reload sees
+    # stale snapshot -> MUST reject snapshot mismatch and leave lock absent / incomplete!
+    res_b = asyncio.run(
+        run_eval_mod.run_final_test_eval(
+            cfg, reg, ret, provider_mode="mock", modes=["fixed_small"]
+        )
+    )
+    assert calls_in_load["n"] >= 1
+    assert res_b["status"] == "PREFLIGHT_FAILED"
+    assert any("snapshot mismatch" in e.lower() for e in res_b["preflight"]["errors"])
+    assert not mock_lock_p.exists()
+    assert not runs_file.exists()
+    _ = orig_load_in_mod
+
+

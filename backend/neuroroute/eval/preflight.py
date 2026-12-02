@@ -457,6 +457,7 @@ def run_preflight(
     all_items = []
     recomputed_tgh: str | None = None
     recomputed_ds_ver: str | None = None
+    recomputed_items_hash: str | None = None
     if not dataset_path.is_file():
         errors.append(f"Protected evaluation dataset missing: {dataset_path.name}")
     else:
@@ -464,6 +465,9 @@ def run_preflight(
             all_items = load_dataset(config.project_root, allow_build=False)
             recomputed_tgh = compute_test_group_hash(all_items)
             recomputed_ds_ver = compute_dataset_version_from_file(dataset_path)
+            recomputed_items_hash = hashlib.sha256(
+                "\n".join(it.model_dump_json() for it in all_items).encode("utf-8")
+            ).hexdigest()[:32]
         except (OSError, UnicodeDecodeError, ValueError) as exc:
             errors.append(f"Protected evaluation dataset unreadable or invalid: {exc}")
 
@@ -524,6 +528,7 @@ def run_preflight(
         else:
             warnings.append(msg)
 
+    valid_ok = valid_manifest is not None and not errors
     return {
         "ok": len(errors) == 0,
         "provider_mode": provider_mode,
@@ -531,7 +536,10 @@ def run_preflight(
         "warnings": warnings,
         "estimated_calls": total_est,
         "lock_path": str(l_path),
-        "manifest_hash": valid_manifest.manifest_hash if (valid_manifest and not errors) else None,
+        "manifest_hash": valid_manifest.manifest_hash if valid_ok else None,
+        "dataset_version": valid_manifest.dataset_version if valid_ok else None,
+        "test_group_hash": valid_manifest.test_group_hash if valid_ok else None,
+        "items_snapshot_hash": recomputed_items_hash if valid_ok else None,
     }
 
 

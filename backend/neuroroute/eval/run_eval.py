@@ -721,6 +721,10 @@ async def run_final_test_eval(
     NEVER calls calibrate_retrieval, tune_policy_on_validation, run_oracle,
     or run_full_validation_eval. Only operates on split='test'.
     """
+    from neuroroute.eval.dataset_builder import (
+        compute_dataset_version_from_file,
+        compute_test_group_hash,
+    )
     from neuroroute.eval.preflight import (
         ExclusiveProcessGuard,
         acquire_test_lock,
@@ -750,7 +754,6 @@ async def run_final_test_eval(
             "charts": [],
         }
 
-    test_items = load_dataset(config.project_root, split="test", allow_build=False)
     selected_modes = list(modes or CORE_MODES)
     trusted_router_path = (
         config.project_root / "backend" / "data" / "models" / "trusted" / "router.joblib"
@@ -763,7 +766,8 @@ async def run_final_test_eval(
         active_modes.append("adaptive_trained")
 
     if dry_run:
-        est = estimate_eval_calls(test_items, active_modes)
+        dry_test_items = load_dataset(config.project_root, split="test", allow_build=False)
+        est = estimate_eval_calls(dry_test_items, active_modes)
         return {
             **est,
             "split": "test",
@@ -793,6 +797,63 @@ async def run_final_test_eval(
                 "modes": {},
                 "charts": [],
             }
+
+        # Reload and validate the dataset snapshot ONLY inside the exclusive guard
+        import hashlib
+
+        dataset_path = config.project_root / "backend" / "data" / "eval" / "dataset.jsonl"
+        try:
+            all_items_guard = load_dataset(config.project_root, allow_build=False)
+            guard_tgh = compute_test_group_hash(all_items_guard)
+            guard_ds_ver = compute_dataset_version_from_file(dataset_path)
+            guard_items_hash = hashlib.sha256(
+                "\n".join(it.model_dump_json() for it in all_items_guard).encode("utf-8")
+            ).hexdigest()[:32]
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            pf = {
+                **pf,
+                "ok": False,
+                "errors": [
+                    *pf.get("errors", []),
+                    f"In-guard dataset snapshot load failed: {exc}",
+                ],
+            }
+            return {
+                "split": "test",
+                "provider_mode": provider_mode,
+                "status": "PREFLIGHT_FAILED",
+                "preflight": pf,
+                "modes": {},
+                "charts": [],
+            }
+
+        pf_ds_ver = pf.get("dataset_version")
+        pf_tgh = pf.get("test_group_hash")
+        pf_items_hash = pf.get("items_snapshot_hash")
+        if (
+            not pf_ds_ver
+            or not pf_tgh
+            or not pf_items_hash
+            or guard_ds_ver != pf_ds_ver
+            or guard_tgh != pf_tgh
+            or guard_items_hash != pf_items_hash
+        ):
+            err = (
+                "In-guard dataset snapshot mismatch vs guarded preflight manifest: "
+                f"snapshot=({guard_ds_ver}, {guard_tgh}, {guard_items_hash}), "
+                f"preflight=({pf_ds_ver}, {pf_tgh}, {pf_items_hash})."
+            )
+            pf = {**pf, "ok": False, "errors": [*pf.get("errors", []), err]}
+            return {
+                "split": "test",
+                "provider_mode": provider_mode,
+                "status": "PREFLIGHT_FAILED",
+                "preflight": pf,
+                "modes": {},
+                "charts": [],
+            }
+
+        test_items = [it for it in all_items_guard if it.split == "test"]
 
         manifest_hash = str(pf.get("manifest_hash") or "")
         target_results_dir = (
