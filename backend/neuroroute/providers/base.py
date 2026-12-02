@@ -51,6 +51,14 @@ TRUSTED_PRICING_SOURCES = frozenset(
         "signed_pricing_attestation",
     }
 )
+TRUSTED_CAPABILITY_SOURCES = frozenset(
+    {
+        "safe_generation_probe",
+        "bounded_generation_check",
+        "provider_generation_probe",
+        "provider_invoke_receipt",
+    }
+)
 _CONSERVATIVE_IMAGE_TOKENS = 765
 _OPENAI_ALLOWED_ROLES = frozenset({"system", "user", "assistant", "tool", "developer"})
 _OPENAI_ALLOWED_MSG_KEYS = frozenset({"role", "content", "name", "tool_call_id", "tool_calls"})
@@ -113,6 +121,19 @@ class BillingVerificationEvidence(BaseModel):
     free_rpm_limit: int | None = None
     free_rpd_limit: int | None = None
     free_tpm_limit: int | None = None
+
+
+class GenerationCapabilityEvidence(BaseModel):
+    """TTL-bounded operational generation capability evidence (separate from model listing)."""
+
+    provider: str
+    model_id: str
+    capable: bool
+    status: Literal["verified", "denied_or_unsupported"] = "verified"
+    source: str
+    verified_at: datetime
+    expires_at: datetime
+    reason: str = "ok"
 
 
 class PricingVerificationEvidence(BaseModel):
@@ -741,6 +762,21 @@ class PaidSpendGuard:
                             "ALTER TABLE free_quota_counters ADD COLUMN tokens_used "
                             "INTEGER NOT NULL DEFAULT 0"
                         )
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS generation_capabilities (
+                            provider TEXT NOT NULL,
+                            model_id TEXT NOT NULL,
+                            capable INTEGER NOT NULL,
+                            status TEXT NOT NULL,
+                            source TEXT NOT NULL,
+                            verified_at TEXT NOT NULL,
+                            expires_at TEXT NOT NULL,
+                            reason TEXT NOT NULL,
+                            PRIMARY KEY (provider, model_id)
+                        )
+                        """
+                    )
                 return
             except sqlite3.OperationalError:
                 if attempt == 19:
@@ -1048,6 +1084,130 @@ class PaidSpendGuard:
         except ValueError as exc:
             return {"verified": False, "reason": str(exc), "source": row["source"]}
         return {"verified": True, "reason": "ok", "evidence": ev}
+
+    def record_generation_capability(self, evidence: GenerationCapabilityEvidence) -> None:
+        """Persist TTL-bounded operational generation capability evidence (NOT list_models)."""
+        if not evidence.provider.strip() or not evidence.model_id.strip():
+            raise ValueError("Generation capability requires non-empty provider and model_id.")
+        src = evidence.source.strip().lower()
+        if src not in TRUSTED_CAPABILITY_SOURCES:
+            raise ValueError(
+                f"Untrusted generation capability source {evidence.source!r}; "
+                "model listing cannot assert generation capability."
+            )
+        if _normalize_dt(evidence.expires_at) <= _normalize_dt(evidence.verified_at):
+            raise ValueError("Generation capability expires_at must be after verified_at.")
+        if not evidence.capable and evidence.status == "verified":
+            raise ValueError("Cannot record status='verified' when capable=False.")
+        if evidence.capable and evidence.status == "denied_or_unsupported":
+            raise ValueError("Cannot record status='denied_or_unsupported' when capable=True.")
+
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO generation_capabilities (
+                        provider, model_id, capable, status, source,
+                        verified_at, expires_at, reason
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        evidence.provider,
+                        evidence.model_id,
+                        1 if evidence.capable else 0,
+                        evidence.status,
+                        evidence.source,
+                        _normalize_dt(evidence.verified_at).isoformat(),
+                        _normalize_dt(evidence.expires_at).isoformat(),
+                        evidence.reason,
+                    ),
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+    def get_generation_capability(
+        self,
+        provider: str,
+        model_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Inspect whether generation capability is verified, denied, expired, or unverified."""
+        if provider == "mock":
+            return {
+                "verified": True,
+                "capable": True,
+                "status": "verified",
+                "expired": False,
+                "source": "mock_local",
+                "reason": "ok",
+            }
+        cur_now = _normalize_dt(now or datetime.now(UTC))
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT provider, model_id, capable, status, source,
+                       verified_at, expires_at, reason
+                FROM generation_capabilities
+                WHERE provider = ? AND model_id = ?
+                """,
+                (provider, model_id),
+            ).fetchone()
+        if row is None:
+            return {
+                "verified": False,
+                "capable": False,
+                "status": "unverified",
+                "expired": False,
+                "source": None,
+                "reason": "no_generation_capability_evidence",
+            }
+        if str(row["source"]).strip().lower() not in TRUSTED_CAPABILITY_SOURCES:
+            return {
+                "verified": False,
+                "capable": False,
+                "status": "unverified",
+                "expired": False,
+                "source": row["source"],
+                "reason": "untrusted_capability_source",
+            }
+        expires = _normalize_dt(datetime.fromisoformat(row["expires_at"]))
+        if expires <= cur_now:
+            return {
+                "verified": False,
+                "capable": False,
+                "status": "expired",
+                "expired": True,
+                "source": row["source"],
+                "verified_at": row["verified_at"],
+                "expires_at": row["expires_at"],
+                "reason": "generation_capability_expired",
+            }
+        is_cap = bool(int(row["capable"])) and row["status"] == "verified"
+        if not is_cap:
+            return {
+                "verified": False,
+                "capable": False,
+                "status": "denied_or_unsupported",
+                "expired": False,
+                "source": row["source"],
+                "verified_at": row["verified_at"],
+                "expires_at": row["expires_at"],
+                "reason": row["reason"] or "denied_or_unsupported",
+            }
+        return {
+            "verified": True,
+            "capable": True,
+            "status": "verified",
+            "expired": False,
+            "source": row["source"],
+            "verified_at": row["verified_at"],
+            "expires_at": row["expires_at"],
+            "reason": row["reason"] or "ok",
+        }
 
     def check_free_billing_eligible(
         self,

@@ -68,6 +68,8 @@ def _cmd_health(args: argparse.Namespace) -> int:
         f"Indep. Verif. : {info['independent_verifier_available']} "
         f"(simulated={vs.get('simulated_verifier_available')}, "
         f"live={vs.get('live_independent_verifier_available')}, "
+        f"list_ok={vs.get('model_list_probe_success')}, "
+        f"gen_cap={vs.get('generation_capability_status')}, "
         f"probe_ok={vs.get('operational_probe_success')}, "
         f"expired={vs.get('operational_probe_expired')}, "
         f"access={vs.get('model_accessibility_status')}, "

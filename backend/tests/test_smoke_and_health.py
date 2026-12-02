@@ -94,7 +94,10 @@ async def test_health_models_verifier_eligibility_distinguishes_checks(
     """F7: independent_verifier_available requires probe TTL, verified billing, & real families."""
     from datetime import UTC, datetime, timedelta
 
-    from neuroroute.providers.base import BillingVerificationEvidence
+    from neuroroute.providers.base import (
+        BillingVerificationEvidence,
+        GenerationCapabilityEvidence,
+    )
     from neuroroute.providers.cache import ResponseCache
 
     monkeypatch.setenv("GROQ_API_KEY", "dummy-groq")
@@ -119,9 +122,12 @@ async def test_health_models_verifier_eligibility_distinguishes_checks(
     vs_u = info_unverified["verifier_status"]
     assert vs_u["configured"] is True
     assert vs_u["credential_configured"] is True
+    assert vs_u["model_list_probe_success"] is False
+    assert vs_u["generation_capability_verified"] is False
+    assert vs_u["generation_capability_status"] == "unverified"
     assert vs_u["operational_probe_success"] is False
     assert vs_u["operational_probe_timestamp"] is None
-    assert vs_u["model_accessible"] is None
+    assert vs_u["account_model_list_accessible"] is None
     assert vs_u["model_accessibility_status"] == "unverified"
     assert info_unverified["independent_verifier_available"] is False
 
@@ -131,14 +137,17 @@ async def test_health_models_verifier_eligibility_distinguishes_checks(
     reg.providers["groq"].list_models = AsyncMock(return_value=[l_id])
     reg.providers["gemini"].list_models = AsyncMock(return_value=[v_id])
 
-    # 3. Raw YAML billing='free' without verification -> billing_verified=False -> blocked
+    # 3. Raw YAML billing='free' + list_models ONLY -> list accessible, NOT operational!
     cfg.models.tiers["L"].billing = "free"
     cfg.models.tiers["V"].billing = "free"
     t0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
     info_yaml_free = await reg.health_models(query_live=True, probe_ttl_s=60.0, now=t0)
     vs_yf = info_yaml_free["verifier_status"]
-    assert vs_yf["model_accessible"] is True
-    assert vs_yf["operational_probe_success"] is True
+    assert vs_yf["account_model_list_accessible"] is True
+    assert vs_yf["model_list_probe_success"] is True
+    assert vs_yf["generation_capability_verified"] is False
+    assert vs_yf["generation_capability_status"] == "unverified"
+    assert vs_yf["operational_probe_success"] is False
     assert vs_yf["operational_probe_timestamp"] is not None
     assert vs_yf["operational_probe_expiry"] is not None
     assert vs_yf["billing_status_configured"] == {"L": "free", "V": "free"}
@@ -146,7 +155,7 @@ async def test_health_models_verifier_eligibility_distinguishes_checks(
     assert vs_yf["billing_eligibility_independently_verified"] is False
     assert info_yaml_free["independent_verifier_available"] is False
 
-    # 4. Add fresh independent billing verification for both L and V -> becomes operational
+    # 4a. Billing verified + list_models ONLY (NO generation capability) MUST stay False!
     reg.record_billing_verification(
         BillingVerificationEvidence(
             provider=cfg.models.tiers["L"].provider,
@@ -167,8 +176,54 @@ async def test_health_models_verifier_eligibility_distinguishes_checks(
             expires_at=t0 + timedelta(hours=1),
         )
     )
+    info_list_only = await reg.health_models(query_live=True, probe_ttl_s=60.0, now=t0)
+    assert info_list_only["verifier_status"]["account_model_list_accessible"] is True
+    assert info_list_only["verifier_status"]["billing_eligibility_independently_verified"] is True
+    assert info_list_only["verifier_status"]["generation_capability_verified"] is False
+    assert info_list_only["verifier_status"]["operational_available"] is False
+    assert info_list_only["independent_verifier_available"] is False
+
+    # list_models cannot masquerade as generation capability source
+    with pytest.raises(ValueError, match="Untrusted generation capability source"):
+        reg.record_generation_capability(
+            GenerationCapabilityEvidence(
+                provider=cfg.models.tiers["L"].provider,
+                model_id=l_id,
+                capable=True,
+                status="verified",
+                source="list_models",
+                verified_at=t0,
+                expires_at=t0 + timedelta(hours=1),
+            )
+        )
+
+    # 4b. Add fresh safe GenerationCapabilityEvidence for L and V -> becomes operational
+    reg.record_generation_capability(
+        GenerationCapabilityEvidence(
+            provider=cfg.models.tiers["L"].provider,
+            model_id=l_id,
+            capable=True,
+            status="verified",
+            source="safe_generation_probe",
+            verified_at=t0,
+            expires_at=t0 + timedelta(minutes=2),
+        )
+    )
+    reg.record_generation_capability(
+        GenerationCapabilityEvidence(
+            provider=cfg.models.tiers["V"].provider,
+            model_id=v_id,
+            capable=True,
+            status="verified",
+            source="safe_generation_probe",
+            verified_at=t0,
+            expires_at=t0 + timedelta(minutes=2),
+        )
+    )
     info_ok = await reg.health_models(query_live=True, probe_ttl_s=60.0, now=t0)
     assert info_ok["verifier_status"]["billing_eligibility_independently_verified"] is True
+    assert info_ok["verifier_status"]["generation_capability_verified"] is True
+    assert info_ok["verifier_status"]["generation_capability_status"] == "verified"
     assert info_ok["verifier_status"]["generator_verifier_families_independent"] is True
     assert info_ok["verifier_status"]["operational_available"] is True
     assert info_ok["independent_verifier_available"] is True
@@ -184,7 +239,7 @@ async def test_health_models_verifier_eligibility_distinguishes_checks(
     assert info_expired["verifier_status"]["model_accessible"] is None
     assert info_expired["independent_verifier_available"] is False
 
-    # 6. Probe failure marks unavailable even when keys/billing exist
+    # 6. Probe failure marks unavailable even when keys/billing/capability exist
     reg.providers["gemini"].list_models = AsyncMock(side_effect=RuntimeError("probe failed"))
     info_probe_fail = await reg.health_models(query_live=True, now=t0)
     assert info_probe_fail["verifier_status"]["operational_probe_success"] is False
@@ -209,6 +264,17 @@ async def test_health_models_verifier_eligibility_distinguishes_checks(
             expires_at=t0 + timedelta(hours=1),
         )
     )
+    reg.record_generation_capability(
+        GenerationCapabilityEvidence(
+            provider=cfg.models.tiers["V"].provider,
+            model_id=cfg.models.tiers["V"].model_id,
+            capable=True,
+            status="verified",
+            source="safe_generation_probe",
+            verified_at=t0,
+            expires_at=t0 + timedelta(hours=1),
+        )
+    )
     info_fake_label = await reg.health_models(query_live=True, now=t0)
     assert info_fake_label["verifier_status"]["generator_verifier_families_independent"] is False
     assert info_fake_label["independent_verifier_available"] is False
@@ -224,7 +290,26 @@ async def test_health_models_verifier_eligibility_distinguishes_checks(
     assert info_fb_collide["independent_verifier_available"] is False
     cfg.models.tiers["L"].fallback_chain = orig_fb
 
-    # 9. Missing credential marks unavailable
+    # 9. Denied / unsupported generation capability flips status & blocks readiness
+    reg.record_generation_capability(
+        GenerationCapabilityEvidence(
+            provider=cfg.models.tiers["V"].provider,
+            model_id=v_id,
+            capable=False,
+            status="denied_or_unsupported",
+            source="safe_generation_probe",
+            verified_at=t0,
+            expires_at=t0 + timedelta(minutes=2),
+            reason="quota_or_permission_denied",
+        )
+    )
+    info_denied = await reg.health_models(query_live=True, now=t0)
+    assert info_denied["verifier_status"]["account_model_list_accessible"] is True
+    assert info_denied["verifier_status"]["generation_capability_verified"] is False
+    assert info_denied["verifier_status"]["generation_capability_status"] == "denied_or_unsupported"
+    assert info_denied["independent_verifier_available"] is False
+
+    # 10. Missing credential marks unavailable
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     info_nokey = await reg.health_models(query_live=True, now=t0)
     assert info_nokey["verifier_status"]["credential_configured"] is False
@@ -240,5 +325,6 @@ def test_health_cli_prints_verifier_breakdown(
     assert cli_main(["health"]) == 0
     out_cli = capsys.readouterr().out
     assert "live=False" in out_cli
+    assert "gen_cap=unverified" in out_cli
     assert "access=unverified" in out_cli
     assert "simulated=True" in out_cli

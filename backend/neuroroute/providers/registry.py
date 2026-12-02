@@ -20,6 +20,7 @@ from neuroroute.core.schemas import (
 )
 from neuroroute.providers.base import (
     BillingVerificationEvidence,
+    GenerationCapabilityEvidence,
     GenerationRequest,
     GenerationResult,
     LLMProvider,
@@ -104,6 +105,10 @@ class ProviderRegistry:
     def record_pricing_verification(self, evidence: PricingVerificationEvidence) -> None:
         """Record independently sourced USD pricing verification for a live paid model."""
         self.spend_guard.record_pricing_verification(evidence)
+
+    def record_generation_capability(self, evidence: GenerationCapabilityEvidence) -> None:
+        """Record TTL-bounded operational generation capability evidence for a live model."""
+        self.spend_guard.record_generation_capability(evidence)
 
     def _compute_candidate_est_usd(
         self, cand: ModelTierConfig, cand_req: GenerationRequest
@@ -699,27 +704,33 @@ class ProviderRegistry:
                 )
                 billing_policy_eligible = billing_verified
             elif cfg.billing == "paid":
-                billing_verified = bool(
-                    cfg.usd_per_1k_in is not None
-                    and cfg.usd_per_1k_out is not None
-                    and cfg.max_input_tokens is not None
-                    and cfg.max_input_tokens > 0
+                p_ver_info = self.spend_guard.get_pricing_verification(
+                    cfg.provider, cfg.model_id, now=cur_now
                 )
+                billing_verified = bool(p_ver_info.get("verified"))
                 billing_policy_eligible = bool(
                     billing_verified
                     and self.config.policy.allow_paid_providers
                     and self.config.policy.max_actual_cost_usd > 0.0
                     and self.spend_guard.shared_ledger_guaranteed
+                    and self.spend_guard._explicit_ledger_path
                 )
             else:
                 billing_verified = False
                 billing_policy_eligible = False
 
+            gen_cap_info = self.spend_guard.get_generation_capability(
+                cfg.provider, cfg.model_id, now=cur_now
+            )
+            gen_cap_verified = bool(gen_cap_info.get("verified"))
+            gen_cap_status = str(gen_cap_info.get("status") or "unverified")
+            list_probe_ok = bool(active_probe_valid and prov_ok)
+
             operational_tier_available = bool(
                 has_key
-                and active_probe_valid
-                and prov_ok
+                and list_probe_ok
                 and accessible is True
+                and gen_cap_verified
                 and billing_verified
                 and billing_policy_eligible
             )
@@ -737,14 +748,20 @@ class ProviderRegistry:
                 "credential_configured": has_key,
                 "accessible": accessible,
                 "model_accessible": accessible,
+                "account_model_list_accessible": accessible,
                 "accessibility_status": accessibility_status,
+                "account_list_status": accessibility_status,
                 "account_status": account_status,
                 "billing_verified": billing_verified,
                 "billing_eligibility_independently_verified": billing_verified,
                 "billing_verification_source": b_ver_info.get("source"),
                 "billing_policy_eligible": billing_policy_eligible,
                 "blocked_by_billing_policy": not billing_policy_eligible,
-                "operational_probe_success": bool(active_probe_valid and prov_ok),
+                "model_list_probe_success": list_probe_ok,
+                "generation_capability_verified": gen_cap_verified,
+                "generation_capability_status": gen_cap_status,
+                "generation_capability_source": gen_cap_info.get("source"),
+                "operational_probe_success": bool(list_probe_ok and gen_cap_verified),
                 "operational_available": operational_tier_available,
             }
             models_info.append(entry)
@@ -796,33 +813,58 @@ class ProviderRegistry:
             if v_entry and not v_entry["key_configured"]:
                 live_reasons.append(f"missing API key for tier V ({v_entry['provider']})")
 
-        probe_success = bool(
+        list_probe_success = bool(
             active_probe_valid
             and cred_ok
             and l_entry
             and v_entry
-            and l_entry["operational_probe_success"]
-            and v_entry["operational_probe_success"]
+            and l_entry["model_list_probe_success"]
+            and v_entry["model_list_probe_success"]
         )
         if probe_expired:
-            live_reasons.append("operational probe expired")
+            live_reasons.append("model list probe expired")
         elif not active_probe_valid:
-            live_reasons.append("operational probe has not been run (query_live=False)")
-        elif cred_ok and not probe_success:
-            live_reasons.append("operational provider probe failed")
+            live_reasons.append("model list probe has not been run (query_live=False)")
+        elif cred_ok and not list_probe_success:
+            live_reasons.append("account model list probe failed")
 
-        if not probe_success:
+        if not list_probe_success:
             live_accessible: bool | None = None
             access_status = "expired" if probe_expired else "unverified"
         else:
-            l_acc = l_entry["accessible"] is True if l_entry else False
-            v_acc = v_entry["accessible"] is True if v_entry else False
+            l_acc = l_entry["account_model_list_accessible"] is True if l_entry else False
+            v_acc = v_entry["account_model_list_accessible"] is True if v_entry else False
             live_accessible = l_acc and v_acc
             access_status = "accessible" if live_accessible else "not_accessible"
             if l_entry and not l_acc:
                 live_reasons.append(f"tier L model {l_entry['model_id']} not accessible in account")
             if v_entry and not v_acc:
                 live_reasons.append(f"tier V model {v_entry['model_id']} not accessible in account")
+
+        l_gen_ok = bool(l_entry and l_entry["generation_capability_verified"])
+        v_gen_ok = bool(v_entry and v_entry["generation_capability_verified"])
+        live_gen_cap_verified = bool(l_gen_ok and v_gen_ok)
+        cap_statuses = [
+            e["generation_capability_status"] for e in (l_entry, v_entry) if e is not None
+        ]
+        if "denied_or_unsupported" in cap_statuses:
+            live_gen_cap_status = "denied_or_unsupported"
+        elif "expired" in cap_statuses:
+            live_gen_cap_status = "expired"
+        elif l_entry and v_entry and live_gen_cap_verified:
+            live_gen_cap_status = "verified"
+        else:
+            live_gen_cap_status = "unverified"
+        if l_entry and not l_gen_ok:
+            live_reasons.append(
+                f"tier L generation capability {l_entry['generation_capability_status']}"
+            )
+        if v_entry and not v_gen_ok:
+            live_reasons.append(
+                f"tier V generation capability {v_entry['generation_capability_status']}"
+            )
+
+        probe_success = bool(list_probe_success and live_gen_cap_verified)
 
         live_billing_verified = bool(
             l_entry and v_entry and l_entry["billing_verified"] and v_entry["billing_verified"]
@@ -875,9 +917,10 @@ class ProviderRegistry:
         operational_available = bool(
             configured_ok
             and cred_ok
-            and probe_success
+            and list_probe_success
             and (not probe_expired)
             and live_accessible is True
+            and live_gen_cap_verified
             and live_billing_verified
             and live_billing_eligible
             and live_families_indep
@@ -902,8 +945,12 @@ class ProviderRegistry:
             "mode": "mock" if self.config.provider_mode == "mock" else "live",
             "configured": configured_ok,
             "credential_configured": cred_ok,
+            "account_model_list_accessible": live_accessible,
             "model_accessible": live_accessible,
             "model_accessibility_status": access_status,
+            "model_list_probe_success": list_probe_success,
+            "generation_capability_verified": live_gen_cap_verified,
+            "generation_capability_status": live_gen_cap_status,
             "billing_status_configured": {
                 "L": live_l.billing if live_l else None,
                 "V": live_v.billing if live_v else None,
