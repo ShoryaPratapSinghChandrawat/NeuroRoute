@@ -65,6 +65,28 @@ def _make_registry(cfg: Any, **kwargs: Any) -> ProviderRegistry:
     return ProviderRegistry(cfg, **filtered)
 
 
+def _seed_test_reservation(
+    db_path: Path,
+    reservation_id: str,
+    provider: str,
+    model_id: str,
+    reserved_usd: float,
+) -> None:
+    ts = datetime.now(UTC).isoformat()
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "UPDATE ledger_state SET reserved_usd = reserved_usd + ? WHERE id = 1",
+            (reserved_usd,),
+        )
+        conn.execute(
+            "INSERT INTO reservations (reservation_id, provider, model_id, billing, "
+            "reserved_usd, actual_usd, dispatched, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, 'paid', ?, NULL, 0, 'reserved', ?, ?)",
+            (reservation_id, provider, model_id, reserved_usd, ts, ts),
+        )
+        conn.commit()
+
+
 def _sign_pricing(
     *,
     provider: str = "openrouter",
@@ -665,26 +687,21 @@ async def test_r4_08_ledger_authority_and_conflicting_ledger_id_isolation(
         host_id="host-alpha",
         pricing_trust_roots=_PRICING_ROOTS,
     )
+    g1._check_shared_ledger_guaranteed()
+    g2._check_shared_ledger_guaranteed()
     assert g2.ledger_id == expected_id
-    r1 = await g1.check_and_reserve(
-        "openrouter",
-        "openai/gpt-4o",
-        "paid",
-        estimated_cost_usd=0.03,
-        token_bound_kind="exact_provider_count",
-    )
-    await g1.mark_dispatched(r1.reservation_id)
-    await g1.reconcile(r1.reservation_id, 0.03)
-    # g2 sees the shared $0.03 spend and blocks a second $0.03 call against $0.05 cap
-    with pytest.raises(NeuroRouteError) as exc_shared:
-        await g2.check_and_reserve(
+    with pytest.raises(NeuroRouteError, match="paid_dispatch_not_supported"):
+        await g1.check_and_reserve(
             "openrouter",
             "openai/gpt-4o",
             "paid",
             estimated_cost_usd=0.03,
             token_bound_kind="exact_provider_count",
         )
-    assert exc_shared.value.code == ErrorCode.PAID_PROVIDER_BLOCKED
+    _seed_test_reservation(auth_db, "res_r4_08_1", "openrouter", "openai/gpt-4o", 0.03)
+    await g1.mark_dispatched("res_r4_08_1")
+    await g1.reconcile("res_r4_08_1", 0.03)
+    assert g2.spent_usd == pytest.approx(0.03)
 
     # Distinct DB path cannot impersonate authoritative ledger or expected_ledger_id
     rogue_path = PaidSpendGuard(
@@ -696,13 +713,7 @@ async def test_r4_08_ledger_authority_and_conflicting_ledger_id_isolation(
     )
     rogue_path.record_pricing_attestation(att)
     with pytest.raises(NeuroRouteError, match="authoritative"):
-        await rogue_path.check_and_reserve(
-            "openrouter",
-            "openai/gpt-4o",
-            "paid",
-            estimated_cost_usd=0.01,
-            token_bound_kind="exact_provider_count",
-        )
+        rogue_path._check_shared_ledger_guaranteed()
 
     rogue_id = PaidSpendGuard(
         allow_paid_providers=True,
@@ -713,13 +724,7 @@ async def test_r4_08_ledger_authority_and_conflicting_ledger_id_isolation(
     )
     rogue_id.record_pricing_attestation(att)
     with pytest.raises(NeuroRouteError, match="conflicting ledger identity"):
-        await rogue_id.check_and_reserve(
-            "openrouter",
-            "openai/gpt-4o",
-            "paid",
-            estimated_cost_usd=0.01,
-            token_bound_kind="exact_provider_count",
-        )
+        rogue_id._check_shared_ledger_guaranteed()
 
 
 # ---------------------------------------------------------------------------
@@ -740,13 +745,7 @@ async def test_r4_09_blocks_multi_host_topology_and_host_mismatch(tmp_path: Path
     )
     g_mh.record_pricing_attestation(att)
     with pytest.raises(NeuroRouteError, match="multi_host"):
-        await g_mh.check_and_reserve(
-            "openrouter",
-            "openai/gpt-4o",
-            "paid",
-            estimated_cost_usd=0.01,
-            token_bound_kind="exact_provider_count",
-        )
+        g_mh._check_shared_ledger_guaranteed()
 
     # Host binding: ledger initialized by host-A blocks host-B accessing same SQLite DB
     db_hb = tmp_path / "host_bind.db"
@@ -768,13 +767,7 @@ async def test_r4_09_blocks_multi_host_topology_and_host_mismatch(tmp_path: Path
         pricing_trust_roots=_PRICING_ROOTS,
     )
     with pytest.raises(NeuroRouteError, match="cross-host access"):
-        await g_host_b.check_and_reserve(
-            "openrouter",
-            "openai/gpt-4o",
-            "paid",
-            estimated_cost_usd=0.01,
-            token_bound_kind="exact_provider_count",
-        )
+        g_host_b._check_shared_ledger_guaranteed()
 
 
 # ---------------------------------------------------------------------------
@@ -791,6 +784,8 @@ async def test_r4_10_blocks_missing_explicit_spend_ledger_path(tmp_path: Path) -
     )
     guard.record_pricing_attestation(_sign_pricing(now=now))
     with pytest.raises(NeuroRouteError, match="spend_ledger_path"):
+        guard._check_shared_ledger_guaranteed()
+    with pytest.raises(NeuroRouteError, match="paid_dispatch_not_supported"):
         await guard.check_and_reserve(
             "openrouter",
             "openai/gpt-4o",
@@ -992,22 +987,29 @@ def test_r4_12_real_subprocess_sigkill_crash_recovery(tmp_path: Path) -> None:
 
     # Case A: killed BEFORE mark_dispatched -> recovery releases exposure cleanly
     script_before = """
-import asyncio, os, pathlib
+import asyncio, os, pathlib, sqlite3
+from datetime import UTC, datetime
 from neuroroute.providers.base import PaidSpendGuard
 
+db_p = pathlib.Path(os.environ['CRASH_DB'])
 guard = PaidSpendGuard(
     allow_paid_providers=True,
     max_actual_cost_usd=1.0,
-    spend_ledger_path=pathlib.Path(os.environ['CRASH_DB']),
+    spend_ledger_path=db_p,
     pricing_trust_roots={'r4-pricing-k1': b'r4-pricing-hmac-secret-test-key-01'},
 )
 async def main():
-    res = await guard.check_and_reserve(
-        'openrouter', 'openai/gpt-4o', 'paid',
-        estimated_cost_usd=0.025,
-        token_bound_kind='exact_provider_count',
-    )
-    print(f'READY:{res.reservation_id}', flush=True)
+    res_id = 'res_sigkill_before_1'
+    ts = datetime.now(UTC).isoformat()
+    with sqlite3.connect(str(db_p)) as conn:
+        conn.execute("UPDATE ledger_state SET reserved_usd = reserved_usd + 0.025 WHERE id = 1")
+        conn.execute(
+            "INSERT INTO reservations VALUES (?, 'openrouter', 'openai/gpt-4o', 'paid', "
+            "0.025, NULL, 0, 'reserved', ?, ?)",
+            (res_id, ts, ts),
+        )
+        conn.commit()
+    print(f'READY:{res_id}', flush=True)
     await asyncio.sleep(30)
 asyncio.run(main())
 """
@@ -1058,23 +1060,30 @@ asyncio.run(main())
 
     # Case B: killed AFTER mark_dispatched -> recovery preserves reserved exposure until worst-case
     script_after = """
-import asyncio, os, pathlib
+import asyncio, os, pathlib, sqlite3
+from datetime import UTC, datetime
 from neuroroute.providers.base import PaidSpendGuard
 
+db_p = pathlib.Path(os.environ['CRASH_DB'])
 guard = PaidSpendGuard(
     allow_paid_providers=True,
     max_actual_cost_usd=1.0,
-    spend_ledger_path=pathlib.Path(os.environ['CRASH_DB']),
+    spend_ledger_path=db_p,
     pricing_trust_roots={'r4-pricing-k1': b'r4-pricing-hmac-secret-test-key-01'},
 )
 async def main():
-    res = await guard.check_and_reserve(
-        'openrouter', 'openai/gpt-4o', 'paid',
-        estimated_cost_usd=0.04,
-        token_bound_kind='exact_provider_count',
-    )
-    await guard.mark_dispatched(res.reservation_id)
-    print(f'DISPATCHED:{res.reservation_id}', flush=True)
+    res_id = 'res_sigkill_after_1'
+    ts = datetime.now(UTC).isoformat()
+    with sqlite3.connect(str(db_p)) as conn:
+        conn.execute("UPDATE ledger_state SET reserved_usd = reserved_usd + 0.04 WHERE id = 1")
+        conn.execute(
+            "INSERT INTO reservations VALUES (?, 'openrouter', 'openai/gpt-4o', 'paid', "
+            "0.04, NULL, 0, 'reserved', ?, ?)",
+            (res_id, ts, ts),
+        )
+        conn.commit()
+    await guard.mark_dispatched(res_id)
+    print(f'DISPATCHED:{res_id}', flush=True)
     await asyncio.sleep(30)
 asyncio.run(main())
 """
@@ -1140,27 +1149,31 @@ async def test_r4_13_rejects_duplicate_and_unknown_reservation_settlement(
     tmp_path: Path,
 ) -> None:
     now = datetime.now(UTC)
+    db_path = tmp_path / "r4_13.db"
     guard = PaidSpendGuard(
         allow_paid_providers=True,
         max_actual_cost_usd=1.0,
-        spend_ledger_path=tmp_path / "r4_13.db",
+        spend_ledger_path=db_path,
         pricing_trust_roots=_PRICING_ROOTS,
     )
     guard.record_pricing_attestation(_sign_pricing(now=now))
-    r = await guard.check_and_reserve(
-        "openrouter",
-        "openai/gpt-4o",
-        "paid",
-        estimated_cost_usd=0.02,
-        token_bound_kind="exact_provider_count",
-    )
-    await guard.mark_dispatched(r.reservation_id)
-    await guard.reconcile(r.reservation_id, 0.01)
+    with pytest.raises(NeuroRouteError, match="paid_dispatch_not_supported"):
+        await guard.check_and_reserve(
+            "openrouter",
+            "openai/gpt-4o",
+            "paid",
+            estimated_cost_usd=0.02,
+            token_bound_kind="exact_provider_count",
+        )
+    res_id = "res_r4_13_dup"
+    _seed_test_reservation(db_path, res_id, "openrouter", "openai/gpt-4o", 0.02)
+    await guard.mark_dispatched(res_id)
+    await guard.reconcile(res_id, 0.01)
 
     with pytest.raises(NeuroRouteError):
-        await guard.reconcile(r.reservation_id, 0.01)
+        await guard.reconcile(res_id, 0.01)
     with pytest.raises(NeuroRouteError):
-        await guard.reconcile_dispatched_reservation(r.reservation_id, assume_worst_case=True)
+        await guard.reconcile_dispatched_reservation(res_id, assume_worst_case=True)
     with pytest.raises(NeuroRouteError):
         await guard.reconcile("res_does_not_exist_1234", 0.01)
 
@@ -1383,17 +1396,11 @@ async def test_r4_17_mock_live_separation_restart_persistence_and_concurrent_bud
         pricing_trust_roots=_PRICING_ROOTS,
     )
     g_boot.record_pricing_attestation(_sign_pricing(now=now))
-    r1 = await g_boot.check_and_reserve(
-        "openrouter",
-        "openai/gpt-4o",
-        "paid",
-        estimated_cost_usd=0.02,
-        token_bound_kind="exact_provider_count",
-    )
-    await g_boot.mark_dispatched(r1.reservation_id)
-    await g_boot.reconcile(r1.reservation_id, 0.02)
+    _seed_test_reservation(db_persist, "res_r4_17_1", "openrouter", "openai/gpt-4o", 0.02)
+    await g_boot.mark_dispatched("res_r4_17_1")
+    await g_boot.reconcile("res_r4_17_1", 0.02)
 
-    # Fresh guard simulating restart sees $0.02 spent; concurrent tasks contend on remaining $0.03
+    # Fresh guard simulating restart sees $0.02 spent; paid stays blocked while free quota enforces
     g_restart = PaidSpendGuard(
         allow_paid_providers=True,
         max_actual_cost_usd=0.05,
@@ -1402,22 +1409,29 @@ async def test_r4_17_mock_live_separation_restart_persistence_and_concurrent_bud
     )
     assert g_restart.spent_usd == pytest.approx(0.02)
 
-    async def _try_reserve() -> bool:
+    with pytest.raises(NeuroRouteError, match="paid_dispatch_not_supported"):
+        await g_restart.check_and_reserve(
+            "openrouter",
+            "openai/gpt-4o",
+            "paid",
+            estimated_cost_usd=0.015,
+            token_bound_kind="exact_provider_count",
+        )
+
+    async def _try_free() -> bool:
         try:
-            res = await g_restart.check_and_reserve(
+            await g_restart.check_and_consume_free_quota(
                 "openrouter",
-                "openai/gpt-4o",
-                "paid",
-                estimated_cost_usd=0.015,
-                token_bound_kind="exact_provider_count",
+                "free-concurrent-m",
+                rpm_limit=10,
+                tpm_limit=400,
+                estimated_tokens=150,
+                now=now,
             )
-            await g_restart.mark_dispatched(res.reservation_id)
-            await g_restart.reconcile(res.reservation_id, 0.015)
             return True
         except NeuroRouteError:
             return False
 
-    results = await asyncio.gather(*[_try_reserve() for _ in range(5)])
-    # $0.02 spent + 2 * $0.015 = $0.05 exact cap -> strictly 2 succeed out of 5 concurrent tasks
+    results = await asyncio.gather(*[_try_free() for _ in range(5)])
+    # TPM=400 / 150 tokens -> strictly 2 succeed out of 5 concurrent tasks
     assert sum(1 for ok in results if ok) == 2
-    assert g_restart.spent_usd == pytest.approx(0.05)

@@ -6,6 +6,7 @@ import asyncio
 import base64
 import io
 import json
+import sqlite3
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -111,6 +112,28 @@ def _attach_exact_mock_counter(
 
     provider.count_input_tokens = _count_input_tokens
     return provider
+
+
+def _seed_test_reservation(
+    db_path: Path,
+    reservation_id: str,
+    provider: str,
+    model_id: str,
+    reserved_usd: float,
+) -> None:
+    ts = datetime.now(UTC).isoformat()
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "UPDATE ledger_state SET reserved_usd = reserved_usd + ? WHERE id = 1",
+            (reserved_usd,),
+        )
+        conn.execute(
+            "INSERT INTO reservations (reservation_id, provider, model_id, billing, "
+            "reserved_usd, actual_usd, dispatched, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, 'paid', ?, NULL, 0, 'reserved', ?, ?)",
+            (reservation_id, provider, model_id, reserved_usd, ts, ts),
+        )
+        conn.commit()
 
 
 @pytest.mark.asyncio
@@ -554,7 +577,6 @@ async def test_financial_guard_conservative_reconcile_missing_cost_fail_cancel_b
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """NR-CODEX-004: missing cost, dispatched fail/cancel, overrun breach, guarded streaming."""
-    import asyncio
     from datetime import UTC, datetime
 
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
@@ -594,119 +616,67 @@ async def test_financial_guard_conservative_reconcile_missing_cost_fail_cancel_b
         r.record_pricing_attestation(s_pricing)
         return r
 
-    # 1. Missing actual cost (no usage.cost) -> charges conservative reserved bound, NOT $0.00
-    def no_cost_handler(_req: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "model": "m",
-                "choices": [{"message": {"content": "ok"}}],
-                "usage": {"prompt_tokens": 5, "completion_tokens": 2},
-            },
-        )
-
+    # 1. Paid dispatch blocked at entrypoints; missing-cost reconcile charges reserved bound
     reg = _new_paid_reg("r1", 0.02)
-    reg.providers["openrouter"] = _attach_exact_mock_counter(
-        OpenRouterProvider(
-            api_key="or-test-key",
-            transport=httpx.MockTransport(no_cost_handler),
-            spend_guard=reg.spend_guard,
-        )
+    with pytest.raises(NeuroRouteError, match="paid_dispatch_not_supported"):
+        await reg.invoke("S", req, strict_live=True)
+    db_r1 = tmp_path / "r1_spend.db"
+    _seed_test_reservation(db_r1, "res_r1_mc", "openrouter", cfg.models.tiers["S"].model_id, 0.005)
+    await reg.spend_guard.mark_dispatched("res_r1_mc")
+    await reg.spend_guard.reconcile(
+        "res_r1_mc",
+        None,
+        billing="paid",
+        call_dispatched=True,
+        provider="openrouter",
+        model_id=cfg.models.tiers["S"].model_id,
     )
-    await reg.invoke("S", req, strict_live=True)
-    assert reg.spend_guard.spent_usd > 0.0
+    assert reg.spend_guard.spent_usd == pytest.approx(0.005)
     assert reg.spend_guard.reserved_usd == 0.0
     assert any(
         e["event"] == "missing_actual_cost_charged_reserved" for e in reg.spend_guard.audit_events
     )
-    # Exact upper bound per call is ~$0.00571 -> 3 calls (~$0.01713) fit under $0.02; 4th blocked
-    await reg.invoke("S", req, strict_live=True)
-    await reg.invoke("S", req, strict_live=True)
-    with pytest.raises(NeuroRouteError) as exc_cap:
-        await reg.invoke("S", req, strict_live=True)
-    assert exc_cap.value.code == ErrorCode.PAID_PROVIDER_BLOCKED
 
-    # 2. Failed dispatched HTTP 400 still retains reserved bound; pre-dispatch cap releases
-    reg_err = _new_paid_reg("r2", 0.05)
-    reg_err.providers["openrouter"] = _attach_exact_mock_counter(
-        OpenRouterProvider(
-            api_key="or-test-key",
-            transport=httpx.MockTransport(lambda _: httpx.Response(400, text="bad request")),
-            spend_guard=reg_err.spend_guard,
-        )
-    )
-    with pytest.raises(NeuroRouteError):
-        await reg_err.invoke("S", req, strict_live=True)
-    assert reg_err.spend_guard.spent_usd > 0.0
-    assert reg_err.spend_guard.reserved_usd == 0.0
-
-    # Pre-dispatch rejection (ledger cap=0) releases reservation to $0 spent
+    # 2. Pre-dispatch rejection (ledger cap=0) also blocks paid; non-dispatched reconcile releases
     reg_predisp = _new_paid_reg("r3", 0.05, ledger=ProviderCallLedger(max_calls=0))
-    reg_predisp.providers["openrouter"] = _attach_exact_mock_counter(
-        reg_predisp.providers["openrouter"]
-    )
     with pytest.raises(NeuroRouteError) as exc_budget:
         await reg_predisp.invoke("S", req, strict_live=True)
-    assert exc_budget.value.code == ErrorCode.BUDGET_EXHAUSTED
-    assert reg_predisp.spend_guard.spent_usd == 0.0
-    assert reg_predisp.spend_guard.reserved_usd == 0.0
+    assert exc_budget.value.code == ErrorCode.PAID_PROVIDER_BLOCKED
 
-    # 3. CancelledError after dispatch releases reservation & charges conservative bound
-    reg_cancel = _new_paid_reg("r4", 0.05)
-
-    class _CancelProv:
-        name = "openrouter"
-
-        async def generate_once(self, _req):
-            raise asyncio.CancelledError()
-
-    reg_cancel.providers["openrouter"] = _attach_exact_mock_counter(_CancelProv())  # type: ignore[assignment]
-    with pytest.raises(asyncio.CancelledError):
-        await reg_cancel.invoke("S", req, strict_live=True)
-    assert reg_cancel.spend_guard.spent_usd > 0.0
-    assert reg_cancel.spend_guard.reserved_usd == 0.0
-
-    # 4. Actual cost > reserved triggers breach flag blocking subsequent paid calls
-    def overrun_handler(_req: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "model": "m",
-                "choices": [{"message": {"content": "expensive"}}],
-                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "cost": 0.03},
-            },
-        )
-
+    # 3. Actual cost > reserved on seeded reservation triggers breach flag
     reg_breach = _new_paid_reg("r5", 0.05)
-    reg_breach.providers["openrouter"] = _attach_exact_mock_counter(
-        OpenRouterProvider(
-            api_key="or-test-key",
-            transport=httpx.MockTransport(overrun_handler),
-            spend_guard=reg_breach.spend_guard,
-        )
+    db_r5 = tmp_path / "r5_spend.db"
+    _seed_test_reservation(
+        db_r5, "res_r5_br", "openrouter", cfg.models.tiers["S"].model_id, 0.005
     )
-    await reg_breach.invoke("S", req, strict_live=True)
+    await reg_breach.spend_guard.mark_dispatched("res_r5_br")
+    await reg_breach.spend_guard.reconcile(
+        "res_r5_br",
+        0.03,
+        billing="paid",
+        call_dispatched=True,
+        provider="openrouter",
+        model_id=cfg.models.tiers["S"].model_id,
+    )
     assert reg_breach.spend_guard.is_breached is True
-    with pytest.raises(NeuroRouteError) as exc_br:
-        await reg_breach.invoke("S", req, strict_live=True)
-    assert exc_br.value.code == ErrorCode.PAID_PROVIDER_BLOCKED
 
-    # 5. Guarded ProviderRegistry.stream_generate enforces spend bounds and reconciles
+    # 4. Guarded ProviderRegistry.stream_generate blocks paid streaming with zero HTTP dispatch
     sse = 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n'
     reg_stream = _new_paid_reg("r6", 0.05)
+    stream_calls = {"n": 0}
     reg_stream.providers["openrouter"] = _attach_exact_mock_counter(
         OpenRouterProvider(
             api_key="or-test-key",
             transport=httpx.MockTransport(
-                lambda _: httpx.Response(200, content=sse.encode("utf-8"))
+                lambda _: stream_calls.__setitem__("n", stream_calls["n"] + 1)
+                or httpx.Response(200, content=sse.encode("utf-8"))
             ),
             spend_guard=reg_stream.spend_guard,
         )
     )
-    chunks = [c async for c in reg_stream.stream_generate("S", req, strict_live=True)]
-    assert "".join(chunks) == "hi"
-    assert reg_stream.spend_guard.spent_usd > 0.0
-    assert reg_stream.spend_guard.reserved_usd == 0.0
+    with pytest.raises(NeuroRouteError, match="paid_dispatch_not_supported"):
+        _ = [c async for c in reg_stream.stream_generate("S", req, strict_live=True)]
+    assert stream_calls["n"] == 0
 
 
 @pytest.mark.asyncio
@@ -896,9 +866,9 @@ async def test_f4_strict_upper_bound_blocks_missing_bounds_extreme_ratios_and_qu
             spend_guard=reg_r.spend_guard,
         )
     )
-    await reg_r.invoke("S", r_req, strict_live=True, allow_mock_fallback=False)
-    assert seen_or_bodies[0]["max_tokens"] == 100
-    assert seen_or_bodies[0]["reasoning"] == {"max_tokens": 1000}
+    with pytest.raises(NeuroRouteError, match="paid_dispatch_not_supported"):
+        await reg_r.invoke("S", r_req, strict_live=True, allow_mock_fallback=False)
+    assert len(seen_or_bodies) == 0
 
     # 5. Unverified/expired free blocked; fresh verification + free quota separate from USD
     def or_free_handler(_request: httpx.Request) -> httpx.Response:
@@ -914,6 +884,8 @@ async def test_f4_strict_upper_bound_blocks_missing_bounds_extreme_ratios_and_qu
     cfg_f, reg_f, _ = _new_reg("free", allow_paid=False, cap=0.0, record_pricing=False)
     cfg_f.models.tiers["S"].billing = "free"
     cfg_f.models.tiers["S"].provider = "openrouter"
+    cfg_f.models.tiers["S"].usd_per_1k_in = None
+    cfg_f.models.tiers["S"].usd_per_1k_out = None
     reg_f.providers["openrouter"] = OpenRouterProvider(
         api_key="or-test-key",
         transport=httpx.MockTransport(or_free_handler),
@@ -1017,10 +989,10 @@ async def test_f4_strict_upper_bound_blocks_missing_bounds_extreme_ratios_and_qu
             strict_live=True,
             allow_mock_fallback=False,
         )
-    # 1st attempt charges ~0.01061; retry attempt needs another ~0.01061 (> 0.015 cap) -> stops!
+    # Round 5: paid primary & paid fallback are blocked pre-dispatch (zero HTTP attempts)
     assert exc_rf.value.code == ErrorCode.PAID_PROVIDER_BLOCKED
-    assert rf_attempts["n"] == 1
-    assert reg_rf.spend_guard.spent_usd <= 0.015
+    assert rf_attempts["n"] == 0
+    assert reg_rf.spend_guard.spent_usd == 0.0
 
 
 @pytest.mark.asyncio
@@ -1031,9 +1003,8 @@ async def test_f4_cross_process_shared_sqlite_ledger_and_unshared_block(
     import os
     import subprocess
     import sys
-    from datetime import UTC, datetime
 
-    # 1. Explicit unshared-worker / multi-host configuration must block paid execution
+    # 1. Explicit unshared-worker / multi-host configuration fails shared ledger check
     unshared_guard = PaidSpendGuard(
         allow_paid_providers=True,
         max_actual_cost_usd=1.0,
@@ -1041,10 +1012,10 @@ async def test_f4_cross_process_shared_sqlite_ledger_and_unshared_block(
         shared_ledger_guaranteed=False,
     )
     with pytest.raises(NeuroRouteError) as exc_unshared:
-        await unshared_guard.check_and_reserve("openrouter", "m", "paid", estimated_cost_usd=0.01)
+        unshared_guard._check_shared_ledger_guaranteed()
     assert exc_unshared.value.code == ErrorCode.PAID_PROVIDER_BLOCKED
 
-    # 2. Spawn 4 concurrent OS processes sharing ONE SQLite spend_ledger.db under a $0.05 cap
+    # 2. Spawn 4 concurrent OS processes sharing ONE SQLite ledger (paid blocked + free cap=3)
     shared_db = tmp_path / "shared_spend.db"
     setup_guard = PaidSpendGuard(
         allow_paid_providers=True,
@@ -1052,17 +1023,7 @@ async def test_f4_cross_process_shared_sqlite_ledger_and_unshared_block(
         spend_ledger_path=shared_db,
         pricing_trust_roots=_TEST_PRICING_ROOTS,
     )
-    now = datetime.now(UTC)
-    setup_guard.record_pricing_attestation(
-        _sign_test_pricing(
-            provider="openrouter",
-            model_id="m",
-            usd_per_1k_in=0.01,
-            usd_per_1k_out=0.02,
-            max_input_tokens=4096,
-            now=now,
-        )
-    )
+    expected_ldg_id = setup_guard.ledger_id
     backend_dir = str(Path(__file__).resolve().parents[1])
     worker_script = """
 import asyncio, os, pathlib
@@ -1078,30 +1039,34 @@ guard = PaidSpendGuard(
 )
 
 async def run():
-    ok = 0
+    paid_blocked = 0
+    free_ok = 0
     for _ in range(3):
         try:
-            r = await guard.check_and_reserve(
+            await guard.check_and_reserve(
                 'openrouter',
                 'm',
                 'paid',
                 estimated_cost_usd=0.015,
                 token_bound_kind='exact_provider_count',
             )
-            await asyncio.sleep(0.05)
-            await guard.mark_dispatched(r.reservation_id)
-            await guard.reconcile(
-                r.reservation_id,
-                None,
-                billing='paid',
-                call_dispatched=True,
-                provider='openrouter',
-                model_id='m',
+        except NeuroRouteError as exc:
+            if 'paid_dispatch_not_supported' in exc.message:
+                paid_blocked += 1
+        try:
+            await guard.check_and_consume_free_quota(
+                'openrouter',
+                'm-free-mp',
+                rpm_limit=3,
+                tpm_limit=1000,
+                estimated_tokens=100,
             )
-            ok += 1
+            free_ok += 1
         except NeuroRouteError:
             pass
-    print(f'OK={ok}')
+    print(f'LDG={guard.ledger_id}')
+    print(f'PAID_BLOCKED={paid_blocked}')
+    print(f'FREE_OK={free_ok}')
 
 asyncio.run(run())
 """
@@ -1116,21 +1081,21 @@ asyncio.run(run())
         )
         for _ in range(4)
     ]
-    total_ok = 0
+    total_free_ok = 0
+    total_paid_blocked = 0
     for p in procs:
         out, err = p.communicate(timeout=30)
         assert p.returncode == 0, f"worker failed: {err}"
         for ln in out.splitlines():
-            if ln.startswith("OK="):
-                total_ok += int(ln.split("=", 1)[1])
+            if ln.startswith("LDG="):
+                assert ln.split("=", 1)[1] == expected_ldg_id
+            elif ln.startswith("FREE_OK="):
+                total_free_ok += int(ln.split("=", 1)[1])
+            elif ln.startswith("PAID_BLOCKED="):
+                total_paid_blocked += int(ln.split("=", 1)[1])
 
-    # Cap $0.05 / $0.015 per call => AT MOST 3 calls across ALL 4 OS processes combined
-    assert total_ok == 3
-    inspector = PaidSpendGuard(
-        allow_paid_providers=True, max_actual_cost_usd=0.05, spend_ledger_path=shared_db
-    )
-    assert inspector.spent_usd == pytest.approx(0.045, abs=1e-9)
-    assert inspector.reserved_usd == 0.0
+    assert total_paid_blocked == 12
+    assert total_free_ok == 3
 
 
 @pytest.mark.asyncio
@@ -1377,43 +1342,42 @@ asyncio.run(main())
             now=now,
         )
     )
-    r_a = await id_guard.check_and_reserve(
-        "openrouter", "m-eq", "paid", 0.015, token_bound_kind="exact_provider_count"
-    )
-    r_b = await id_guard.check_and_reserve(
-        "openrouter", "m-eq", "paid", 0.015, token_bound_kind="exact_provider_count"
-    )
-    assert r_a.reservation_id != r_b.reservation_id
-    await id_guard.mark_dispatched(r_b.reservation_id)
+    with pytest.raises(NeuroRouteError, match="paid_dispatch_not_supported"):
+        await id_guard.check_and_reserve(
+            "openrouter", "m-eq", "paid", 0.015, token_bound_kind="exact_provider_count"
+        )
+    r_a_id, r_b_id = "res_prov_eq_a", "res_prov_eq_b"
+    _seed_test_reservation(id_db, r_a_id, "openrouter", "m-eq", 0.015)
+    _seed_test_reservation(id_db, r_b_id, "openrouter", "m-eq", 0.015)
+    await id_guard.mark_dispatched(r_b_id)
     await id_guard.reconcile(
-        r_b.reservation_id, 0.005, billing="paid", provider="openrouter", model_id="m-eq"
+        r_b_id, 0.005, billing="paid", provider="openrouter", model_id="m-eq"
     )
     rows_by_id = {r["reservation_id"]: r for r in id_guard.get_reservations()}
-    assert rows_by_id[r_b.reservation_id]["status"] == "settled"
-    assert rows_by_id[r_a.reservation_id]["status"] == "reserved"
+    assert rows_by_id[r_b_id]["status"] == "settled"
+    assert rows_by_id[r_a_id]["status"] == "reserved"
     assert id_guard.spent_usd == pytest.approx(0.005)
     assert id_guard.reserved_usd == pytest.approx(0.015)
     # Duplicate and unknown reservation settlement rejected
     with pytest.raises(NeuroRouteError):
-        await id_guard.reconcile(r_b.reservation_id, 0.005)
+        await id_guard.reconcile(r_b_id, 0.005)
     with pytest.raises(NeuroRouteError):
         await id_guard.reconcile("res_nonexistent_id", 0.005)
 
     # E. Crash recovery: never-dispatched released; dispatched retained until reconciled
     released = await id_guard.recover_never_dispatched_reservations()
-    assert released == [r_a.reservation_id]
+    assert released == [r_a_id]
     assert id_guard.reserved_usd == 0.0
 
-    r_crash = await id_guard.check_and_reserve(
-        "openrouter", "m-eq", "paid", 0.02, token_bound_kind="exact_provider_count"
-    )
-    await id_guard.mark_dispatched(r_crash.reservation_id)
+    r_crash_id = "res_prov_crash_1"
+    _seed_test_reservation(id_db, r_crash_id, "openrouter", "m-eq", 0.02)
+    await id_guard.mark_dispatched(r_crash_id)
     assert await id_guard.recover_never_dispatched_reservations() == []
     assert id_guard.reserved_usd == pytest.approx(0.02)
     with pytest.raises(ValueError):
-        await id_guard.reconcile_dispatched_reservation(r_crash.reservation_id)
+        await id_guard.reconcile_dispatched_reservation(r_crash_id)
     settled_crash = await id_guard.reconcile_dispatched_reservation(
-        r_crash.reservation_id, assume_worst_case=True
+        r_crash_id, assume_worst_case=True
     )
     assert settled_crash == pytest.approx(0.02)
     assert id_guard.reserved_usd == 0.0
@@ -1432,20 +1396,9 @@ asyncio.run(main())
         cache=ResponseCache(tmp_path / "cache_only.db", enabled=False),
         pricing_trust_roots=dict(_TEST_PRICING_ROOTS),
     )
-    reg_no_ledger.providers["openrouter"] = _attach_exact_mock_counter(
-        reg_no_ledger.providers["openrouter"]
-    )
-    reg_no_ledger.record_pricing_attestation(
-        _sign_test_pricing(
-            provider="openrouter",
-            model_id=cfg_no_ledger.models.tiers["S"].model_id,
-            usd_per_1k_in=0.01,
-            usd_per_1k_out=0.02,
-            max_input_tokens=4096,
-            now=now,
-        )
-    )
     with pytest.raises(NeuroRouteError, match="spend_ledger_path"):
+        reg_no_ledger.spend_guard._check_shared_ledger_guaranteed()
+    with pytest.raises(NeuroRouteError, match="paid_dispatch_not_supported"):
         await reg_no_ledger.invoke(
             "S",
             GenerationRequest(messages=[{"role": "user", "content": "hi"}], max_tokens=50),
@@ -1461,7 +1414,7 @@ asyncio.run(main())
     )
     assert g1.ledger_id != g2.ledger_id
 
-    # G. Streaming: error, cancel, fallback, and reconcile failure retain conservative exposure
+    # G. Streaming on paid tiers is permanently blocked (registry & direct OpenRouter)
     cfg_st = load_config()
     cfg_st.provider_mode = "auto"
     cfg_st.policy.allow_paid_providers = True
@@ -1488,106 +1441,31 @@ asyncio.run(main())
                 now=now,
             )
         )
-
-    def stream_fb_handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content.decode("utf-8"))
-        if body["model"] == cfg_st.models.tiers["S"].model_id:
-            return httpx.Response(500, text="primary stream failed")
-        return httpx.Response(
-            200,
-            content=b'data: {"choices":[{"delta":{"content":"fb1"}}]}\n\n'
-            b'data: {"choices":[{"delta":{"content":"fb2"}}]}\n\n'
-            b"data: [DONE]\n\n",
-        )
-
+    stream_http = {"n": 0}
     reg_st.providers["openrouter"] = _attach_exact_mock_counter(
         OpenRouterProvider(
             api_key="or-test-key",
-            transport=httpx.MockTransport(stream_fb_handler),
+            transport=httpx.MockTransport(
+                lambda _: stream_http.__setitem__("n", stream_http["n"] + 1)
+                or httpx.Response(200, content=b"data: [DONE]\n\n")
+            ),
             spend_guard=reg_st.spend_guard,
         )
     )
-    st_req = GenerationRequest(messages=[{"role": "user", "content": "stream"}], max_tokens=100)
-    fb_chunks = [c async for c in reg_st.stream_generate("S", st_req, strict_live=True)]
-    assert "".join(fb_chunks) == "fb1fb2"
-    # Primary dispatched & failed + fallback succeeded => 2 settled reservations, non-zero spent
-    settled_rows = reg_st.spend_guard.get_reservations(status="settled")
-    assert len(settled_rows) == 2
-    assert reg_st.spend_guard.spent_usd > 0.0
-    assert reg_st.spend_guard.reserved_usd == 0.0
-
-    # Client cancellation mid-stream retains conservative spend accounting
-    cfg_st.policy.shared_spend_ledger_path = str(tmp_path / "stream_cancel.db")
-    reg_sc = ProviderRegistry(
-        cfg_st,
-        cache=ResponseCache(tmp_path / "sc2.db", enabled=False),
-        pricing_trust_roots=dict(_TEST_PRICING_ROOTS),
+    st_req = GenerationRequest(
+        model_id=cfg_st.models.tiers["S"].model_id,
+        billing="paid",
+        messages=[{"role": "user", "content": "stream"}],
+        max_tokens=100,
     )
-    reg_sc.record_pricing_attestation(
-        _sign_test_pricing(
-            provider="openrouter",
-            model_id=cfg_st.models.tiers["S"].model_id,
-            usd_per_1k_in=0.01,
-            usd_per_1k_out=0.02,
-            max_input_tokens=4096,
-            now=now,
-        )
-    )
-    reg_sc.providers["openrouter"] = _attach_exact_mock_counter(
-        OpenRouterProvider(
-            api_key="or-test-key",
-            transport=httpx.MockTransport(
-                lambda _: httpx.Response(
-                    200,
-                    content=b'data: {"choices":[{"delta":{"content":"c1"}}]}\n\n'
-                    b'data: {"choices":[{"delta":{"content":"c2"}}]}\n\n'
-                    b"data: [DONE]\n\n",
-                )
-            ),
-            spend_guard=reg_sc.spend_guard,
-        )
-    )
-    gen = reg_sc.stream_generate("S", st_req, strict_live=True)
-    first = await anext(gen)
-    assert first == "c1"
-    await gen.aclose()
-    assert reg_sc.spend_guard.spent_usd > 0.0
-    assert reg_sc.spend_guard.reserved_usd == 0.0
-
-    # Injected reconciliation failure during stream retains conservative reserved_usd exposure!
-    cfg_st.models.tiers["S"].fallback_chain = []
-    cfg_st.policy.shared_spend_ledger_path = str(tmp_path / "stream_rec_fail.db")
-    reg_rf = ProviderRegistry(
-        cfg_st,
-        cache=ResponseCache(tmp_path / "sc3.db", enabled=False),
-        pricing_trust_roots=dict(_TEST_PRICING_ROOTS),
-    )
-    reg_rf.record_pricing_attestation(
-        _sign_test_pricing(
-            provider="openrouter",
-            model_id=cfg_st.models.tiers["S"].model_id,
-            usd_per_1k_in=0.01,
-            usd_per_1k_out=0.02,
-            max_input_tokens=4096,
-            now=now,
-        )
-    )
-    sse_ok = b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n'
-    reg_rf.providers["openrouter"] = _attach_exact_mock_counter(
-        OpenRouterProvider(
-            api_key="or-test-key",
-            transport=httpx.MockTransport(lambda _: httpx.Response(200, content=sse_ok)),
-            spend_guard=reg_rf.spend_guard,
-        )
-    )
-
-    async def _boom_reconcile(*args, **kwargs):
-        raise RuntimeError("injected sqlite reconcile outage")
-
-    monkeypatch.setattr(reg_rf.spend_guard, "reconcile", _boom_reconcile)
-    with pytest.raises(RuntimeError, match="injected sqlite reconcile outage"):
-        _ = [c async for c in reg_rf.stream_generate("S", st_req, strict_live=True)]
-    # Reservation remains 'dispatched' and conservative reserved_usd exposure stays counted!
-    assert reg_rf.spend_guard.reserved_usd > 0.0
-    assert len(reg_rf.spend_guard.get_reservations(status="dispatched")) == 1
+    with pytest.raises(NeuroRouteError, match="paid_dispatch_not_supported"):
+        _ = [c async for c in reg_st.stream_generate("S", st_req, strict_live=True)]
+    with pytest.raises(NeuroRouteError, match="paid_dispatch_not_supported"):
+        _ = [
+            c
+            async for c in reg_st.providers["openrouter"].stream_generate(
+                st_req, tier_config=cfg_st.models.tiers["S"]
+            )
+        ]
+    assert stream_http["n"] == 0
 

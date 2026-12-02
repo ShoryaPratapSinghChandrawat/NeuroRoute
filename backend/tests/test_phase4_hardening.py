@@ -220,21 +220,38 @@ async def test_1b_billable_fallback_blocked_and_parallel_ledger_atomic(tmp_path:
 
     async def try_reserve(_: int) -> bool:
         try:
-            res = await guard_paid.check_and_reserve(
+            await guard_paid.check_and_reserve(
                 provider="groq",
                 model_id="m-paid",
                 billing="paid",
                 estimated_cost_usd=0.10,
                 token_bound_kind="exact_provider_count",
             )
-            assert res.reservation_id.startswith("res_")
+            return True
+        except NeuroRouteError as exc:
+            assert "paid_dispatch_not_supported" in exc.message
+            return False
+
+    results = await asyncio.gather(*(try_reserve(i) for i in range(12)))
+    # Round 5: paid dispatch is hard-disabled even when cap, pricing, and token bounds exist
+    assert sum(results) == 0
+
+    # Atomic SQLite free-tier concurrency enforcement still allows strictly 5 of 12 under cap
+    async def try_free(_: int) -> bool:
+        try:
+            await guard_paid.check_and_consume_free_quota(
+                "groq",
+                "m-free-race",
+                rpm_limit=5,
+                tpm_limit=1000,
+                estimated_tokens=100,
+            )
             return True
         except NeuroRouteError:
             return False
 
-    results = await asyncio.gather(*(try_reserve(i) for i in range(12)))
-    # At most 5 reservations of $0.10 can succeed under a $0.50 cap
-    assert sum(results) == 5
+    free_results = await asyncio.gather(*(try_free(i) for i in range(12)))
+    assert sum(free_results) == 5
 
 
 @pytest.mark.asyncio

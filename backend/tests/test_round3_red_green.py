@@ -340,6 +340,21 @@ async def test_r3_f4_free_tpm_limit_enforced_live_and_stream(
     assert exc.value.code == ErrorCode.RATE_LIMITED
 
 
+def _seed_test_reservation(
+    db: Path, res_id: str, provider: str, model_id: str, usd: float
+) -> None:
+    ts = datetime.now(UTC).isoformat()
+    with sqlite3.connect(str(db)) as conn:
+        conn.execute("UPDATE ledger_state SET reserved_usd = reserved_usd + ? WHERE id = 1", (usd,))
+        conn.execute(
+            "INSERT INTO reservations (reservation_id, provider, model_id, billing, "
+            "reserved_usd, actual_usd, dispatched, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, 'paid', ?, NULL, 0, 'reserved', ?, ?)",
+            (res_id, provider, model_id, usd, ts, ts),
+        )
+        conn.commit()
+
+
 @pytest.mark.asyncio
 async def test_r3_f4_equal_value_reservations_reconciled_strictly_by_id(tmp_path: Path) -> None:
     """6. Equal-USD reservations must be tracked and settled strictly by exact reservation_id."""
@@ -356,12 +371,12 @@ async def test_r3_f4_equal_value_reservations_reconciled_strictly_by_id(tmp_path
         if hasattr(base_mod, "TokenBoundResult")
         else {}
     )
-    r1 = await guard.check_and_reserve("openrouter", "m", "paid", 0.015, **res_kwargs)
-    r2 = await guard.check_and_reserve("openrouter", "m", "paid", 0.015, **res_kwargs)
-    # Must return distinct reservation identities (not plain float amounts)
-    id1 = getattr(r1, "reservation_id", None)
-    id2 = getattr(r2, "reservation_id", None)
-    assert isinstance(id1, str) and isinstance(id2, str) and id1 != id2
+    with pytest.raises(NeuroRouteError, match="paid_dispatch_not_supported"):
+        await guard.check_and_reserve("openrouter", "m", "paid", 0.015, **res_kwargs)
+
+    id1, id2 = "res_r3_eq_1", "res_r3_eq_2"
+    _seed_test_reservation(db, id1, "openrouter", "m", 0.015)
+    _seed_test_reservation(db, id2, "openrouter", "m", 0.015)
 
     await guard.mark_dispatched(id2)  # type: ignore[attr-defined]
     await guard.reconcile(id2, 0.005, billing="paid", provider="openrouter", model_id="m")  # type: ignore[arg-type]
@@ -387,20 +402,16 @@ async def test_r3_f4_crash_recovery_distinguishes_dispatched_from_reserved(tmp_p
         pricing_trust_roots={"r3-test-p": b"r3-test-pricing-secret"},
     )
     _record_valid_pricing_if_supported(guard, provider="openrouter", model_id="m")
-    res_kwargs = (
-        {"token_bound_kind": "exact_provider_count"}
-        if hasattr(base_mod, "TokenBoundResult")
-        else {}
-    )
-    r_undisp = await guard.check_and_reserve("openrouter", "m", "paid", 0.02, **res_kwargs)
-    r_disp = await guard.check_and_reserve("openrouter", "m", "paid", 0.03, **res_kwargs)
+    undisp_id, disp_id = "res_r3_undisp", "res_r3_disp"
+    _seed_test_reservation(db, undisp_id, "openrouter", "m", 0.02)
+    _seed_test_reservation(db, disp_id, "openrouter", "m", 0.03)
     mark_fn = getattr(guard, "mark_dispatched", None)
     recover_fn = getattr(guard, "recover_never_dispatched_reservations", None)
     assert callable(mark_fn) and callable(recover_fn)
 
-    await mark_fn(r_disp.reservation_id)  # type: ignore[attr-defined]
+    await mark_fn(disp_id)  # type: ignore[attr-defined]
     released = await recover_fn()
-    assert released == [r_undisp.reservation_id]  # type: ignore[attr-defined]
+    assert released == [undisp_id]
     assert guard.reserved_usd == pytest.approx(0.03)
 
 

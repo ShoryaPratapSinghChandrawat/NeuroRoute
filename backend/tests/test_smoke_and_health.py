@@ -119,6 +119,7 @@ async def test_health_models_verifier_eligibility_distinguishes_checks(
     # 2. Live/auto mode with query_live=False has no probe -> unavailable
     cfg = load_config()
     cfg.provider_mode = "auto"
+    cfg.policy.shared_spend_ledger_path = str(tmp_path / "h_spend.db")
     reg = ProviderRegistry(
         cfg,
         cache=ResponseCache(tmp_path / "l1.db", enabled=False),
