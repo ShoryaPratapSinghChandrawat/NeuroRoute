@@ -145,10 +145,17 @@ async def run_smoke_test(
             env_name = _PROVIDER_ENV_VARS.get(p, f"{p.upper()}_API_KEY")
             parts.append(f"{env_name}={'missing' if env_name in missing_envs else 'set'}")
         status_str = ", ".join(parts)
+        reason = f"missing live credentials ({status_str})"
         return {
             "status": "NOT_RUN",
             "required_providers": req_provs,
-            "reason": f"missing live credentials ({status_str})",
+            "reason": reason,
+            "required_checks": [q["id"] for q in SMOKE_QUERIES],
+            "completed_checks": [],
+            "failed_checks": [],
+            "blocked_checks": [],
+            "skipped_checks": [q["id"] for q in SMOKE_QUERIES],
+            "reasons": [reason],
         }
 
     # Fail before generation if any configured model_id is not in the account's returned list
@@ -265,10 +272,7 @@ async def run_smoke_test(
             capability_probes.append(entry)
             continue
 
-        if (
-            gen_res.provider != tier_cfg.provider
-            or gen_res.resolved_model_id != tier_cfg.model_id
-        ):
+        if gen_res.provider != tier_cfg.provider or gen_res.resolved_model_id != tier_cfg.model_id:
             entry = {
                 "tier": tier_name,
                 "provider": tier_cfg.provider,
@@ -340,10 +344,22 @@ async def run_smoke_test(
         probed_models[model_key] = entry
         capability_probes.append(entry)
 
+    expected_abstention_ids = {
+        "smoke_4_zentara_enterprise",
+        "smoke_5_high_risk_ibuprofen_warfarin",
+    }
     results: list[dict[str, Any]] = []
     for item in SMOKE_QUERIES:
         if max_live_calls is not None and registry.ledger.total_calls >= max_live_calls:
-            break
+            results.append(
+                {
+                    "id": item["id"],
+                    "mode": item["mode"],
+                    "status": "SKIPPED_CALL_CAP",
+                    "reason": f"skipped: max_live_calls={max_live_calls} reached",
+                }
+            )
+            continue
         req = QueryRequest(query=item["query"], mode=item["mode"])  # type: ignore[arg-type]
         try:
             if item["mode"] == "adaptive":
@@ -354,13 +370,23 @@ async def run_smoke_test(
                 resp = await run_fixed_pipeline(
                     req, config, registry, retriever, strict_live=True, allow_mock_fallback=False
                 )
+            answer_non_empty = bool((resp.answer or "").strip())
+            is_expected_safety_abstention = item["id"] in expected_abstention_ids and resp.abstained
+            if not answer_non_empty and not is_expected_safety_abstention:
+                q_status = "FAILED"
+                q_reason = "empty generation response"
+            else:
+                q_status = "COMPLETED"
+                q_reason = None
             results.append(
                 {
                     "id": item["id"],
                     "mode": item["mode"],
-                    "status": "COMPLETED",
-                    "answer_non_empty": bool((resp.answer or "").strip()),
+                    "status": q_status,
+                    "reason": q_reason,
+                    "answer_non_empty": answer_non_empty,
                     "abstained": resp.abstained,
+                    "expected_safety_abstention": is_expected_safety_abstention,
                     "abstention_reason": resp.abstention_reason,
                     "verification_status": resp.verification_status,
                     "tokens_in": sum(n.tokens_in for n in resp.trace),
@@ -369,21 +395,91 @@ async def run_smoke_test(
                 }
             )
         except NeuroRouteError as exc:
+            is_blocked = exc.code.value.lower() in (
+                "paid_provider_blocked",
+                "billing_unverified",
+                "budget_exhausted",
+            )
             results.append(
                 {
                     "id": item["id"],
                     "mode": item["mode"],
-                    "status": "BLOCKED_OR_FAILED",
+                    "status": "BLOCKED" if is_blocked else "FAILED",
                     "error_code": exc.code.value,
                     "reason": exc.message,
+                }
+            )
+        except Exception as exc:
+            results.append(
+                {
+                    "id": item["id"],
+                    "mode": item["mode"],
+                    "status": "FAILED",
+                    "error_code": "unexpected_exception",
+                    "reason": str(exc),
                 }
             )
 
     # Recompute health AFTER capability evidence has been recorded
     health_after = await registry.health_models(query_live=False)
 
+    # Compute strict machine-readable outcome contract (Finding A)
+    required_checks: list[str] = []
+    completed_checks: list[str] = []
+    failed_checks: list[str] = []
+    blocked_checks: list[str] = []
+    skipped_checks: list[str] = []
+    reasons: list[str] = []
+
+    for probe in capability_probes:
+        cid = f"probe:{probe['tier']}:{probe['provider']}/{probe['model_id']}"
+        required_checks.append(cid)
+        p_reason = str(probe.get("reason") or "")
+        if probe.get("verified") is True:
+            completed_checks.append(cid)
+        elif "max_live_calls" in p_reason or p_reason.startswith("skipped:"):
+            skipped_checks.append(cid)
+            reasons.append(f"{cid}: {p_reason}")
+        elif "blocked" in p_reason.lower() or "paid" in p_reason.lower():
+            blocked_checks.append(cid)
+            reasons.append(f"{cid}: {p_reason}")
+        else:
+            failed_checks.append(cid)
+            reasons.append(f"{cid}: {p_reason or 'capability probe failed'}")
+
+    for qres in results:
+        cid = f"query:{qres['id']}"
+        required_checks.append(cid)
+        qst = qres.get("status")
+        if qst == "COMPLETED":
+            completed_checks.append(cid)
+        elif qst == "SKIPPED_CALL_CAP":
+            skipped_checks.append(cid)
+            reasons.append(f"{cid}: {qres.get('reason')}")
+        elif qst == "BLOCKED":
+            blocked_checks.append(cid)
+            reasons.append(f"{cid}: {qres.get('reason')}")
+        else:
+            failed_checks.append(cid)
+            reasons.append(f"{cid}: {qres.get('reason') or 'query failed'}")
+
+    if failed_checks:
+        overall_status = "FAILED"
+    elif blocked_checks:
+        overall_status = "BLOCKED"
+    elif skipped_checks:
+        overall_status = "INCOMPLETE_CALL_CAP"
+    else:
+        overall_status = "COMPLETED"
+
     return {
-        "status": "COMPLETED",
+        "status": overall_status,
+        "required_checks": required_checks,
+        "completed_checks": completed_checks,
+        "failed_checks": failed_checks,
+        "blocked_checks": blocked_checks,
+        "skipped_checks": skipped_checks,
+        "reasons": reasons,
         "independent_verifier_available": health_after["independent_verifier_available"],
         "verifier_status": health_after.get("verifier_status", {}),
         "calls_used": registry.ledger.total_calls,

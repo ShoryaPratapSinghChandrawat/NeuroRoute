@@ -761,9 +761,9 @@ async def test_r5_12_smoke_exact_model_generation_creates_capability_and_verifie
         cfg.project_root / "backend" / "data" / "index",
         cfg.retrieval,
     )
-    res = await run_smoke_test(cfg, reg, ret, dry_run=False, max_live_calls=6)
+    res = await run_smoke_test(cfg, reg, ret, dry_run=False, max_live_calls=20)
     assert res["status"] == "COMPLETED"
-    assert res["calls_used"] <= 6
+    assert res["calls_used"] <= 20
     assert res["independent_verifier_available"] is True
     assert res["verifier_status"]["generation_capability_verified"] is True
     assert res["verifier_status"]["operator_attested_free"] is True

@@ -46,12 +46,42 @@ from neuroroute.providers.openrouter import OpenRouterProvider
 from neuroroute.providers.ratelimit import CircuitBreaker, TokenBucketRateLimiter
 
 
+def _normalize_ledger_path(raw: str | Path, project_root: Path) -> Path:
+    p = Path(raw)
+    if not p.is_absolute():
+        p = project_root / p
+    return p.resolve()
+
+
 def runtime_spend_ledger_path(config: AppConfig) -> Path:
-    """Resolve persistent operator/runtime SQLite ledger path across CLI, app, and preflight."""
+    """Resolve one authoritative SQLite ledger path across CLI, app, preflight, and smoke.
+
+    Fails closed (raises ValueError) if NEUROROUTE_SPEND_LEDGER_PATH,
+    config.policy.authoritative_spend_ledger_path, and config.policy.shared_spend_ledger_path
+    specify conflicting paths.
+    """
+    candidates: dict[str, Path] = {}
+    env_lp = os.getenv("NEUROROUTE_SPEND_LEDGER_PATH", "").strip()
+    if env_lp:
+        candidates["NEUROROUTE_SPEND_LEDGER_PATH"] = _normalize_ledger_path(
+            env_lp, config.project_root
+        )
+    if config.policy.authoritative_spend_ledger_path:
+        candidates["policy.authoritative_spend_ledger_path"] = _normalize_ledger_path(
+            config.policy.authoritative_spend_ledger_path, config.project_root
+        )
     if config.policy.shared_spend_ledger_path:
-        cfg_lp = Path(config.policy.shared_spend_ledger_path)
-        return cfg_lp if cfg_lp.is_absolute() else (config.project_root / cfg_lp)
-    return config.project_root / "backend" / "data" / "spend_ledger.db"
+        candidates["policy.shared_spend_ledger_path"] = _normalize_ledger_path(
+            config.policy.shared_spend_ledger_path, config.project_root
+        )
+
+    unique_paths = set(candidates.values())
+    if len(unique_paths) > 1:
+        detail = ", ".join(f"{k}={v}" for k, v in sorted(candidates.items()))
+        raise ValueError(f"Conflicting spend ledger path configuration (fail-closed): {detail}")
+    if unique_paths:
+        return next(iter(unique_paths))
+    return (config.project_root / "backend" / "data" / "spend_ledger.db").resolve()
 
 
 class ProviderRegistry:
@@ -75,23 +105,35 @@ class ProviderRegistry:
         self.cache = cache or ResponseCache(cache_path, enabled=config.cache_enabled)
         resolved_ledger_path: Path | None = None
         explicit_ledger = False
+        env_lp = os.getenv("NEUROROUTE_SPEND_LEDGER_PATH", "").strip()
         if spend_ledger_path is not None:
             resolved_ledger_path = Path(spend_ledger_path)
-            default_runtime_db = config.project_root / "backend" / "data" / "spend_ledger.db"
+            is_memory = str(spend_ledger_path).strip().lower() == ":memory:"
+            if not is_memory and env_lp:
+                env_norm = _normalize_ledger_path(env_lp, config.project_root)
+                call_norm = _normalize_ledger_path(spend_ledger_path, config.project_root)
+                if env_norm != call_norm:
+                    raise ValueError(
+                        "Conflicting spend ledger path configuration (fail-closed): "
+                        f"NEUROROUTE_SPEND_LEDGER_PATH={env_norm} vs "
+                        f"spend_ledger_path={call_norm}"
+                    )
+            default_runtime_db = (
+                config.project_root / "backend" / "data" / "spend_ledger.db"
+            ).resolve()
             explicit_ledger = bool(config.policy.shared_spend_ledger_path) or (
-                str(spend_ledger_path).strip().lower() != ":memory:"
-                and spend_ledger_path != default_runtime_db
+                not is_memory
+                and _normalize_ledger_path(spend_ledger_path, config.project_root)
+                != default_runtime_db
             )
-        elif config.policy.shared_spend_ledger_path:
-            cfg_lp = Path(config.policy.shared_spend_ledger_path)
-            resolved_ledger_path = (
-                cfg_lp if cfg_lp.is_absolute() else (config.project_root / cfg_lp)
-            )
+        elif env_lp or config.policy.shared_spend_ledger_path:
+            resolved_ledger_path = runtime_spend_ledger_path(config)
             explicit_ledger = True
         auth_ledger_path: Path | None = None
         if config.policy.authoritative_spend_ledger_path:
             alp = Path(config.policy.authoritative_spend_ledger_path)
             auth_ledger_path = alp if alp.is_absolute() else (config.project_root / alp)
+        self._resolved_spend_ledger_path: Path | None = resolved_ledger_path
         self.spend_guard = PaidSpendGuard(
             allow_paid_providers=config.policy.allow_paid_providers,
             max_actual_cost_usd=config.policy.max_actual_cost_usd,
@@ -1151,9 +1193,7 @@ class ProviderRegistry:
             m_l_cfg = self.config.models.mock_tiers.get("L")
             m_v_cfg = self.config.models.mock_tiers.get("V")
             simulated_verifier_available = bool(
-                m_l_cfg is not None
-                and m_v_cfg is not None
-                and m_l_cfg.family != m_v_cfg.family
+                m_l_cfg is not None and m_v_cfg is not None and m_l_cfg.family != m_v_cfg.family
             )
             live_reasons.append("running in mock provider_mode (simulated verifier only)")
 
@@ -1179,6 +1219,17 @@ class ProviderRegistry:
             "operator_attestation_key_status": self.spend_guard._local_operator_key_status,
             "provider_billing_independently_verified": live_prov_billing_indep,
             "billing_eligibility_independently_verified": live_prov_billing_indep,
+            "billing_trust_level": (
+                "provider_verified_free"
+                if live_prov_billing_indep
+                else ("operator_attested_free" if live_operator_attested_free else "unverified")
+            ),
+            "provider_certified": bool(live_prov_billing_indep),
+            "attestation_trust_note": (
+                "Local operator HMAC attestation only; NOT independently certified by provider."
+                if (live_operator_attested_free and not live_prov_billing_indep)
+                else None
+            ),
             "billing_policy_eligible": live_billing_eligible,
             "families_independent": live_families_indep,
             "generator_verifier_families_independent": live_families_indep,
@@ -1207,5 +1258,13 @@ class ProviderRegistry:
             "independent_verifier_available": independent_verifier,
             "simulated_verifier_available": simulated_verifier_available,
             "verifier_status": verifier_status,
+            "spend_ledger": {
+                "path": (
+                    str(self._resolved_spend_ledger_path)
+                    if self._resolved_spend_ledger_path is not None
+                    else ":memory:"
+                ),
+                "ledger_id": getattr(self.spend_guard, "ledger_id", None),
+            },
             "artifact_status": self.config.artifact_status.value,
         }

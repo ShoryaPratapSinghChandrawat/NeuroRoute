@@ -350,11 +350,9 @@ def _cmd_smoke(args: argparse.Namespace) -> int:
         )
     )
     print(json.dumps(res, indent=2))
-    return (
-        1
-        if res.get("status") in ("FAILED_MODEL_AVAILABILITY", "FAILED_ATTESTATION_KEY")
-        else 0
-    )
+    if args.dry_run:
+        return 0
+    return 0 if res.get("status") == "COMPLETED" else 1
 
 
 def _cmd_attest(args: argparse.Namespace) -> int:
