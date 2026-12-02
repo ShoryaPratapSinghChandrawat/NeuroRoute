@@ -99,6 +99,40 @@ class RunStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS workload_collections (
+                    collection_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    content_sha256 TEXT NOT NULL,
+                    record_count INTEGER NOT NULL,
+                    is_sample INTEGER NOT NULL DEFAULT 0,
+                    categories_json TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL,
+                    records_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS workload_replay_runs (
+                    replay_id TEXT PRIMARY KEY,
+                    collection_id TEXT NOT NULL,
+                    collection_name TEXT NOT NULL,
+                    collection_hash TEXT NOT NULL,
+                    provider_mode TEXT NOT NULL,
+                    execution_kind TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    candidate_modes_json TEXT NOT NULL,
+                    workload_count INTEGER NOT NULL,
+                    detail_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
             conn.commit()
 
     def save_run(self, query: str, response: QueryResponse) -> None:
@@ -192,3 +226,170 @@ class RunStore:
                 (limit,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    # ---- Workload Lab persistence ----
+
+    def save_workload_collection(self, collection: dict[str, Any]) -> None:
+        """Persist a validated workload collection."""
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO workload_collections (
+                    collection_id, name, description, content_sha256, record_count,
+                    is_sample, categories_json, metadata_json, records_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    collection["collection_id"],
+                    collection["name"],
+                    collection.get("description", ""),
+                    collection["content_sha256"],
+                    int(collection["record_count"]),
+                    int(bool(collection.get("is_sample", False))),
+                    json.dumps(collection.get("categories", {})),
+                    json.dumps(collection.get("metadata", {})),
+                    json.dumps(collection["records"]),
+                    collection["created_at"],
+                    collection["updated_at"],
+                ),
+            )
+            conn.commit()
+
+    def list_workload_collections(self) -> list[dict[str, Any]]:
+        """List saved workload collections (summary fields)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT collection_id, name, description, content_sha256, record_count,
+                       is_sample, categories_json, metadata_json, created_at, updated_at
+                FROM workload_collections
+                ORDER BY created_at DESC
+                """
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            out.append(
+                {
+                    "collection_id": r["collection_id"],
+                    "name": r["name"],
+                    "description": r["description"],
+                    "content_sha256": r["content_sha256"],
+                    "record_count": r["record_count"],
+                    "is_sample": bool(r["is_sample"]),
+                    "categories": json.loads(r["categories_json"]),
+                    "metadata": json.loads(r["metadata_json"]),
+                    "created_at": r["created_at"],
+                    "updated_at": r["updated_at"],
+                }
+            )
+        return out
+
+    def get_workload_collection(self, collection_id: str) -> dict[str, Any] | None:
+        """Retrieve a full workload collection including records."""
+        with self._connect() as conn:
+            r = conn.execute(
+                """
+                SELECT collection_id, name, description, content_sha256, record_count,
+                       is_sample, categories_json, metadata_json, records_json,
+                       created_at, updated_at
+                FROM workload_collections
+                WHERE collection_id = ?
+                """,
+                (collection_id,),
+            ).fetchone()
+        if r is None:
+            return None
+        return {
+            "collection_id": r["collection_id"],
+            "name": r["name"],
+            "description": r["description"],
+            "content_sha256": r["content_sha256"],
+            "record_count": r["record_count"],
+            "is_sample": bool(r["is_sample"]),
+            "categories": json.loads(r["categories_json"]),
+            "metadata": json.loads(r["metadata_json"]),
+            "records": json.loads(r["records_json"]),
+            "created_at": r["created_at"],
+            "updated_at": r["updated_at"],
+        }
+
+    def delete_workload_collection(self, collection_id: str) -> bool:
+        """Delete a workload collection by ID."""
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM workload_collections WHERE collection_id = ?",
+                (collection_id,),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def save_replay_run(self, replay_detail: dict[str, Any]) -> None:
+        """Persist a completed or partially-failed replay run."""
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO workload_replay_runs (
+                    replay_id, collection_id, collection_name, collection_hash,
+                    provider_mode, execution_kind, status, candidate_modes_json,
+                    workload_count, detail_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    replay_detail["replay_id"],
+                    replay_detail["collection_id"],
+                    replay_detail["collection_name"],
+                    replay_detail["collection_hash"],
+                    replay_detail["provider_mode"],
+                    replay_detail["execution_kind"],
+                    replay_detail["status"],
+                    json.dumps(replay_detail["candidate_modes"]),
+                    int(replay_detail["workload_count"]),
+                    json.dumps(replay_detail),
+                    replay_detail["created_at"],
+                ),
+            )
+            conn.commit()
+
+    def list_replay_runs(self, limit: int = 50) -> list[dict[str, Any]]:
+        """List historical replay runs (summary fields)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT replay_id, collection_id, collection_name, collection_hash,
+                       provider_mode, execution_kind, status, candidate_modes_json,
+                       workload_count, created_at
+                FROM workload_replay_runs
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            out.append(
+                {
+                    "replay_id": r["replay_id"],
+                    "collection_id": r["collection_id"],
+                    "collection_name": r["collection_name"],
+                    "collection_hash": r["collection_hash"],
+                    "provider_mode": r["provider_mode"],
+                    "execution_kind": r["execution_kind"],
+                    "status": r["status"],
+                    "candidate_modes": json.loads(r["candidate_modes_json"]),
+                    "workload_count": r["workload_count"],
+                    "created_at": r["created_at"],
+                }
+            )
+        return out
+
+    def get_replay_run(self, replay_id: str) -> dict[str, Any] | None:
+        """Retrieve a full persisted replay run."""
+        with self._connect() as conn:
+            r = conn.execute(
+                "SELECT detail_json FROM workload_replay_runs WHERE replay_id = ?",
+                (replay_id,),
+            ).fetchone()
+        if r is None:
+            return None
+        return json.loads(r["detail_json"])

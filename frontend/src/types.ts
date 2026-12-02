@@ -160,3 +160,139 @@ export interface RunSummary {
   relative_cost_units?: number;
   [key: string]: unknown;
 }
+
+// ---- Workload Lab Types ----
+
+export type GraderKind = "exact" | "numeric" | "keywords" | "regex";
+
+export interface WorkloadMessage {
+  role: "system" | "user" | "assistant";
+  content: string;
+}
+
+export interface WorkloadCriteria {
+  grader: GraderKind;
+  expected: unknown;
+  tolerance?: number;
+}
+
+export interface WorkloadRecord {
+  workload_id: string;
+  messages: WorkloadMessage[];
+  category: string;
+  expected_answer?: string | null;
+  evaluation_criteria?: WorkloadCriteria | null;
+  tags: string[];
+  metadata: Record<string, unknown>;
+  created_at?: string | null;
+}
+
+export interface WorkloadValidationIssue {
+  line: number;
+  workload_id?: string | null;
+  code: string;
+  message: string;
+}
+
+export interface WorkloadImportPreviewResponse {
+  valid_count: number;
+  invalid_count: number;
+  total_lines: number;
+  can_import: boolean;
+  content_sha256?: string | null;
+  privacy_notice: string;
+  valid_records: WorkloadRecord[];
+  issues: WorkloadValidationIssue[];
+}
+
+export interface WorkloadCollectionSummary {
+  collection_id: string;
+  name: string;
+  description: string;
+  record_count: number;
+  content_sha256: string;
+  is_sample: boolean;
+  categories: Record<string, number>;
+  metadata: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkloadCollectionDetail extends WorkloadCollectionSummary {
+  records: WorkloadRecord[];
+}
+
+export interface ReplayGradeOutcome {
+  grader: GraderKind;
+  passed: boolean;
+  score: number;
+  detail: string;
+}
+
+export interface ReplayItemOutcome {
+  workload_id: string;
+  category: string;
+  candidate_mode: RouteMode;
+  status: "completed" | "failed";
+  provider_mode: string;
+  execution_kind: "simulated_mock" | "live_provider";
+  request_id?: string | null;
+  answer?: string | null;
+  abstained: boolean;
+  abstention_reason?: string | null;
+  low_confidence: boolean;
+  verification_status?: string | null;
+  latency_ms?: number | null;
+  cache_neutral_latency_ms?: number | null;
+  tokens_in: number;
+  tokens_out: number;
+  relative_cost_units?: number | null;
+  resolved_tiers: string[];
+  resolved_models: string[];
+  escalation_count: number;
+  fallback_occurred: boolean;
+  trace_summary: Array<Record<string, unknown>>;
+  grade?: ReplayGradeOutcome | null;
+  error_code?: string | null;
+  error_message?: string | null;
+}
+
+export interface ReplayCandidateSummary {
+  candidate_mode: RouteMode;
+  execution_kind: "simulated_mock" | "live_provider";
+  total_workloads: number;
+  succeeded: number;
+  failed: number;
+  mean_latency_ms?: number | null;
+  median_latency_ms?: number | null;
+  total_tokens_in: number;
+  total_tokens_out: number;
+  total_relative_cost_units?: number | null;
+  mean_relative_cost_units?: number | null;
+  abstention_count: number;
+  escalation_count: number;
+  fallback_count: number;
+  graded_count: number;
+  passed_count: number;
+  pass_rate?: number | null;
+  tier_distribution: Record<string, number>;
+}
+
+export interface ReplayRunSummary {
+  replay_id: string;
+  collection_id: string;
+  collection_name: string;
+  collection_hash: string;
+  provider_mode: string;
+  execution_kind: "simulated_mock" | "live_provider";
+  status: "completed" | "completed_with_errors" | "failed";
+  candidate_modes: RouteMode[];
+  workload_count: number;
+  created_at: string;
+}
+
+export interface ReplayRunDetail extends ReplayRunSummary {
+  candidate_summaries: ReplayCandidateSummary[];
+  outcomes: ReplayItemOutcome[];
+  reproducibility: Record<string, unknown>;
+}

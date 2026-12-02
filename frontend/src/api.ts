@@ -4,9 +4,14 @@ import type {
   EvalResultsResponse,
   HealthResponse,
   QueryResponse,
+  ReplayRunDetail,
+  ReplayRunSummary,
   RouteMode,
   RunSummary,
   StreamEvent,
+  WorkloadCollectionDetail,
+  WorkloadCollectionSummary,
+  WorkloadImportPreviewResponse,
 } from "./types";
 
 async function parseJsonOrThrow<T>(res: Response): Promise<T> {
@@ -103,4 +108,79 @@ export async function streamQuery(
   }
 
   await parseSseStream(res.body.getReader(), onEvent, signal);
+}
+
+// ---- Workload Lab API ----
+
+export async function fetchWorkloadCollections(): Promise<{
+  collections: WorkloadCollectionSummary[];
+  privacy_notice: string;
+}> {
+  const res = await fetch("/api/workloads/collections");
+  return parseJsonOrThrow<{
+    collections: WorkloadCollectionSummary[];
+    privacy_notice: string;
+  }>(res);
+}
+
+export async function seedSampleWorkloadCollection(): Promise<WorkloadCollectionDetail> {
+  const res = await fetch("/api/workloads/collections/sample", { method: "POST" });
+  return parseJsonOrThrow<WorkloadCollectionDetail>(res);
+}
+
+export async function previewWorkloadImport(
+  jsonlText: string,
+): Promise<WorkloadImportPreviewResponse> {
+  const res = await fetch("/api/workloads/collections/preview", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonl_text: jsonlText }),
+  });
+  return parseJsonOrThrow<WorkloadImportPreviewResponse>(res);
+}
+
+export async function createWorkloadCollection(payload: {
+  name: string;
+  description: string;
+  jsonl_text: string;
+}): Promise<WorkloadCollectionDetail> {
+  const res = await fetch("/api/workloads/collections", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<WorkloadCollectionDetail>(res);
+}
+
+export async function fetchWorkloadCollection(
+  collectionId: string,
+): Promise<WorkloadCollectionDetail> {
+  const res = await fetch(`/api/workloads/collections/${encodeURIComponent(collectionId)}`);
+  return parseJsonOrThrow<WorkloadCollectionDetail>(res);
+}
+
+export function workloadExportUrl(collectionId: string): string {
+  return `/api/workloads/collections/${encodeURIComponent(collectionId)}/export`;
+}
+
+export async function runWorkloadReplay(payload: {
+  collection_id: string;
+  candidate_modes: RouteMode[];
+}): Promise<ReplayRunDetail> {
+  const res = await fetch("/api/workloads/replays", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<ReplayRunDetail>(res);
+}
+
+export async function fetchReplayRuns(limit = 50): Promise<{ replays: ReplayRunSummary[] }> {
+  const res = await fetch(`/api/workloads/replays?limit=${limit}`);
+  return parseJsonOrThrow<{ replays: ReplayRunSummary[] }>(res);
+}
+
+export async function fetchReplayRun(replayId: string): Promise<ReplayRunDetail> {
+  const res = await fetch(`/api/workloads/replays/${encodeURIComponent(replayId)}`);
+  return parseJsonOrThrow<ReplayRunDetail>(res);
 }

@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from neuroroute.api.routes_demo import run_forced_escalation_demo
+from neuroroute.api.routes_workloads import build_workloads_router
 from neuroroute.api.sse import stream_from_queue
 from neuroroute.api.validation import validate_query_request
 from neuroroute.baselines.fixed import run_fixed_pipeline
@@ -79,6 +80,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     app.state.registry = registry
     app.state.retriever = retriever
     app.state.store = store
+    app.include_router(build_workloads_router(cfg, registry, retriever, store))
 
     app.add_middleware(
         CORSMiddleware,

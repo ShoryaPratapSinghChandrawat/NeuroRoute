@@ -5,9 +5,10 @@ import { EvaluationPage } from "./pages/EvaluationPage";
 import { PlaygroundPage } from "./pages/PlaygroundPage";
 import { RouterLabPage } from "./pages/RouterLabPage";
 import { RunsPage } from "./pages/RunsPage";
+import { WorkloadLabPage } from "./pages/WorkloadLabPage";
 import type { HealthResponse } from "./types";
 
-type Tab = "playground" | "compare" | "evaluation" | "router-lab" | "runs";
+type Tab = "playground" | "compare" | "workload-lab" | "evaluation" | "router-lab" | "runs";
 
 export function App() {
   const [tab, setTab] = useState<Tab>("playground");
@@ -48,6 +49,12 @@ export function App() {
             Compare
           </button>
           <button
+            className={tab === "workload-lab" ? "active" : ""}
+            onClick={() => setTab("workload-lab")}
+          >
+            Workload Lab
+          </button>
+          <button
             className={tab === "evaluation" ? "active" : ""}
             onClick={() => setTab("evaluation")}
           >
@@ -73,6 +80,7 @@ export function App() {
 
       {tab === "playground" && <PlaygroundPage health={health} />}
       {tab === "compare" && <ComparePage health={health} />}
+      {tab === "workload-lab" && <WorkloadLabPage health={health} />}
       {tab === "evaluation" && <EvaluationPage />}
       {tab === "router-lab" && <RouterLabPage health={health} />}
       {tab === "runs" && <RunsPage />}
