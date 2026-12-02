@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from neuroroute.core.schemas import PublicMode
 
@@ -111,10 +111,18 @@ class WorkloadCollectionDetail(WorkloadCollectionSummary):
 
 
 class ReplayRequest(BaseModel):
-    """Request to replay a saved workload collection against candidate strategies."""
+    """Request to replay a saved workload collection against >=2 distinct candidate strategies."""
 
     collection_id: str = Field(..., min_length=1)
-    candidate_modes: list[PublicMode] = Field(..., min_length=1, max_length=6)
+    candidate_modes: list[PublicMode] = Field(..., min_length=2, max_length=6)
+
+    @field_validator("candidate_modes")
+    @classmethod
+    def require_two_distinct_modes(cls, value: list[PublicMode]) -> list[PublicMode]:
+        distinct = list(dict.fromkeys(value))
+        if len(distinct) < 2:
+            raise ValueError("At least 2 distinct candidate_modes are required for comparison.")
+        return distinct
 
 
 class ReplayGradeOutcome(BaseModel):
@@ -135,6 +143,8 @@ class ReplayItemOutcome(BaseModel):
     status: Literal["completed", "failed"]
     provider_mode: str
     execution_kind: Literal["simulated_mock", "live_provider"]
+    message_count: int = 1
+    input_fidelity: Literal["single_turn", "flattened_role_prefixed_multi_turn"] = "single_turn"
     request_id: str | None = None
     answer: str | None = None
     abstained: bool = False

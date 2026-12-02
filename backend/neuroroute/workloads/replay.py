@@ -228,6 +228,12 @@ class WorkloadReplayService:
             mode_outcomes: list[ReplayItemOutcome] = []
             for record in collection.records:
                 query_text = record.primary_query()
+                msg_count = len(record.messages)
+                fidelity: Literal["single_turn", "flattened_role_prefixed_multi_turn"] = (
+                    "single_turn"
+                    if msg_count == 1 and record.messages[0].role == "user"
+                    else "flattened_role_prefixed_multi_turn"
+                )
                 req = QueryRequest(query=query_text, mode=mode)
                 try:
                     resp = await self._run_strategy(req)
@@ -249,6 +255,8 @@ class WorkloadReplayService:
                         status="completed",
                         provider_mode=resp.provider_mode,
                         execution_kind=item_exec_kind,
+                        message_count=msg_count,
+                        input_fidelity=fidelity,
                         request_id=resp.request_id,
                         answer=resp.answer,
                         abstained=resp.abstained,

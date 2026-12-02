@@ -3,6 +3,13 @@ import type {
   CompareResponse,
   EvalResultsResponse,
   HealthResponse,
+  PolicyDetail,
+  PolicyEvaluationDetail,
+  PolicyEvaluationSummary,
+  PolicyParameters,
+  PolicySummary,
+  PolicyVersionRecord,
+  PromotionGateConfig,
   QueryResponse,
   ReplayRunDetail,
   ReplayRunSummary,
@@ -183,4 +190,89 @@ export async function fetchReplayRuns(limit = 50): Promise<{ replays: ReplayRunS
 export async function fetchReplayRun(replayId: string): Promise<ReplayRunDetail> {
   const res = await fetch(`/api/workloads/replays/${encodeURIComponent(replayId)}`);
   return parseJsonOrThrow<ReplayRunDetail>(res);
+}
+
+// ---- Policy Intelligence API ----
+
+export async function fetchPolicies(): Promise<{ policies: PolicySummary[] }> {
+  const res = await fetch("/api/policies");
+  return parseJsonOrThrow<{ policies: PolicySummary[] }>(res);
+}
+
+export async function fetchPolicyDetail(policyId: string): Promise<PolicyDetail> {
+  const res = await fetch(`/api/policies/${encodeURIComponent(policyId)}`);
+  return parseJsonOrThrow<PolicyDetail>(res);
+}
+
+export async function createPolicy(payload: {
+  name: string;
+  description: string;
+  parameters: PolicyParameters;
+}): Promise<PolicyDetail> {
+  const res = await fetch("/api/policies", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<PolicyDetail>(res);
+}
+
+export async function clonePolicy(
+  policyId: string,
+  payload: { name: string; description?: string; source_version?: number },
+): Promise<PolicyDetail> {
+  const res = await fetch(`/api/policies/${encodeURIComponent(policyId)}/clone`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<PolicyDetail>(res);
+}
+
+export async function createPolicyVersion(
+  policyId: string,
+  payload: { description: string; parameters: PolicyParameters },
+): Promise<PolicyVersionRecord> {
+  const res = await fetch(`/api/policies/${encodeURIComponent(policyId)}/versions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<PolicyVersionRecord>(res);
+}
+
+export async function fetchPromotionGates(): Promise<{ gates: PromotionGateConfig[] }> {
+  const res = await fetch("/api/promotion-gates");
+  return parseJsonOrThrow<{ gates: PromotionGateConfig[] }>(res);
+}
+
+export async function runPolicyEvaluation(payload: {
+  collection_id: string;
+  baseline_policy_id: string;
+  baseline_version: number;
+  candidate_policy_id: string;
+  candidate_version: number;
+  routing_strategy: RouteMode;
+  gate_id?: string;
+}): Promise<PolicyEvaluationDetail> {
+  const res = await fetch("/api/policy-evaluations", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<PolicyEvaluationDetail>(res);
+}
+
+export async function fetchPolicyEvaluations(
+  limit = 50,
+): Promise<{ evaluations: PolicyEvaluationSummary[] }> {
+  const res = await fetch(`/api/policy-evaluations?limit=${limit}`);
+  return parseJsonOrThrow<{ evaluations: PolicyEvaluationSummary[] }>(res);
+}
+
+export async function fetchPolicyEvaluationDetail(
+  evaluationId: string,
+): Promise<PolicyEvaluationDetail> {
+  const res = await fetch(`/api/policy-evaluations/${encodeURIComponent(evaluationId)}`);
+  return parseJsonOrThrow<PolicyEvaluationDetail>(res);
 }

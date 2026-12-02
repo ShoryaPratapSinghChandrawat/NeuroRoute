@@ -3,12 +3,20 @@ import { fetchHealth } from "./api";
 import { ComparePage } from "./pages/ComparePage";
 import { EvaluationPage } from "./pages/EvaluationPage";
 import { PlaygroundPage } from "./pages/PlaygroundPage";
+import { PolicyIntelligencePage } from "./pages/PolicyIntelligencePage";
 import { RouterLabPage } from "./pages/RouterLabPage";
 import { RunsPage } from "./pages/RunsPage";
 import { WorkloadLabPage } from "./pages/WorkloadLabPage";
 import type { HealthResponse } from "./types";
 
-type Tab = "playground" | "compare" | "workload-lab" | "evaluation" | "router-lab" | "runs";
+type Tab =
+  | "playground"
+  | "compare"
+  | "workload-lab"
+  | "policy-intelligence"
+  | "evaluation"
+  | "router-lab"
+  | "runs";
 
 export function App() {
   const [tab, setTab] = useState<Tab>("playground");
@@ -55,6 +63,12 @@ export function App() {
             Workload Lab
           </button>
           <button
+            className={tab === "policy-intelligence" ? "active" : ""}
+            onClick={() => setTab("policy-intelligence")}
+          >
+            Policy Intelligence
+          </button>
+          <button
             className={tab === "evaluation" ? "active" : ""}
             onClick={() => setTab("evaluation")}
           >
@@ -81,6 +95,7 @@ export function App() {
       {tab === "playground" && <PlaygroundPage health={health} />}
       {tab === "compare" && <ComparePage health={health} />}
       {tab === "workload-lab" && <WorkloadLabPage health={health} />}
+      {tab === "policy-intelligence" && <PolicyIntelligencePage health={health} />}
       {tab === "evaluation" && <EvaluationPage />}
       {tab === "router-lab" && <RouterLabPage health={health} />}
       {tab === "runs" && <RunsPage />}

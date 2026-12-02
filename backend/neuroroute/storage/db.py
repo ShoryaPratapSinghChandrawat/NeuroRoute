@@ -133,6 +133,69 @@ class RunStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS routing_policies (
+                    policy_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    is_baseline INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS routing_policy_versions (
+                    policy_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    parent_version INTEGER,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    parameters_json TEXT NOT NULL,
+                    content_sha256 TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (policy_id, version),
+                    FOREIGN KEY (policy_id) REFERENCES routing_policies(policy_id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS promotion_gate_configs (
+                    gate_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    config_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS policy_evaluations (
+                    evaluation_id TEXT PRIMARY KEY,
+                    collection_id TEXT NOT NULL,
+                    collection_name TEXT NOT NULL,
+                    collection_hash TEXT NOT NULL,
+                    routing_strategy TEXT NOT NULL,
+                    baseline_policy_id TEXT NOT NULL,
+                    baseline_version INTEGER NOT NULL,
+                    baseline_hash TEXT NOT NULL,
+                    candidate_policy_id TEXT NOT NULL,
+                    candidate_version INTEGER NOT NULL,
+                    candidate_hash TEXT NOT NULL,
+                    provider_mode TEXT NOT NULL,
+                    execution_kind TEXT NOT NULL,
+                    workload_count INTEGER NOT NULL,
+                    overall_gate_status TEXT NOT NULL,
+                    recommendation TEXT NOT NULL,
+                    detail_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
             conn.commit()
 
     def save_run(self, query: str, response: QueryResponse) -> None:
@@ -393,3 +456,286 @@ class RunStore:
         if r is None:
             return None
         return json.loads(r["detail_json"])
+
+    # ---- Policy Intelligence persistence ----
+
+    def save_policy(
+        self,
+        policy_id: str,
+        name: str,
+        description: str,
+        *,
+        is_baseline: bool,
+        created_at: str,
+        updated_at: str,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO routing_policies (
+                    policy_id, name, description, is_baseline, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (policy_id, name, description, int(is_baseline), created_at, updated_at),
+            )
+            conn.commit()
+
+    def save_policy_version(self, ver: dict[str, Any]) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO routing_policy_versions (
+                    policy_id, version, parent_version, name, description,
+                    parameters_json, content_sha256, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ver["policy_id"],
+                    int(ver["version"]),
+                    ver.get("parent_version"),
+                    ver["name"],
+                    ver.get("description", ""),
+                    json.dumps(ver["parameters"]),
+                    ver["content_sha256"],
+                    ver["status"],
+                    ver["created_at"],
+                ),
+            )
+            conn.execute(
+                "UPDATE routing_policies SET updated_at = ? WHERE policy_id = ?",
+                (ver["created_at"], ver["policy_id"]),
+            )
+            conn.commit()
+
+    def mark_policy_version_evaluated(self, policy_id: str, version: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE routing_policy_versions
+                SET status = 'evaluated'
+                WHERE policy_id = ? AND version = ? AND status = 'draft'
+                """,
+                (policy_id, int(version)),
+            )
+            conn.commit()
+
+    def list_policies(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT p.policy_id, p.name, p.description, p.is_baseline,
+                       p.created_at, p.updated_at,
+                       v.version AS latest_version,
+                       v.status AS latest_status,
+                       v.content_sha256 AS latest_hash,
+                       (SELECT COUNT(*) FROM routing_policy_versions pv
+                        WHERE pv.policy_id = p.policy_id) AS version_count
+                FROM routing_policies p
+                JOIN routing_policy_versions v
+                  ON v.policy_id = p.policy_id
+                 AND v.version = (
+                     SELECT MAX(version) FROM routing_policy_versions
+                     WHERE policy_id = p.policy_id
+                 )
+                ORDER BY p.is_baseline DESC, p.updated_at DESC
+                """
+            ).fetchall()
+        return [
+            {
+                "policy_id": r["policy_id"],
+                "name": r["name"],
+                "description": r["description"],
+                "is_baseline": bool(r["is_baseline"]),
+                "latest_version": int(r["latest_version"]),
+                "latest_status": r["latest_status"],
+                "latest_hash": r["latest_hash"],
+                "version_count": int(r["version_count"]),
+                "created_at": r["created_at"],
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        ]
+
+    def get_policy_versions(self, policy_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT policy_id, version, parent_version, name, description,
+                       parameters_json, content_sha256, status, created_at
+                FROM routing_policy_versions
+                WHERE policy_id = ?
+                ORDER BY version ASC
+                """,
+                (policy_id,),
+            ).fetchall()
+        return [
+            {
+                "policy_id": r["policy_id"],
+                "version": int(r["version"]),
+                "parent_version": r["parent_version"],
+                "name": r["name"],
+                "description": r["description"],
+                "parameters": json.loads(r["parameters_json"]),
+                "content_sha256": r["content_sha256"],
+                "status": r["status"],
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def get_policy_version(self, policy_id: str, version: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            r = conn.execute(
+                """
+                SELECT policy_id, version, parent_version, name, description,
+                       parameters_json, content_sha256, status, created_at
+                FROM routing_policy_versions
+                WHERE policy_id = ? AND version = ?
+                """,
+                (policy_id, int(version)),
+            ).fetchone()
+        if r is None:
+            return None
+        return {
+            "policy_id": r["policy_id"],
+            "version": int(r["version"]),
+            "parent_version": r["parent_version"],
+            "name": r["name"],
+            "description": r["description"],
+            "parameters": json.loads(r["parameters_json"]),
+            "content_sha256": r["content_sha256"],
+            "status": r["status"],
+            "created_at": r["created_at"],
+        }
+
+    def get_policy(self, policy_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            p = conn.execute(
+                """
+                SELECT policy_id, name, description, is_baseline, created_at, updated_at
+                FROM routing_policies
+                WHERE policy_id = ?
+                """,
+                (policy_id,),
+            ).fetchone()
+        if p is None:
+            return None
+        versions = self.get_policy_versions(policy_id)
+        if not versions:
+            return None
+        latest = versions[-1]
+        return {
+            "policy_id": p["policy_id"],
+            "name": p["name"],
+            "description": p["description"],
+            "is_baseline": bool(p["is_baseline"]),
+            "latest_version": latest["version"],
+            "latest_status": latest["status"],
+            "latest_hash": latest["content_sha256"],
+            "version_count": len(versions),
+            "created_at": p["created_at"],
+            "updated_at": p["updated_at"],
+            "versions": versions,
+        }
+
+    def delete_draft_policy(self, policy_id: str) -> tuple[bool, str]:
+        """Delete a draft-only non-baseline policy without deleting historical evaluations."""
+        policy = self.get_policy(policy_id)
+        if policy is None:
+            return False, "not_found"
+        if policy["is_baseline"]:
+            return False, "cannot_delete_baseline"
+        if any(v["status"] != "draft" for v in policy["versions"]):
+            return False, "cannot_delete_evaluated_policy"
+        with self._connect() as conn:
+            conn.execute("DELETE FROM routing_policy_versions WHERE policy_id = ?", (policy_id,))
+            conn.execute("DELETE FROM routing_policies WHERE policy_id = ?", (policy_id,))
+            conn.commit()
+        return True, "deleted"
+
+    def save_promotion_gate(self, gate: dict[str, Any], created_at: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO promotion_gate_configs (
+                    gate_id, name, config_json, created_at
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (gate["gate_id"], gate["name"], json.dumps(gate), created_at),
+            )
+            conn.commit()
+
+    def list_promotion_gates(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT config_json FROM promotion_gate_configs ORDER BY created_at DESC"
+            ).fetchall()
+        return [json.loads(r["config_json"]) for r in rows]
+
+    def get_promotion_gate(self, gate_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            r = conn.execute(
+                "SELECT config_json FROM promotion_gate_configs WHERE gate_id = ?",
+                (gate_id,),
+            ).fetchone()
+        return json.loads(r["config_json"]) if r is not None else None
+
+    def save_policy_evaluation(self, detail: dict[str, Any]) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO policy_evaluations (
+                    evaluation_id, collection_id, collection_name, collection_hash,
+                    routing_strategy, baseline_policy_id, baseline_version, baseline_hash,
+                    candidate_policy_id, candidate_version, candidate_hash,
+                    provider_mode, execution_kind, workload_count,
+                    overall_gate_status, recommendation, detail_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    detail["evaluation_id"],
+                    detail["collection_id"],
+                    detail["collection_name"],
+                    detail["collection_hash"],
+                    detail["routing_strategy"],
+                    detail["baseline_policy_id"],
+                    int(detail["baseline_version"]),
+                    detail["baseline_hash"],
+                    detail["candidate_policy_id"],
+                    int(detail["candidate_version"]),
+                    detail["candidate_hash"],
+                    detail["provider_mode"],
+                    detail["execution_kind"],
+                    int(detail["workload_count"]),
+                    detail["overall_gate_status"],
+                    detail["recommendation"],
+                    json.dumps(detail),
+                    detail["created_at"],
+                ),
+            )
+            conn.commit()
+
+    def list_policy_evaluations(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT evaluation_id, collection_id, collection_name, collection_hash,
+                       routing_strategy, baseline_policy_id, baseline_version, baseline_hash,
+                       candidate_policy_id, candidate_version, candidate_hash,
+                       provider_mode, execution_kind, workload_count,
+                       overall_gate_status, recommendation, created_at
+                FROM policy_evaluations
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_policy_evaluation(self, evaluation_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            r = conn.execute(
+                "SELECT detail_json FROM policy_evaluations WHERE evaluation_id = ?",
+                (evaluation_id,),
+            ).fetchone()
+        return json.loads(r["detail_json"]) if r is not None else None

@@ -296,3 +296,175 @@ export interface ReplayRunDetail extends ReplayRunSummary {
   outcomes: ReplayItemOutcome[];
   reproducibility: Record<string, unknown>;
 }
+
+// ---- Policy Intelligence Types ----
+
+export type PolicyLifecycle = "active_baseline" | "draft" | "evaluated" | "archived";
+export type GateOutcomeStatus = "PASS" | "FAIL" | "INSUFFICIENT_DATA" | "BLOCKED";
+export type RecommendationAction =
+  | "RECOMMEND_CONTROLLED_ROLLOUT"
+  | "DO_NOT_PROMOTE"
+  | "COLLECT_MORE_EVIDENCE"
+  | "EVALUATION_BLOCKED";
+
+export interface RiskThresholds {
+  low: number;
+  medium: number;
+  high: number;
+}
+
+export interface PolicyParameters {
+  tau_route: RiskThresholds;
+  tau_accept: RiskThresholds;
+  tau_abstain: number;
+  epsilon: number;
+  tau_kb: number;
+  self_consistency_k: number;
+  max_cost_units?: number | null;
+  max_latency_ms?: number | null;
+  max_escalations: number;
+}
+
+export interface PolicyVersionRecord {
+  policy_id: string;
+  version: number;
+  parent_version?: number | null;
+  name: string;
+  description: string;
+  parameters: PolicyParameters;
+  content_sha256: string;
+  status: PolicyLifecycle;
+  created_at: string;
+}
+
+export interface PolicySummary {
+  policy_id: string;
+  name: string;
+  description: string;
+  is_baseline: boolean;
+  latest_version: number;
+  latest_status: PolicyLifecycle;
+  latest_hash: string;
+  version_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PolicyDetail extends PolicySummary {
+  versions: PolicyVersionRecord[];
+}
+
+export interface ParameterDiffItem {
+  parameter: string;
+  baseline_value: unknown;
+  candidate_value: unknown;
+}
+
+export interface PolicyDefinitionDiff {
+  baseline_policy_id: string;
+  baseline_version: number;
+  baseline_hash: string;
+  candidate_policy_id: string;
+  candidate_version: number;
+  candidate_hash: string;
+  changed_count: number;
+  changes: ParameterDiffItem[];
+}
+
+export interface PromotionGateConfig {
+  gate_id: string;
+  name: string;
+  min_evaluated_workloads: number;
+  max_failure_rate_increase: number;
+  max_latency_increase_pct: number;
+  max_relative_cost_increase_pct: number;
+  max_abstention_rate_increase: number;
+  require_graded_quality_gate: boolean;
+  min_graded_workloads: number;
+  min_grader_pass_rate_delta: number;
+  category_max_failure_increase: Record<string, number>;
+}
+
+export interface MetricDelta {
+  metric: string;
+  unit: string;
+  baseline_value?: number | null;
+  candidate_value?: number | null;
+  absolute_diff?: number | null;
+  relative_pct_change?: number | null;
+  direction: "beneficial" | "harmful" | "neutral" | "insufficient_evidence";
+  sufficient_evidence: boolean;
+  note: string;
+}
+
+export interface CategoryComparison {
+  category: string;
+  workload_count: number;
+  baseline_success_rate: number;
+  candidate_success_rate: number;
+  baseline_failure_rate: number;
+  candidate_failure_rate: number;
+  baseline_mean_cost?: number | null;
+  candidate_mean_cost?: number | null;
+  baseline_pass_rate?: number | null;
+  candidate_pass_rate?: number | null;
+  status: "improved" | "regressed" | "unchanged" | "insufficient_evidence";
+}
+
+export interface GateResult {
+  gate_name: string;
+  threshold: string;
+  baseline_value: string;
+  candidate_value: string;
+  actual_delta: string;
+  status: GateOutcomeStatus;
+  reason: string;
+}
+
+export interface RecommendationReport {
+  recommendation: RecommendationAction;
+  overall_gate_status: GateOutcomeStatus;
+  execution_kind: "simulated_mock" | "live_provider";
+  summary: string;
+  policy_changes: ParameterDiffItem[];
+  improvements: string[];
+  regressions: string[];
+  benefited_categories: string[];
+  regressed_categories: string[];
+  unknowns_and_caveats: string[];
+  next_action: string;
+}
+
+export interface PolicyEvaluationSummary {
+  evaluation_id: string;
+  collection_id: string;
+  collection_name: string;
+  collection_hash: string;
+  routing_strategy: RouteMode;
+  baseline_policy_id: string;
+  baseline_version: number;
+  baseline_hash: string;
+  candidate_policy_id: string;
+  candidate_version: number;
+  candidate_hash: string;
+  provider_mode: string;
+  execution_kind: "simulated_mock" | "live_provider";
+  workload_count: number;
+  overall_gate_status: GateOutcomeStatus;
+  recommendation: RecommendationAction;
+  created_at: string;
+}
+
+export interface PolicyEvaluationDetail extends PolicyEvaluationSummary {
+  gate_config: PromotionGateConfig;
+  policy_diff: PolicyDefinitionDiff;
+  baseline_summary: ReplayCandidateSummary;
+  candidate_summary: ReplayCandidateSummary;
+  metric_deltas: MetricDelta[];
+  category_comparisons: CategoryComparison[];
+  gate_results: GateResult[];
+  recommendation_report: RecommendationReport;
+  baseline_outcomes: ReplayItemOutcome[];
+  candidate_outcomes: ReplayItemOutcome[];
+  reproducibility: Record<string, unknown>;
+}
