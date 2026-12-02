@@ -196,6 +196,58 @@ class RunStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS policy_audit_events (
+                    event_id TEXT PRIMARY KEY,
+                    policy_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    previous_state TEXT NOT NULL,
+                    new_state TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    evaluation_id TEXT,
+                    rollout_id TEXT,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS rollouts (
+                    rollout_id TEXT PRIMARY KEY,
+                    policy_id TEXT NOT NULL,
+                    policy_version INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    rollout_pct INTEGER NOT NULL,
+                    record_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS rollout_simulations (
+                    simulation_id TEXT PRIMARY KEY,
+                    rollout_id TEXT NOT NULL,
+                    overall_gate_status TEXT NOT NULL,
+                    detail_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS rollout_events (
+                    event_id TEXT PRIMARY KEY,
+                    rollout_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    event_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
             conn.commit()
 
     def save_run(self, query: str, response: QueryResponse) -> None:
@@ -739,3 +791,235 @@ class RunStore:
                 (evaluation_id,),
             ).fetchone()
         return json.loads(r["detail_json"]) if r is not None else None
+
+    # ---- Sprint 3: Lifecycle Audit & Controlled Rollouts persistence ----
+
+    def transition_policy_version_atomic(
+        self,
+        *,
+        policy_id: str,
+        version: int,
+        new_status: str,
+        audit_event: dict[str, Any],
+    ) -> None:
+        """Atomically update policy version status and append immutable audit event."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                UPDATE routing_policy_versions
+                SET status = ?
+                WHERE policy_id = ? AND version = ?
+                """,
+                (new_status, policy_id, int(version)),
+            )
+            conn.execute(
+                """
+                INSERT INTO policy_audit_events (
+                    event_id, policy_id, version, previous_state, new_state,
+                    actor, reason, evaluation_id, rollout_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    audit_event["event_id"],
+                    audit_event["policy_id"],
+                    int(audit_event["version"]),
+                    audit_event["previous_state"],
+                    audit_event["new_state"],
+                    audit_event["actor"],
+                    audit_event["reason"],
+                    audit_event.get("evaluation_id"),
+                    audit_event.get("rollout_id"),
+                    audit_event["created_at"],
+                ),
+            )
+            conn.commit()
+
+    def list_policy_audit_events(
+        self,
+        policy_id: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if policy_id:
+                rows = conn.execute(
+                    """
+                    SELECT event_id, policy_id, version, previous_state, new_state,
+                           actor, reason, evaluation_id, rollout_id, created_at
+                    FROM policy_audit_events
+                    WHERE policy_id = ?
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (policy_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT event_id, policy_id, version, previous_state, new_state,
+                           actor, reason, evaluation_id, rollout_id, created_at
+                    FROM policy_audit_events
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def save_rollout_with_event(
+        self,
+        rollout: dict[str, Any],
+        event: dict[str, Any],
+    ) -> None:
+        """Atomically save rollout state and append timeline event."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO rollouts (
+                    rollout_id, policy_id, policy_version, status, rollout_pct,
+                    record_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rollout["rollout_id"],
+                    rollout["policy_id"],
+                    int(rollout["policy_version"]),
+                    rollout["status"],
+                    int(rollout["rollout_pct"]),
+                    json.dumps(rollout),
+                    rollout["created_at"],
+                    rollout["updated_at"],
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO rollout_events (
+                    event_id, rollout_id, event_type, event_json, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    event["event_id"],
+                    event["rollout_id"],
+                    event["event_type"],
+                    json.dumps(event),
+                    event["created_at"],
+                ),
+            )
+            conn.commit()
+
+    def save_rollout_simulation(
+        self,
+        simulation: dict[str, Any],
+        updated_rollout: dict[str, Any],
+        event: dict[str, Any],
+    ) -> None:
+        """Atomically save simulation result, updated rollout state, and timeline event."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                INSERT INTO rollout_simulations (
+                    simulation_id, rollout_id, overall_gate_status, detail_json, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    simulation["simulation_id"],
+                    simulation["rollout_id"],
+                    simulation["overall_gate_status"],
+                    json.dumps(simulation),
+                    simulation["created_at"],
+                ),
+            )
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO rollouts (
+                    rollout_id, policy_id, policy_version, status, rollout_pct,
+                    record_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    updated_rollout["rollout_id"],
+                    updated_rollout["policy_id"],
+                    int(updated_rollout["policy_version"]),
+                    updated_rollout["status"],
+                    int(updated_rollout["rollout_pct"]),
+                    json.dumps(updated_rollout),
+                    updated_rollout["created_at"],
+                    updated_rollout["updated_at"],
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO rollout_events (
+                    event_id, rollout_id, event_type, event_json, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    event["event_id"],
+                    event["rollout_id"],
+                    event["event_type"],
+                    json.dumps(event),
+                    event["created_at"],
+                ),
+            )
+            conn.commit()
+
+    def list_rollouts(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT record_json FROM rollouts
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [json.loads(r["record_json"]) for r in rows]
+
+    def get_rollout(self, rollout_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            r = conn.execute(
+                "SELECT record_json FROM rollouts WHERE rollout_id = ?",
+                (rollout_id,),
+            ).fetchone()
+        return json.loads(r["record_json"]) if r is not None else None
+
+    def list_rollout_events(self, rollout_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT event_json FROM rollout_events
+                WHERE rollout_id = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (rollout_id, limit),
+            ).fetchall()
+        return [json.loads(r["event_json"]) for r in rows]
+
+    def get_latest_rollout_simulation(self, rollout_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            r = conn.execute(
+                """
+                SELECT detail_json FROM rollout_simulations
+                WHERE rollout_id = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 1
+                """,
+                (rollout_id,),
+            ).fetchone()
+        return json.loads(r["detail_json"]) if r is not None else None
+
+    def list_rollout_simulations(self, rollout_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT detail_json FROM rollout_simulations
+                WHERE rollout_id = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (rollout_id, limit),
+            ).fetchall()
+        return [json.loads(r["detail_json"]) for r in rows]

@@ -299,7 +299,16 @@ export interface ReplayRunDetail extends ReplayRunSummary {
 
 // ---- Policy Intelligence Types ----
 
-export type PolicyLifecycle = "active_baseline" | "draft" | "evaluated" | "archived";
+export type PolicyLifecycle =
+  | "active_baseline"
+  | "draft"
+  | "evaluated"
+  | "approved_for_shadow"
+  | "shadow_configured"
+  | "canary_configured"
+  | "paused"
+  | "rolled_back"
+  | "archived";
 export type GateOutcomeStatus = "PASS" | "FAIL" | "INSUFFICIENT_DATA" | "BLOCKED";
 export type RecommendationAction =
   | "RECOMMEND_CONTROLLED_ROLLOUT"
@@ -467,4 +476,122 @@ export interface PolicyEvaluationDetail extends PolicyEvaluationSummary {
   baseline_outcomes: ReplayItemOutcome[];
   candidate_outcomes: ReplayItemOutcome[];
   reproducibility: Record<string, unknown>;
+}
+
+// ---- Sprint 3: Rollout Control Center Types ----
+
+export type RolloutStagePct = 1 | 5 | 10 | 25 | 50 | 100;
+export type RolloutMode = "shadow" | "canary";
+export type RolloutStatus =
+  | "shadow_configured"
+  | "canary_configured"
+  | "paused"
+  | "rolled_back"
+  | "completed_simulation";
+
+export interface RolloutRecord {
+  rollout_id: string;
+  policy_id: string;
+  policy_version: number;
+  policy_hash: string;
+  fallback_policy_id: string;
+  fallback_policy_version: number;
+  fallback_policy_hash: string;
+  source_evaluation_id: string;
+  collection_id: string;
+  routing_strategy: RouteMode;
+  rollout_mode: RolloutMode;
+  rollout_pct: RolloutStagePct;
+  cohort_seed: string;
+  assignment_strategy: string;
+  gate_config: PromotionGateConfig;
+  status: RolloutStatus;
+  execution_kind: "simulated_mock" | "live_provider";
+  production_traffic_enabled: boolean;
+  last_gate_status?: GateOutcomeStatus | null;
+  last_simulated_at?: string | null;
+  pause_reason?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CohortAssignment {
+  workload_id: string;
+  cohort_key: string;
+  bucket: number;
+  rollout_pct: number;
+  assigned_cohort: "baseline" | "candidate";
+  assigned_policy_id: string;
+  assigned_policy_version: number;
+  explanation: string;
+}
+
+export interface RolloutSimulationResult {
+  simulation_id: string;
+  rollout_id: string;
+  rollout_mode: RolloutMode;
+  rollout_pct: number;
+  cohort_seed: string;
+  execution_kind: "simulated_mock" | "live_provider";
+  collection_id: string;
+  collection_hash: string;
+  workload_count: number;
+  baseline_assigned_count: number;
+  candidate_assigned_count: number;
+  assignments: CohortAssignment[];
+  baseline_summary: ReplayCandidateSummary;
+  candidate_summary: ReplayCandidateSummary;
+  metric_deltas: MetricDelta[];
+  category_comparisons: CategoryComparison[];
+  overall_gate_status: GateOutcomeStatus;
+  gate_results: GateResult[];
+  auto_paused: boolean;
+  auto_pause_reason?: string | null;
+  created_at: string;
+}
+
+export interface RolloutEvent {
+  event_id: string;
+  rollout_id: string;
+  event_type: string;
+  previous_status?: string | null;
+  new_status: string;
+  rollout_pct: number;
+  actor: string;
+  reason: string;
+  metadata: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface RolloutMetricsSnapshot {
+  rollout_id: string;
+  status: RolloutStatus;
+  rollout_mode: RolloutMode;
+  rollout_pct: number;
+  execution_kind: "simulated_mock" | "live_provider";
+  production_traffic_enabled: boolean;
+  telemetry_available: boolean;
+  health_status: "healthy_simulated" | "degraded_paused" | "rolled_back" | "no_telemetry";
+  baseline_request_count?: number | null;
+  candidate_request_count?: number | null;
+  baseline_summary?: ReplayCandidateSummary | null;
+  candidate_summary?: ReplayCandidateSummary | null;
+  metric_deltas: MetricDelta[];
+  category_comparisons: CategoryComparison[];
+  last_gate_status?: GateOutcomeStatus | null;
+  last_simulated_at?: string | null;
+  note: string;
+}
+
+export interface LifecycleAuditEvent {
+  event_id: string;
+  policy_id: string;
+  version: number;
+  previous_state: string;
+  new_state: string;
+  actor: string;
+  reason: string;
+  evaluation_id?: string | null;
+  rollout_id?: string | null;
+  created_at: string;
 }

@@ -10,7 +10,17 @@ from neuroroute.core.config import PolicyConfig
 from neuroroute.core.schemas import PublicMode
 from neuroroute.workloads.schemas import ReplayCandidateSummary, ReplayItemOutcome
 
-PolicyLifecycle = Literal["active_baseline", "draft", "evaluated", "archived"]
+PolicyLifecycle = Literal[
+    "active_baseline",
+    "draft",
+    "evaluated",
+    "approved_for_shadow",
+    "shadow_configured",
+    "canary_configured",
+    "paused",
+    "rolled_back",
+    "archived",
+]
 GateOutcomeStatus = Literal["PASS", "FAIL", "INSUFFICIENT_DATA", "BLOCKED"]
 RecommendationAction = Literal[
     "RECOMMEND_CONTROLLED_ROLLOUT",

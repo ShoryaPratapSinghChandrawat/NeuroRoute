@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from neuroroute.api.routes_demo import run_forced_escalation_demo
 from neuroroute.api.routes_policies import build_policies_router
+from neuroroute.api.routes_rollouts import build_rollouts_router
 from neuroroute.api.routes_workloads import build_workloads_router
 from neuroroute.api.sse import stream_from_queue
 from neuroroute.api.validation import validate_query_request
@@ -83,6 +84,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     app.state.store = store
     app.include_router(build_workloads_router(cfg, registry, retriever, store))
     app.include_router(build_policies_router(cfg, registry, retriever, store))
+    app.include_router(build_rollouts_router(cfg, registry, retriever, store))
 
     app.add_middleware(
         CORSMiddleware,

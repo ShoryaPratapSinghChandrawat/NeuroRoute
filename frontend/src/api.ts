@@ -3,6 +3,7 @@ import type {
   CompareResponse,
   EvalResultsResponse,
   HealthResponse,
+  LifecycleAuditEvent,
   PolicyDetail,
   PolicyEvaluationDetail,
   PolicyEvaluationSummary,
@@ -13,6 +14,12 @@ import type {
   QueryResponse,
   ReplayRunDetail,
   ReplayRunSummary,
+  RolloutEvent,
+  RolloutMetricsSnapshot,
+  RolloutMode,
+  RolloutRecord,
+  RolloutSimulationResult,
+  RolloutStagePct,
   RouteMode,
   RunSummary,
   StreamEvent,
@@ -275,4 +282,101 @@ export async function fetchPolicyEvaluationDetail(
 ): Promise<PolicyEvaluationDetail> {
   const res = await fetch(`/api/policy-evaluations/${encodeURIComponent(evaluationId)}`);
   return parseJsonOrThrow<PolicyEvaluationDetail>(res);
+}
+
+// ---- Sprint 3: Rollout Control Center API ----
+
+export async function fetchRollouts(limit = 50): Promise<{ rollouts: RolloutRecord[] }> {
+  const res = await fetch(`/api/rollouts?limit=${limit}`);
+  return parseJsonOrThrow<{ rollouts: RolloutRecord[] }>(res);
+}
+
+export async function createRollout(payload: {
+  policy_id: string;
+  policy_version: number;
+  fallback_policy_id: string;
+  fallback_policy_version: number;
+  source_evaluation_id: string;
+  collection_id: string;
+  routing_strategy: RouteMode;
+  rollout_mode: RolloutMode;
+  rollout_pct: RolloutStagePct;
+  cohort_seed?: string;
+}): Promise<RolloutRecord> {
+  const res = await fetch("/api/rollouts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<RolloutRecord>(res);
+}
+
+export async function simulateRollout(rolloutId: string): Promise<RolloutSimulationResult> {
+  const res = await fetch(`/api/rollouts/${encodeURIComponent(rolloutId)}/simulate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+  });
+  return parseJsonOrThrow<RolloutSimulationResult>(res);
+}
+
+export async function advanceRollout(
+  rolloutId: string,
+  targetPct: RolloutStagePct,
+  reason = "Advancing simulated rollout stage",
+): Promise<RolloutRecord> {
+  const res = await fetch(`/api/rollouts/${encodeURIComponent(rolloutId)}/advance`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ target_pct: targetPct, reason }),
+  });
+  return parseJsonOrThrow<RolloutRecord>(res);
+}
+
+export async function pauseRollout(rolloutId: string, reason: string): Promise<RolloutRecord> {
+  const res = await fetch(`/api/rollouts/${encodeURIComponent(rolloutId)}/pause`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ reason }),
+  });
+  return parseJsonOrThrow<RolloutRecord>(res);
+}
+
+export async function resumeRollout(rolloutId: string, reason: string): Promise<RolloutRecord> {
+  const res = await fetch(`/api/rollouts/${encodeURIComponent(rolloutId)}/resume`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ reason }),
+  });
+  return parseJsonOrThrow<RolloutRecord>(res);
+}
+
+export async function rollbackRollout(
+  rolloutId: string,
+  reason: string,
+): Promise<RolloutRecord> {
+  const res = await fetch(`/api/rollouts/${encodeURIComponent(rolloutId)}/rollback`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ reason }),
+  });
+  return parseJsonOrThrow<RolloutRecord>(res);
+}
+
+export async function fetchRolloutMetrics(rolloutId: string): Promise<RolloutMetricsSnapshot> {
+  const res = await fetch(`/api/rollouts/${encodeURIComponent(rolloutId)}/metrics`);
+  return parseJsonOrThrow<RolloutMetricsSnapshot>(res);
+}
+
+export async function fetchRolloutEvents(
+  rolloutId: string,
+): Promise<{ rollout_id: string; events: RolloutEvent[] }> {
+  const res = await fetch(`/api/rollouts/${encodeURIComponent(rolloutId)}/events`);
+  return parseJsonOrThrow<{ rollout_id: string; events: RolloutEvent[] }>(res);
+}
+
+export async function fetchPolicyAuditEvents(
+  policyId: string,
+): Promise<{ policy_id: string; audit_events: LifecycleAuditEvent[] }> {
+  const res = await fetch(`/api/policies/${encodeURIComponent(policyId)}/audit-events`);
+  return parseJsonOrThrow<{ policy_id: string; audit_events: LifecycleAuditEvent[] }>(res);
 }
