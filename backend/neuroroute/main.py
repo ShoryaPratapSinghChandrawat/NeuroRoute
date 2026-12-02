@@ -24,7 +24,7 @@ from neuroroute.core.schemas import (
     QueryRequest,
     QueryResponse,
 )
-from neuroroute.providers.registry import ProviderRegistry
+from neuroroute.providers.registry import ProviderRegistry, runtime_spend_ledger_path
 from neuroroute.router.policy import run_adaptive
 from neuroroute.storage.db import RunStore
 
@@ -66,7 +66,7 @@ def _check_admin_access(request: Request, x_admin_token: str | None, config: App
 def create_app(config: AppConfig | None = None) -> FastAPI:
     """Create and wire the FastAPI application."""
     cfg = config or load_config()
-    registry = ProviderRegistry(cfg)
+    registry = ProviderRegistry(cfg, spend_ledger_path=runtime_spend_ledger_path(cfg))
     retriever = HybridRetriever(
         kb_dir=cfg.project_root / "backend" / "data" / "kb_docs",
         index_dir=cfg.project_root / "backend" / "data" / "index",

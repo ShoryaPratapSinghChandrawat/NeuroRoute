@@ -393,6 +393,147 @@ def manifest_path_for(project_root: Path, provider_mode: ProviderMode) -> Path:
     return project_root / "results" / fname
 
 
+def assess_live_readiness(
+    config: AppConfig,
+    *,
+    spend_ledger_path: Path | None = None,
+) -> dict[str, Any]:
+    """Read-only inspection of NEUROROUTE_ATTEST_KEY, billing & capability attestations,
+    and family independence (no network calls, no lock mutation)."""
+    from neuroroute.providers.base import KNOWN_PAID_MODEL_IDS, _tier_has_paid_usd_rates
+    from neuroroute.providers.registry import ProviderRegistry, runtime_spend_ledger_path
+
+    ledger_p = (
+        spend_ledger_path
+        if spend_ledger_path is not None
+        else runtime_spend_ledger_path(config)
+    )
+    reg = ProviderRegistry(config, spend_ledger_path=ledger_p)
+    guard = reg.spend_guard
+    now = datetime.now(UTC)
+
+    tier_readiness: dict[str, dict[str, Any]] = {}
+    op_valid_tiers: list[str] = []
+    cap_valid_tiers: list[str] = []
+    blockers: list[str] = []
+
+    if guard._local_operator_key_error:
+        blockers.append(guard._local_operator_key_error)
+
+    for t_name, t_cfg in config.models.tiers.items():
+        if t_name == "ASR" and not config.policy.features.asr:
+            continue
+        if t_name == "VIS" and not config.policy.features.vision:
+            continue
+        has_key = reg._provider_has_key(t_cfg.provider)
+        b_ver = guard.get_billing_verification(
+            t_cfg.provider, t_cfg.model_id, tier=t_name, now=now
+        )
+        c_ver = guard.get_generation_capability(t_cfg.provider, t_cfg.model_id, now=now)
+
+        is_paid = (
+            t_cfg.billing == "paid"
+            or _tier_has_paid_usd_rates(t_cfg)
+            or t_cfg.model_id.strip().lower() in KNOWN_PAID_MODEL_IDS
+        )
+        op_free = bool(b_ver.get("operator_attested_free") and b_ver.get("verified"))
+        op_valid = bool(b_ver.get("operator_attestation_valid"))
+        billing_ok = bool(
+            (not is_paid) and b_ver.get("verified") and b_ver.get("verified_billing") == "free"
+        )
+        cap_ok = bool(c_ver.get("verified"))
+        if op_valid and op_free:
+            op_valid_tiers.append(t_name)
+        if cap_ok:
+            cap_valid_tiers.append(t_name)
+
+        if not has_key:
+            blockers.append(f"Tier {t_name} ({t_cfg.provider}): missing API key.")
+        if is_paid:
+            blockers.append(
+                f"Tier {t_name} ({t_cfg.provider}/{t_cfg.model_id}): paid_dispatch_not_supported."
+            )
+        elif not billing_ok:
+            blockers.append(
+                f"Tier {t_name} ({t_cfg.provider}/{t_cfg.model_id}): unverified billing "
+                f"({b_ver.get('reason')})."
+            )
+        if not cap_ok:
+            blockers.append(
+                f"Tier {t_name} ({t_cfg.provider}/{t_cfg.model_id}): generation capability "
+                f"{c_ver.get('status')} ({c_ver.get('reason')})."
+            )
+
+        tier_readiness[t_name] = {
+            "provider": t_cfg.provider,
+            "model_id": t_cfg.model_id,
+            "configured_billing": t_cfg.billing,
+            "key_configured": has_key,
+            "billing_verified": billing_ok,
+            "billing_classification": (
+                "paid_disabled"
+                if is_paid
+                else str(b_ver.get("billing_classification") or "unverified")
+            ),
+            "operator_attested_free": op_free,
+            "operator_attestation_valid": op_valid,
+            "billing_reason": b_ver.get("reason"),
+            "generation_capability_verified": cap_ok,
+            "generation_capability_status": c_ver.get("status"),
+            "generation_capability_reason": c_ver.get("reason"),
+        }
+
+    m_cfg = config.models.tiers.get("M")
+    l_cfg = config.models.tiers.get("L")
+    v_cfg = config.models.tiers.get("V")
+    if m_cfg is not None and l_cfg is not None and m_cfg.model_id == l_cfg.model_id:
+        blockers.append(
+            f"Model tier collision: M and L both resolve to '{l_cfg.model_id}'."
+        )
+
+    gen_fams: set[str] = set()
+    ver_fams: set[str] = set()
+    if l_cfg is not None:
+        gen_fams.add(reg._resolve_underlying_family(l_cfg))
+        for fb in l_cfg.fallback_chain:
+            if fb in config.models.tiers:
+                gen_fams.add(reg._resolve_underlying_family(config.models.tiers[fb]))
+    if v_cfg is not None:
+        ver_fams.add(reg._resolve_underlying_family(v_cfg))
+        for fb in v_cfg.fallback_chain:
+            if fb in config.models.tiers:
+                ver_fams.add(reg._resolve_underlying_family(config.models.tiers[fb]))
+    families_indep = bool(gen_fams and ver_fams and gen_fams.isdisjoint(ver_fams))
+    if not families_indep:
+        blockers.append(
+            f"Generator/verifier underlying family collision: {sorted(gen_fams & ver_fams)}."
+        )
+
+    l_info = tier_readiness.get("L", {})
+    v_info = tier_readiness.get("V", {})
+    verifier_pair_attested = bool(
+        l_info.get("key_configured")
+        and v_info.get("key_configured")
+        and l_info.get("billing_verified")
+        and v_info.get("billing_verified")
+        and l_info.get("generation_capability_verified")
+        and v_info.get("generation_capability_verified")
+        and families_indep
+    )
+
+    return {
+        "operator_attestation_key_status": guard._local_operator_key_status,
+        "operator_attestation_key_error": guard._local_operator_key_error,
+        "ledger_path": str(guard.ledger_path),
+        "operator_attestation_valid_tiers": op_valid_tiers,
+        "generation_capability_verified_tiers": cap_valid_tiers,
+        "generator_verifier_families_independent": families_indep,
+        "verifier_pair_attested": verifier_pair_attested,
+        "tiers": tier_readiness,
+        "blockers": blockers,
+    }
+
+
 def run_preflight(
     config: AppConfig,
     *,
@@ -401,10 +542,12 @@ def run_preflight(
     require_complete: bool = False,
     resume_run_id: str | None = None,
     check_clean_tree: bool = True,
+    require_live_readiness: bool = False,
 ) -> dict[str, Any]:
     """Run 12Z preflight checks. NEVER creates a lock on failure."""
     errors: list[str] = []
     warnings: list[str] = []
+    live_readiness = assess_live_readiness(config)
 
     m_path = manifest_path_for(config.project_root, provider_mode)
     if not m_path.exists():
@@ -528,6 +671,12 @@ def run_preflight(
         else:
             warnings.append(msg)
 
+    if provider_mode == "live" and live_readiness["blockers"]:
+        if require_live_readiness:
+            errors.extend(live_readiness["blockers"])
+        else:
+            warnings.extend(live_readiness["blockers"])
+
     valid_ok = valid_manifest is not None and not errors
     return {
         "ok": len(errors) == 0,
@@ -540,6 +689,7 @@ def run_preflight(
         "dataset_version": valid_manifest.dataset_version if valid_ok else None,
         "test_group_hash": valid_manifest.test_group_hash if valid_ok else None,
         "items_snapshot_hash": recomputed_items_hash if valid_ok else None,
+        "live_readiness": live_readiness,
     }
 
 

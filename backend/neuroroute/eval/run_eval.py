@@ -568,7 +568,14 @@ async def run_full_validation_eval(
     selected_modes = modes or list(CORE_MODES)
 
     if dry_run:
-        return estimate_eval_calls(val_items, selected_modes)
+        from neuroroute.eval.preflight import assess_live_readiness
+
+        est = estimate_eval_calls(val_items, selected_modes)
+        est["provider_mode"] = provider_mode
+        est["split"] = "val"
+        est["dry_run"] = True
+        est["live_readiness"] = assess_live_readiness(config)
+        return est
 
     if max_live_calls is not None and registry.ledger.max_calls is None:
         registry.ledger = ProviderCallLedger(max_calls=max_live_calls)

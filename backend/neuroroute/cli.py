@@ -18,7 +18,7 @@ from neuroroute.baselines.static_rules import run_static_rules
 from neuroroute.components.retriever import HybridRetriever
 from neuroroute.core.config import load_config
 from neuroroute.core.schemas import QueryRequest
-from neuroroute.providers.registry import ProviderRegistry
+from neuroroute.providers.registry import ProviderRegistry, runtime_spend_ledger_path
 from neuroroute.router.policy import run_adaptive
 from neuroroute.storage.db import RunStore
 
@@ -59,7 +59,7 @@ def _cmd_kb_index(_args: argparse.Namespace) -> int:
 
 def _cmd_health(args: argparse.Namespace) -> int:
     cfg = load_config()
-    registry = ProviderRegistry(cfg)
+    registry = ProviderRegistry(cfg, spend_ledger_path=runtime_spend_ledger_path(cfg))
     info = asyncio.run(registry.health_models(query_live=args.models))
     vs = info.get("verifier_status", {})
     print(f"Provider mode : {info['provider_mode']} (mock_active={info['mock_active']})")
@@ -73,7 +73,10 @@ def _cmd_health(args: argparse.Namespace) -> int:
         f"probe_ok={vs.get('operational_probe_success')}, "
         f"expired={vs.get('operational_probe_expired')}, "
         f"access={vs.get('model_accessibility_status')}, "
-        f"billing_verified={vs.get('billing_eligibility_independently_verified')}, "
+        f"op_key={vs.get('operator_attestation_key_status')}, "
+        f"op_free={vs.get('operator_attested_free')}, "
+        f"billing_verified={vs.get('billing_verified')}, "
+        f"prov_billing_verified={vs.get('provider_billing_independently_verified')}, "
         f"billing_ok={vs.get('billing_policy_eligible')})"
     )
     print("Providers:")
@@ -83,15 +86,18 @@ def _cmd_health(args: argparse.Namespace) -> int:
         print("\nConfigured Models:")
         print(
             f"{'Tier':<5} {'Provider':<8} {'Model ID':<26} {'Family':<10} "
-            f"{'Billing':<9} {'Key':<5} {'Blocked':<7} {'Account':<20} {'Capabilities'}"
+            f"{'Billing':<9} {'Class':<22} {'Key':<5} {'Blocked':<7} {'Account':<20} "
+            f"{'Capabilities'}"
         )
-        print("-" * 109)
+        print("-" * 131)
         for m in info["models"]:
             caps = ",".join(m["capabilities"])
             acct = m.get("account_status", "UNCHECKED")
+            b_cls = m.get("billing_classification", "unverified")
             print(
                 f"{m['tier']:<5} {m['provider']:<8} {m['model_id']:<26} "
-                f"{m['family']:<10} {m['billing']:<9} {str(m['key_configured']):<5} "
+                f"{m['family']:<10} {m['billing']:<9} {b_cls:<22} "
+                f"{str(m['key_configured']):<5} "
                 f"{str(m['blocked_by_billing_policy']):<7} {acct:<20} {caps}"
             )
         if info.get("account_models"):
@@ -108,7 +114,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
 
 def _cmd_ask(args: argparse.Namespace) -> int:
     cfg = load_config()
-    registry = ProviderRegistry(cfg)
+    registry = ProviderRegistry(cfg, spend_ledger_path=runtime_spend_ledger_path(cfg))
     retriever = HybridRetriever(
         kb_dir=cfg.project_root / "backend" / "data" / "kb_docs",
         index_dir=cfg.project_root / "backend" / "data" / "index",
@@ -171,7 +177,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     from neuroroute.eval.run_eval import run_full_validation_eval
 
     cfg = load_config()
-    reg = ProviderRegistry(cfg)
+    reg = ProviderRegistry(cfg, spend_ledger_path=runtime_spend_ledger_path(cfg))
     ret = HybridRetriever(
         cfg.project_root / "backend" / "data" / "kb_docs",
         cfg.project_root / "backend" / "data" / "index",
@@ -326,7 +332,7 @@ def _cmd_smoke(args: argparse.Namespace) -> int:
     from neuroroute.eval.smoke import run_smoke_test
 
     cfg = load_config()
-    reg = ProviderRegistry(cfg)
+    reg = ProviderRegistry(cfg, spend_ledger_path=runtime_spend_ledger_path(cfg))
     ret = HybridRetriever(
         cfg.project_root / "backend" / "data" / "kb_docs",
         cfg.project_root / "backend" / "data" / "index",
@@ -344,7 +350,60 @@ def _cmd_smoke(args: argparse.Namespace) -> int:
         )
     )
     print(json.dumps(res, indent=2))
-    return 1 if res.get("status") == "FAILED_MODEL_AVAILABILITY" else 0
+    return (
+        1
+        if res.get("status") in ("FAILED_MODEL_AVAILABILITY", "FAILED_ATTESTATION_KEY")
+        else 0
+    )
+
+
+def _cmd_attest(args: argparse.Namespace) -> int:
+    from neuroroute.providers.base import attest_free_billing_for_tier
+
+    if args.attest_target != "billing":
+        print(f"ERROR: Unsupported attest subcommand {args.attest_target!r}.", file=sys.stderr)
+        return 2
+    if not args.free:
+        print(
+            "ERROR: Only `--free` operator attestations are supported in this release "
+            "(paid_dispatch_not_supported).",
+            file=sys.stderr,
+        )
+        return 2
+
+    cfg = load_config()
+    reg = ProviderRegistry(cfg, spend_ledger_path=runtime_spend_ledger_path(cfg))
+    try:
+        att = attest_free_billing_for_tier(
+            cfg,
+            reg.spend_guard,
+            tier=args.tier,
+            rpm=args.rpm,
+            rpd=args.rpd,
+            tpm=args.tpm,
+            source_note=args.source,
+            ttl_s=args.ttl_s,
+            provider_override=args.provider,
+            model_override=args.model_id,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Tier           : {att.tier}")
+    print(f"Provider       : {att.provider}")
+    print(f"Model ID       : {att.model_id}")
+    print(f"Classification : {att.billing_classification} (not provider-certified)")
+    print(
+        f"Quotas         : rpm={att.free_rpm_limit}, "
+        f"rpd={att.free_rpd_limit}, tpm={att.free_tpm_limit}"
+    )
+    print(f"Source Note    : {att.source_note}")
+    print(f"Expiry         : {att.expires_at.isoformat()}")
+    print(f"Key ID         : {att.key_id}")
+    print(f"Attestation ID : {att.attestation_id}")
+    print(f"Ledger DB      : {reg.spend_guard.ledger_path}")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -416,6 +475,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_smoke.add_argument("--dry-run", action="store_true", default=False)
     p_smoke.add_argument("--max-live-calls", type=int, default=None)
 
+    p_attest = sub.add_parser("attest", help="Record signed local operator attestations")
+    attest_sub = p_attest.add_subparsers(dest="attest_target", required=True)
+    p_att_bill = attest_sub.add_parser(
+        "billing", help="Record an operator_attested_free billing attestation for a tier"
+    )
+    p_att_bill.add_argument(
+        "--tier", required=True, choices=["S", "M", "L", "V", "VIS"], help="Target model tier"
+    )
+    p_att_bill.add_argument(
+        "--free", action="store_true", default=False, help="Certify free-tier status only"
+    )
+    p_att_bill.add_argument("--rpm", type=int, required=True, help="Requests per minute quota")
+    p_att_bill.add_argument("--rpd", type=int, required=True, help="Requests per day quota")
+    p_att_bill.add_argument("--tpm", type=int, required=True, help="Tokens per minute quota")
+    p_att_bill.add_argument(
+        "--source", type=str, required=True, help="Where operator verified free billing"
+    )
+    p_att_bill.add_argument("--ttl-s", type=int, default=None, help="Attestation TTL in seconds")
+    p_att_bill.add_argument("--provider", type=str, default=None, help="Expected provider check")
+    p_att_bill.add_argument("--model-id", type=str, default=None, help="Expected model ID check")
+
     return parser
 
 
@@ -436,6 +516,7 @@ def main(argv: list[str] | None = None) -> int:
         "freeze": _cmd_freeze,
         "preflight": _cmd_preflight,
         "smoke": _cmd_smoke,
+        "attest": _cmd_attest,
     }
     return dispatch[args.command](args)
 

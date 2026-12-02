@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
@@ -32,9 +33,16 @@ from neuroroute.core.schemas import (
 )
 
 if TYPE_CHECKING:
-    from neuroroute.core.config import ModelTierConfig
+    from neuroroute.core.config import AppConfig, ModelTierConfig
 
 SUPPORTED_UPPER_BOUND_PROVIDERS = frozenset({"openrouter", "groq", "gemini"})
+SUPPORTED_OPERATOR_TIERS = frozenset({"S", "M", "L", "V", "VIS"})
+LOCAL_OPERATOR_KEY_ID = "local-operator-v1"
+LOCAL_OPERATOR_ATTEST_ENV = "NEUROROUTE_ATTEST_KEY"
+MIN_OPERATOR_ATTEST_KEY_BYTES = 32
+MAX_OPERATOR_BILLING_AGE_S = 86400
+MAX_OPERATOR_BILLING_EXPIRY_HORIZON_S = 86400
+DEFAULT_OPERATOR_BILLING_TTL_S = 3600
 TRUSTED_BILLING_SOURCES = frozenset(
     {
         "openrouter_models_api",
@@ -64,13 +72,29 @@ TRUSTED_CAPABILITY_SOURCES = frozenset(
         "provider_invoke_receipt",
     }
 )
+KNOWN_PAID_MODEL_IDS = frozenset(
+    {
+        "openai/gpt-4o",
+        "openai/gpt-4o-mini",
+        "openai/gpt-4-turbo",
+        "openai/gpt-4",
+        "openai/gpt-oss-120b",
+        "anthropic/claude-3.5-sonnet",
+        "anthropic/claude-3.7-sonnet",
+        "anthropic/claude-3-opus",
+        "google/gemini-pro-1.5",
+    }
+)
 MAX_PRICING_AGE_S = 86400
 MAX_PRICING_EXPIRY_HORIZON_S = 86400
 MAX_CAPABILITY_AGE_S = 3600
 MAX_CAPABILITY_EXPIRY_HORIZON_S = 3600
 _PRICING_SIGN_DOMAIN = "neuroroute:pricing:v1:"
 _CAPABILITY_SIGN_DOMAIN = "neuroroute:capability:v1:"
+_BILLING_SIGN_DOMAIN = "neuroroute:billing:v1:"
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+_B64_PADDED_RE = re.compile(r"^[A-Za-z0-9+/=_-]+={1,2}$")
 _OPENAI_ALLOWED_ROLES = frozenset({"system", "user", "assistant", "tool", "developer"})
 _OPENAI_ALLOWED_MSG_KEYS = frozenset({"role", "content", "name", "tool_call_id", "tool_calls"})
 _GEMINI_ALLOWED_ROLES = frozenset({"system", "user", "assistant"})
@@ -133,6 +157,28 @@ class BillingVerificationEvidence(BaseModel):
     free_rpm_limit: int | None = None
     free_rpd_limit: int | None = None
     free_tpm_limit: int | None = None
+
+
+class SignedBillingAttestation(BaseModel):
+    """Cryptographically signed local operator FREE billing attestation (non-paid only)."""
+
+    schema_version: Literal["1.0"] = "1.0"
+    attestation_id: str
+    key_id: str
+    tier: str
+    provider: str
+    model_id: str
+    billing_classification: Literal["operator_attested_free"] = "operator_attested_free"
+    verified_billing: Literal["free"] = "free"
+    origin: str = "local_operator_attestation"
+    source_note: str
+    free_rpm_limit: int
+    free_rpd_limit: int
+    free_tpm_limit: int
+    verified_at: datetime
+    expires_at: datetime
+    signature_alg: Literal["hmac-sha256"] = "hmac-sha256"
+    signature_hex: str
 
 
 class GenerationCapabilityEvidence(BaseModel):
@@ -302,6 +348,69 @@ def _verify_signature(
     expected = _sign_payload(domain, payload, secret)
     if not hmac.compare_digest(expected, sig_norm):
         raise ValueError("Attestation signature verification failed (invalid or tampered).")
+
+
+def load_local_operator_key(*, required: bool = False) -> tuple[bytes | None, str | None]:
+    """Load and validate NEUROROUTE_ATTEST_KEY (>= 32 bytes random key material).
+
+    Never includes the secret value in returned diagnostics or raised exceptions.
+    """
+    raw = os.getenv(LOCAL_OPERATOR_ATTEST_ENV)
+    if raw is None or not raw.strip():
+        msg = (
+            f"{LOCAL_OPERATOR_ATTEST_ENV} is not set in the process environment; "
+            "local operator attestations remain unverified."
+        )
+        if required:
+            raise ValueError(msg)
+        return None, msg
+
+    if raw != raw.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        msg = (
+            f"{LOCAL_OPERATOR_ATTEST_ENV} is malformed (contains leading/trailing whitespace "
+            "or control characters)."
+        )
+        if required:
+            raise ValueError(msg)
+        return None, msg
+
+    key_bytes: bytes
+    if _HEX_RE.match(raw):
+        if len(raw) % 2 != 0:
+            msg = f"{LOCAL_OPERATOR_ATTEST_ENV} hex value must have an even number of hex digits."
+            if required:
+                raise ValueError(msg)
+            return None, msg
+        key_bytes = bytes.fromhex(raw)
+    elif _B64_PADDED_RE.match(raw):
+        try:
+            padded = raw + ("=" * ((-len(raw)) % 4))
+            decoder = base64.urlsafe_b64decode if ("-" in raw or "_" in raw) else base64.b64decode
+            key_bytes = decoder(padded.encode("ascii"))
+        except Exception:
+            key_bytes = raw.encode("utf-8")
+    else:
+        key_bytes = raw.encode("utf-8")
+
+    if len(key_bytes) < MIN_OPERATOR_ATTEST_KEY_BYTES:
+        msg = (
+            f"{LOCAL_OPERATOR_ATTEST_ENV} is invalid: requires at least "
+            f"{MIN_OPERATOR_ATTEST_KEY_BYTES} bytes of key material."
+        )
+        if required:
+            raise ValueError(msg)
+        return None, msg
+
+    if len(set(key_bytes)) < 4:
+        msg = (
+            f"{LOCAL_OPERATOR_ATTEST_ENV} is invalid: key material lacks randomness "
+            "(trivial repeated byte pattern)."
+        )
+        if required:
+            raise ValueError(msg)
+        return None, msg
+
+    return key_bytes, None
 
 
 def normalize_trust_roots(
@@ -845,6 +954,163 @@ def verify_capability_attestation(
         raise ValueError("Capability attestation has expired.")
 
 
+def _billing_signing_payload(data: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "schema_version": data["schema_version"],
+        "attestation_id": data["attestation_id"],
+        "key_id": data["key_id"],
+        "tier": data["tier"],
+        "provider": data["provider"],
+        "model_id": data["model_id"],
+        "billing_classification": data["billing_classification"],
+        "verified_billing": data["verified_billing"],
+        "origin": data["origin"],
+        "source_note": data["source_note"],
+        "free_rpm_limit": int(data["free_rpm_limit"]),
+        "free_rpd_limit": int(data["free_rpd_limit"]),
+        "free_tpm_limit": int(data["free_tpm_limit"]),
+        "verified_at": data["verified_at"],
+        "expires_at": data["expires_at"],
+        "signature_alg": data["signature_alg"],
+    }
+
+
+def issue_signed_billing_attestation(
+    *,
+    attestation_id: str,
+    key_id: str = LOCAL_OPERATOR_KEY_ID,
+    secret_key: bytes | str,
+    tier: str,
+    provider: str,
+    model_id: str,
+    source_note: str,
+    free_rpm_limit: int,
+    free_rpd_limit: int,
+    free_tpm_limit: int,
+    verified_at: datetime,
+    expires_at: datetime,
+    origin: str = "local_operator_attestation",
+) -> SignedBillingAttestation:
+    """Issue a domain-separated HMAC-SHA256 operator_attested_free billing attestation."""
+    tier_u = tier.strip().upper()
+    if tier_u not in SUPPORTED_OPERATOR_TIERS:
+        raise ValueError(
+            f"Unsupported attestation tier {tier!r}; supported: {sorted(SUPPORTED_OPERATOR_TIERS)}."
+        )
+    if not provider.strip() or not model_id.strip():
+        raise ValueError("Billing attestation requires non-empty provider and model_id.")
+    if not source_note.strip():
+        raise ValueError("Billing attestation requires a non-empty --source note.")
+    if int(free_rpm_limit) <= 0 or int(free_rpd_limit) <= 0 or int(free_tpm_limit) <= 0:
+        raise ValueError("Billing quotas (--rpm, --rpd, --tpm) must all be positive integers.")
+    v_at = _normalize_dt(verified_at)
+    exp = _normalize_dt(expires_at)
+    base_data: dict[str, Any] = {
+        "schema_version": "1.0",
+        "attestation_id": attestation_id,
+        "key_id": key_id,
+        "tier": tier_u,
+        "provider": provider.strip(),
+        "model_id": model_id.strip(),
+        "billing_classification": "operator_attested_free",
+        "verified_billing": "free",
+        "origin": origin,
+        "source_note": source_note.strip(),
+        "free_rpm_limit": int(free_rpm_limit),
+        "free_rpd_limit": int(free_rpd_limit),
+        "free_tpm_limit": int(free_tpm_limit),
+        "verified_at": v_at.isoformat(),
+        "expires_at": exp.isoformat(),
+        "signature_alg": "hmac-sha256",
+    }
+    sec = secret_key if isinstance(secret_key, bytes) else secret_key.encode("utf-8")
+    sig = _sign_payload(_BILLING_SIGN_DOMAIN, _billing_signing_payload(base_data), sec)
+    return SignedBillingAttestation.model_validate({**base_data, "signature_hex": sig})
+
+
+def verify_billing_attestation(
+    attestation: SignedBillingAttestation,
+    *,
+    trust_roots: dict[str, bytes],
+    expected_tier: str | None = None,
+    now: datetime | None = None,
+    max_age_s: int = MAX_OPERATOR_BILLING_AGE_S,
+    max_expiry_horizon_s: int = MAX_OPERATOR_BILLING_EXPIRY_HORIZON_S,
+) -> None:
+    """Verify local operator FREE billing attestation signature, binding, and freshness."""
+    if not isinstance(attestation, SignedBillingAttestation):
+        raise ValueError("Operator billing verification requires SignedBillingAttestation.")
+    if attestation.schema_version != "1.0" or attestation.signature_alg != "hmac-sha256":
+        raise ValueError("Unsupported billing attestation version or algorithm.")
+    if (
+        attestation.billing_classification != "operator_attested_free"
+        or attestation.verified_billing != "free"
+    ):
+        raise ValueError("Operator billing attestation only permits operator_attested_free.")
+    if attestation.tier not in SUPPORTED_OPERATOR_TIERS:
+        raise ValueError(f"Unsupported tier in billing attestation: {attestation.tier!r}.")
+    if expected_tier is not None and attestation.tier != expected_tier.strip().upper():
+        raise ValueError(
+            f"Billing attestation tier mismatch: expected {expected_tier!r}, "
+            f"got {attestation.tier!r}."
+        )
+    if not attestation.attestation_id.strip() or not attestation.origin.strip():
+        raise ValueError("Billing attestation missing attestation_id or origin.")
+    if not attestation.provider.strip() or not attestation.model_id.strip():
+        raise ValueError("Billing attestation missing provider or model_id.")
+    if not attestation.source_note.strip():
+        raise ValueError("Billing attestation missing source_note.")
+    if (
+        int(attestation.free_rpm_limit) <= 0
+        or int(attestation.free_rpd_limit) <= 0
+        or int(attestation.free_tpm_limit) <= 0
+    ):
+        raise ValueError("Billing attestation quotas must all be positive integers.")
+
+    v_at = _normalize_dt(attestation.verified_at)
+    exp = _normalize_dt(attestation.expires_at)
+    cur_now = _normalize_dt(now or datetime.now(UTC))
+
+    canonical_payload = _billing_signing_payload(
+        {
+            "schema_version": attestation.schema_version,
+            "attestation_id": attestation.attestation_id,
+            "key_id": attestation.key_id,
+            "tier": attestation.tier,
+            "provider": attestation.provider,
+            "model_id": attestation.model_id,
+            "billing_classification": attestation.billing_classification,
+            "verified_billing": attestation.verified_billing,
+            "origin": attestation.origin,
+            "source_note": attestation.source_note,
+            "free_rpm_limit": int(attestation.free_rpm_limit),
+            "free_rpd_limit": int(attestation.free_rpd_limit),
+            "free_tpm_limit": int(attestation.free_tpm_limit),
+            "verified_at": v_at.isoformat(),
+            "expires_at": exp.isoformat(),
+            "signature_alg": attestation.signature_alg,
+        }
+    )
+    _verify_signature(
+        _BILLING_SIGN_DOMAIN,
+        canonical_payload,
+        attestation.signature_hex,
+        attestation.key_id,
+        trust_roots,
+    )
+
+    if v_at > cur_now:
+        raise ValueError("Billing attestation verified_at timestamp cannot be in the future.")
+    if exp <= v_at:
+        raise ValueError("Billing attestation expires_at must be after verified_at.")
+    if (cur_now - v_at) > timedelta(seconds=max(1, int(max_age_s))):
+        raise ValueError("Billing attestation exceeds maximum approved age.")
+    if (exp - v_at) > timedelta(seconds=max(1, int(max_expiry_horizon_s))):
+        raise ValueError("Billing attestation expires_at exceeds maximum approved horizon.")
+    if exp <= cur_now:
+        raise ValueError("Billing attestation has expired.")
+
+
 def compute_max_request_cost_usd(
     tier_cfg: ModelTierConfig,
     req: GenerationRequest,
@@ -1040,10 +1306,14 @@ class PaidSpendGuard:
         shared_ledger_guaranteed: bool = True,
         pricing_trust_roots: dict[str, bytes | str] | None = None,
         capability_trust_roots: dict[str, bytes | str] | None = None,
+        billing_trust_roots: dict[str, bytes | str] | None = None,
         pricing_max_age_s: int = MAX_PRICING_AGE_S,
         pricing_max_expiry_horizon_s: int = MAX_PRICING_EXPIRY_HORIZON_S,
         capability_max_age_s: int = MAX_CAPABILITY_AGE_S,
         capability_max_expiry_horizon_s: int = MAX_CAPABILITY_EXPIRY_HORIZON_S,
+        billing_max_age_s: int = MAX_OPERATOR_BILLING_AGE_S,
+        billing_max_expiry_horizon_s: int = MAX_OPERATOR_BILLING_EXPIRY_HORIZON_S,
+        explicit_ledger_path: bool | None = None,
     ) -> None:
         self.allow_paid_providers = allow_paid_providers
         self.max_actual_cost_usd = max(0.0, float(max_actual_cost_usd))
@@ -1068,8 +1338,11 @@ class PaidSpendGuard:
         self.authoritative_ledger_path = Path(auth_raw).resolve() if auth_raw else None
 
         raw_path = str(spend_ledger_path).strip() if spend_ledger_path is not None else ""
-        self._explicit_ledger_path = bool(raw_path) and raw_path.lower() != ":memory:"
-        if not self._explicit_ledger_path:
+        has_path = bool(raw_path) and raw_path.lower() != ":memory:"
+        self._explicit_ledger_path = (
+            has_path if explicit_ledger_path is None else (bool(explicit_ledger_path) and has_path)
+        )
+        if not has_path:
             tmp_dir = Path(tempfile.mkdtemp(prefix="nr_spend_guard_"))
             self.ledger_path = tmp_dir / "spend_ledger.db"
         else:
@@ -1077,16 +1350,33 @@ class PaidSpendGuard:
             self.ledger_path = Path(spend_ledger_path)
             self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
         self.shared_ledger_guaranteed = shared_ledger_guaranteed
+        # Security boundary: pricing trust roots remain separate from NEUROROUTE_ATTEST_KEY
         self._pricing_trust_roots = normalize_trust_roots(
             pricing_trust_roots, env_var="NEUROROUTE_PRICING_TRUST_ROOT_PATH"
         )
         self._capability_trust_roots = normalize_trust_roots(
             capability_trust_roots, env_var="NEUROROUTE_CAPABILITY_TRUST_ROOT_PATH"
         )
+        self._billing_trust_roots = normalize_trust_roots(
+            billing_trust_roots, env_var="NEUROROUTE_BILLING_TRUST_ROOT_PATH"
+        )
+        op_key, op_err = load_local_operator_key(required=False)
+        self._local_operator_key_error = op_err
+        if op_key is not None:
+            self._local_operator_key_status = "configured"
+            self._capability_trust_roots.setdefault(LOCAL_OPERATOR_KEY_ID, op_key)
+            self._billing_trust_roots.setdefault(LOCAL_OPERATOR_KEY_ID, op_key)
+        else:
+            raw_env_key = os.getenv(LOCAL_OPERATOR_ATTEST_ENV)
+            self._local_operator_key_status = (
+                "invalid" if raw_env_key is not None and raw_env_key.strip() else "missing"
+            )
         self.pricing_max_age_s = max(1, int(pricing_max_age_s))
         self.pricing_max_expiry_horizon_s = max(1, int(pricing_max_expiry_horizon_s))
         self.capability_max_age_s = max(1, int(capability_max_age_s))
         self.capability_max_expiry_horizon_s = max(1, int(capability_max_expiry_horizon_s))
+        self.billing_max_age_s = max(1, int(billing_max_age_s))
+        self.billing_max_expiry_horizon_s = max(1, int(billing_max_expiry_horizon_s))
         self._lock = asyncio.Lock()
         self._init_db()
 
@@ -1201,6 +1491,7 @@ class PaidSpendGuard:
                         CREATE TABLE IF NOT EXISTS billing_verifications (
                             provider TEXT NOT NULL,
                             model_id TEXT NOT NULL,
+                            tier TEXT NOT NULL DEFAULT '',
                             verified_billing TEXT NOT NULL,
                             source TEXT NOT NULL,
                             verified_at TEXT NOT NULL,
@@ -1208,10 +1499,51 @@ class PaidSpendGuard:
                             free_rpm_limit INTEGER,
                             free_rpd_limit INTEGER,
                             free_tpm_limit INTEGER,
-                            PRIMARY KEY (provider, model_id)
+                            attestation_json TEXT NOT NULL DEFAULT '',
+                            PRIMARY KEY (provider, model_id, tier)
                         )
                         """
                     )
+                    bv_cols = {
+                        r["name"]
+                        for r in conn.execute("PRAGMA table_info(billing_verifications)").fetchall()
+                    }
+                    if "tier" not in bv_cols or "attestation_json" not in bv_cols:
+                        conn.execute(
+                            """
+                            CREATE TABLE billing_verifications_v5 (
+                                provider TEXT NOT NULL,
+                                model_id TEXT NOT NULL,
+                                tier TEXT NOT NULL DEFAULT '',
+                                verified_billing TEXT NOT NULL,
+                                source TEXT NOT NULL,
+                                verified_at TEXT NOT NULL,
+                                expires_at TEXT NOT NULL,
+                                free_rpm_limit INTEGER,
+                                free_rpd_limit INTEGER,
+                                free_tpm_limit INTEGER,
+                                attestation_json TEXT NOT NULL DEFAULT '',
+                                PRIMARY KEY (provider, model_id, tier)
+                            )
+                            """
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO billing_verifications_v5 (
+                                provider, model_id, tier, verified_billing, source,
+                                verified_at, expires_at, free_rpm_limit,
+                                free_rpd_limit, free_tpm_limit, attestation_json
+                            )
+                            SELECT provider, model_id, '', verified_billing, source,
+                                   verified_at, expires_at, free_rpm_limit,
+                                   free_rpd_limit, free_tpm_limit, ''
+                            FROM billing_verifications
+                            """
+                        )
+                        conn.execute("DROP TABLE billing_verifications")
+                        conn.execute(
+                            "ALTER TABLE billing_verifications_v5 RENAME TO billing_verifications"
+                        )
                     conn.execute(
                         """
                         CREATE TABLE IF NOT EXISTS pricing_verifications (
@@ -1403,6 +1735,11 @@ class PaidSpendGuard:
     def record_billing_verification(self, evidence: BillingVerificationEvidence) -> None:
         """Persist independently sourced billing verification evidence into shared ledger."""
         src = evidence.source.strip().lower()
+        if src.startswith("local_operator") or src.startswith("operator_"):
+            raise ValueError(
+                "Unsigned operator billing evidence is rejected; pass a cryptographically signed "
+                "SignedBillingAttestation via record_billing_attestation()."
+            )
         if src not in TRUSTED_BILLING_SOURCES:
             raise ValueError(f"Untrusted billing verification source: {evidence.source!r}.")
         if evidence.verified_billing not in ("free", "paid"):
@@ -1416,9 +1753,10 @@ class PaidSpendGuard:
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO billing_verifications (
-                        provider, model_id, verified_billing, source, verified_at, expires_at,
-                        free_rpm_limit, free_rpd_limit, free_tpm_limit
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        provider, model_id, tier, verified_billing, source,
+                        verified_at, expires_at, free_rpm_limit,
+                        free_rpd_limit, free_tpm_limit, attestation_json
+                    ) VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, '')
                     """,
                     (
                         evidence.provider,
@@ -1437,34 +1775,204 @@ class PaidSpendGuard:
                 conn.execute("ROLLBACK")
                 raise
 
+    def record_billing_attestation(
+        self,
+        attestation: SignedBillingAttestation,
+        *,
+        expected_tier: str | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        """Verify and persist a local operator FREE billing attestation."""
+        verify_billing_attestation(
+            attestation,
+            trust_roots=self._billing_trust_roots,
+            expected_tier=expected_tier,
+            now=now,
+            max_age_s=self.billing_max_age_s,
+            max_expiry_horizon_s=self.billing_max_expiry_horizon_s,
+        )
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO billing_verifications (
+                        provider, model_id, tier, verified_billing, source,
+                        verified_at, expires_at, free_rpm_limit,
+                        free_rpd_limit, free_tpm_limit, attestation_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        attestation.provider,
+                        attestation.model_id,
+                        attestation.tier,
+                        attestation.verified_billing,
+                        attestation.origin,
+                        _normalize_dt(attestation.verified_at).isoformat(),
+                        _normalize_dt(attestation.expires_at).isoformat(),
+                        int(attestation.free_rpm_limit),
+                        int(attestation.free_rpd_limit),
+                        int(attestation.free_tpm_limit),
+                        attestation.model_dump_json(),
+                    ),
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
     def get_billing_verification(
         self,
         provider: str,
         model_id: str,
         *,
+        tier: str | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        """Inspect independent billing verification and freshness for a live model."""
+        """Inspect and re-verify billing verification/attestation for a live model."""
         cur_now = _normalize_dt(now or datetime.now(UTC))
+        tier_u = tier.strip().upper() if tier and tier.strip() else None
         with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT provider, model_id, verified_billing, source, verified_at, expires_at,
-                       free_rpm_limit, free_rpd_limit, free_tpm_limit
-                FROM billing_verifications
-                WHERE provider = ? AND model_id = ?
-                """,
-                (provider, model_id),
-            ).fetchone()
+            if tier_u is not None:
+                row = conn.execute(
+                    """
+                    SELECT provider, model_id, tier, verified_billing, source,
+                           verified_at, expires_at, free_rpm_limit,
+                           free_rpd_limit, free_tpm_limit, attestation_json
+                    FROM billing_verifications
+                    WHERE provider = ? AND model_id = ? AND tier = ?
+                    """,
+                    (provider, model_id, tier_u),
+                ).fetchone()
+                if row is None:
+                    row = conn.execute(
+                        """
+                        SELECT provider, model_id, tier, verified_billing, source,
+                               verified_at, expires_at, free_rpm_limit,
+                               free_rpd_limit, free_tpm_limit, attestation_json
+                        FROM billing_verifications
+                        WHERE provider = ? AND model_id = ? AND tier = ''
+                        """,
+                        (provider, model_id),
+                    ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT provider, model_id, tier, verified_billing, source,
+                           verified_at, expires_at, free_rpm_limit,
+                           free_rpd_limit, free_tpm_limit, attestation_json
+                    FROM billing_verifications
+                    WHERE provider = ? AND model_id = ?
+                    ORDER BY CASE WHEN attestation_json != '' THEN 0 ELSE 1 END,
+                             verified_at DESC
+                    LIMIT 1
+                    """,
+                    (provider, model_id),
+                ).fetchone()
+
         if row is None:
-            return {"verified": False, "expired": False, "reason": "no_verification_evidence"}
-        if str(row["source"]).strip().lower() not in TRUSTED_BILLING_SOURCES:
-            return {"verified": False, "expired": False, "reason": "untrusted_source"}
+            return {
+                "verified": False,
+                "expired": False,
+                "operator_attested_free": False,
+                "operator_attestation_valid": False,
+                "provider_billing_independently_verified": False,
+                "billing_classification": "unverified",
+                "reason": "no_verification_evidence",
+            }
+
+        raw_att = str(row["attestation_json"] or "").strip()
+        src_str = str(row["source"] or "").strip().lower()
+        is_operator_record = bool(raw_att) or src_str.startswith(
+            ("local_operator", "operator_")
+        )
+        if is_operator_record:
+            if not raw_att:
+                return {
+                    "verified": False,
+                    "expired": False,
+                    "operator_attested_free": False,
+                    "operator_attestation_valid": False,
+                    "provider_billing_independently_verified": False,
+                    "billing_classification": "unverified",
+                    "reason": "unsigned_operator_billing_rejected",
+                }
+            try:
+                att = SignedBillingAttestation.model_validate_json(raw_att)
+                if att.provider != provider or att.model_id != model_id:
+                    raise ValueError("Billing attestation provider/model_id mismatch.")
+                if str(row["tier"] or "") != att.tier:
+                    raise ValueError("Billing attestation tier column mismatch.")
+                if (
+                    str(row["verified_billing"]) != att.verified_billing
+                    or int(row["free_rpm_limit"] or 0) != int(att.free_rpm_limit)
+                    or int(row["free_rpd_limit"] or 0) != int(att.free_rpd_limit)
+                    or int(row["free_tpm_limit"] or 0) != int(att.free_tpm_limit)
+                ):
+                    raise ValueError("Billing attestation SQLite column integrity mismatch.")
+                verify_billing_attestation(
+                    att,
+                    trust_roots=self._billing_trust_roots,
+                    expected_tier=tier_u or att.tier,
+                    now=cur_now,
+                    max_age_s=self.billing_max_age_s,
+                    max_expiry_horizon_s=self.billing_max_expiry_horizon_s,
+                )
+            except Exception as exc:
+                reason_str = str(exc)
+                expired_flag = "expired" in reason_str.lower()
+                return {
+                    "verified": False,
+                    "expired": expired_flag,
+                    "operator_attested_free": False,
+                    "operator_attestation_valid": False,
+                    "provider_billing_independently_verified": False,
+                    "billing_classification": "expired" if expired_flag else "unverified",
+                    "verified_at": row["verified_at"],
+                    "expires_at": row["expires_at"],
+                    "reason": reason_str,
+                }
+            return {
+                "verified": True,
+                "expired": False,
+                "verified_billing": "free",
+                "billing_classification": "operator_attested_free",
+                "operator_attested_free": True,
+                "operator_attestation_valid": True,
+                "provider_billing_independently_verified": False,
+                "key_id": att.key_id,
+                "attestation_id": att.attestation_id,
+                "tier": att.tier,
+                "source": att.source_note,
+                "origin": att.origin,
+                "source_note": att.source_note,
+                "verified_at": att.verified_at.isoformat(),
+                "expires_at": att.expires_at.isoformat(),
+                "free_rpm_limit": int(att.free_rpm_limit),
+                "free_rpd_limit": int(att.free_rpd_limit),
+                "free_tpm_limit": int(att.free_tpm_limit),
+                "reason": "ok",
+            }
+
+        if src_str not in TRUSTED_BILLING_SOURCES:
+            return {
+                "verified": False,
+                "expired": False,
+                "operator_attested_free": False,
+                "operator_attestation_valid": False,
+                "provider_billing_independently_verified": False,
+                "billing_classification": "unverified",
+                "reason": "untrusted_source",
+            }
         expires = _normalize_dt(datetime.fromisoformat(row["expires_at"]))
         if expires <= cur_now:
             return {
                 "verified": False,
                 "expired": True,
+                "operator_attested_free": False,
+                "operator_attestation_valid": False,
+                "provider_billing_independently_verified": False,
+                "billing_classification": "expired",
                 "verified_billing": row["verified_billing"],
                 "source": row["source"],
                 "verified_at": row["verified_at"],
@@ -1475,6 +1983,14 @@ class PaidSpendGuard:
             "verified": True,
             "expired": False,
             "verified_billing": row["verified_billing"],
+            "billing_classification": (
+                "provider_verified_free"
+                if row["verified_billing"] == "free"
+                else "provider_verified_paid"
+            ),
+            "operator_attested_free": False,
+            "operator_attestation_valid": False,
+            "provider_billing_independently_verified": True,
             "source": row["source"],
             "verified_at": row["verified_at"],
             "expires_at": row["expires_at"],
@@ -1706,6 +2222,8 @@ class PaidSpendGuard:
             att = SignedCapabilityAttestation.model_validate_json(raw_att)
             if att.provider != provider or att.model_id != model_id:
                 raise ValueError("Capability attestation target mismatch.")
+            if bool(row["capable"]) != bool(att.capable) or str(row["status"]) != str(att.status):
+                raise ValueError("Capability SQLite column integrity mismatch.")
             verify_capability_attestation(
                 att,
                 trust_roots=self._capability_trust_roots,
@@ -1758,24 +2276,50 @@ class PaidSpendGuard:
         provider: str,
         model_id: str,
         *,
+        tier: str | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        """Verify live free-tier eligibility using independent fresh evidence."""
+        """Verify live free-tier eligibility using signed operator or provider evidence."""
         if provider == "mock":
             return {"verified": True, "source": "mock_local"}
-        info = self.get_billing_verification(provider, model_id, now=now)
+        info = self.get_billing_verification(provider, model_id, tier=tier, now=now)
         if not info.get("verified"):
             raise _block_unbounded(
                 f"Model '{model_id}' on live provider '{provider}' has billing='free' "
-                "in config without valid independent billing verification "
+                "in config without valid billing verification/attestation "
                 f"({info.get('reason')})."
             )
         if info.get("verified_billing") != "free":
             raise _block_unbounded(
-                f"Independent billing verification for '{provider}/{model_id}' reports "
+                f"Billing verification for '{provider}/{model_id}' reports "
                 f"'{info.get('verified_billing')}', not 'free'."
             )
         return info
+
+    def _has_paid_metadata_in_ledger(self, provider: str, model_id: str) -> str | None:
+        with self._connect() as conn:
+            p_row = conn.execute(
+                "SELECT usd_per_1k_in, usd_per_1k_out, usd_per_1k_reasoning, usd_per_image "
+                "FROM pricing_verifications WHERE provider = ? AND model_id = ?",
+                (provider, model_id),
+            ).fetchone()
+            if p_row is not None:
+                vals = [
+                    p_row["usd_per_1k_in"],
+                    p_row["usd_per_1k_out"],
+                    p_row["usd_per_1k_reasoning"],
+                    p_row["usd_per_image"],
+                ]
+                if any(v is not None and float(v) > 0.0 for v in vals):
+                    return "existing pricing metadata in ledger identifies model as paid"
+            b_row = conn.execute(
+                "SELECT verified_billing FROM billing_verifications "
+                "WHERE provider = ? AND model_id = ? AND verified_billing = 'paid' LIMIT 1",
+                (provider, model_id),
+            ).fetchone()
+            if b_row is not None:
+                return "existing billing record in ledger identifies model as paid"
+        return None
 
     async def check_and_consume_free_quota(
         self,
@@ -1919,6 +2463,7 @@ class PaidSpendGuard:
         billing: BillingStatus,
         estimated_cost_usd: float | None,
         *,
+        tier: str | None = None,
         token_bound_kind: TokenBoundKind = "conservative_estimate",
         require_cost_estimate: bool = True,
         now: datetime | None = None,
@@ -1927,7 +2472,7 @@ class PaidSpendGuard:
             return 0.0
 
         if billing == "free":
-            self.check_free_billing_eligible(provider, model_id, now=now)
+            self.check_free_billing_eligible(provider, model_id, tier=tier, now=now)
             return 0.0
 
         if billing != "paid":
@@ -1936,40 +2481,12 @@ class PaidSpendGuard:
                 "and is blocked even when allow_paid_providers=true."
             )
 
-        self._check_shared_ledger_guaranteed()
-
-        if not self.allow_paid_providers or self.max_actual_cost_usd <= 0.0:
-            raise _block_unbounded(
-                f"Model '{model_id}' on provider '{provider}' has billing='{billing}' "
-                "and is blocked. Enable allow_paid_providers with nonzero max_actual_cost_usd."
-            )
-
-        p_info = self.get_pricing_verification(provider, model_id, now=now)
-        if not p_info.get("verified"):
-            raise _block_unbounded(
-                f"Paid model '{model_id}' on provider '{provider}' blocked without signed "
-                f"pricing attestation ({p_info.get('reason')})."
-            )
-
-        if not require_cost_estimate:
-            return 0.0
-
-        if token_bound_kind not in ("exact_provider_count", "proven_upper_bound"):
-            raise _block_unbounded(
-                f"Paid model '{model_id}' on provider '{provider}' blocked: "
-                f"token_bound_kind={token_bound_kind!r} is not a proven/exact upper bound."
-            )
-
-        if (
-            estimated_cost_usd is None
-            or not math.isfinite(estimated_cost_usd)
-            or estimated_cost_usd <= 0.0
-        ):
-            raise _block_unbounded(
-                f"Paid model '{model_id}' on provider '{provider}' missing positive "
-                "upper-bound USD estimate."
-            )
-        return float(estimated_cost_usd)
+        # Round 5: Paid dispatch is permanently disabled in this release regardless of
+        # allow_paid_providers, pricing trust roots, pricing attestations, or token counters.
+        raise _block_unbounded(
+            f"paid_dispatch_not_supported: Paid dispatch for '{provider}/{model_id}' is "
+            "permanently disabled in this release (operator free/mock tiers only)."
+        )
 
     async def check_pre_count_policy(
         self,
@@ -1977,6 +2494,7 @@ class PaidSpendGuard:
         model_id: str,
         billing: BillingStatus,
         *,
+        tier: str | None = None,
         now: datetime | None = None,
     ) -> None:
         """Verify paid policy, ledger topology, and signed pricing BEFORE calling countTokens."""
@@ -1985,16 +2503,11 @@ class PaidSpendGuard:
             model_id,
             billing,
             estimated_cost_usd=None,
+            tier=tier,
             token_bound_kind="exact_provider_count",
             require_cost_estimate=False,
             now=now,
         )
-        if billing == "paid" and provider != "mock":
-            state = self._read_state()
-            if state["breached"]:
-                raise _block_unbounded(
-                    f"Paid spend cap previously breached ({state['breach_reason']})."
-                )
 
     async def check_policy(
         self,
@@ -2003,6 +2516,7 @@ class PaidSpendGuard:
         billing: BillingStatus,
         estimated_cost_usd: float | None = None,
         *,
+        tier: str | None = None,
         token_bound_kind: TokenBoundKind = "conservative_estimate",
         now: datetime | None = None,
     ) -> float:
@@ -2012,6 +2526,7 @@ class PaidSpendGuard:
             model_id,
             billing,
             estimated_cost_usd,
+            tier=tier,
             token_bound_kind=token_bound_kind,
             now=now,
         )
@@ -2036,6 +2551,7 @@ class PaidSpendGuard:
         billing: BillingStatus,
         estimated_cost_usd: float | None = None,
         *,
+        tier: str | None = None,
         token_bound_kind: TokenBoundKind = "conservative_estimate",
         now: datetime | None = None,
     ) -> SpendReservation:
@@ -2045,6 +2561,7 @@ class PaidSpendGuard:
             model_id,
             billing,
             estimated_cost_usd,
+            tier=tier,
             token_bound_kind=token_bound_kind,
             now=now,
         )
@@ -2476,3 +2993,117 @@ class ProviderCallLedger:
     @property
     def total_calls(self) -> int:
         return self._total_reserved
+
+
+def _tier_has_paid_usd_rates(tier_cfg: ModelTierConfig) -> bool:
+    return any(
+        val is not None and float(val) > 0.0
+        for val in (
+            tier_cfg.usd_per_1k_in,
+            tier_cfg.usd_per_1k_out,
+            tier_cfg.usd_per_1k_reasoning,
+            tier_cfg.usd_per_image,
+        )
+    )
+
+
+def attest_free_billing_for_tier(
+    config: AppConfig,
+    guard: PaidSpendGuard,
+    *,
+    tier: str,
+    rpm: int,
+    rpd: int,
+    tpm: int,
+    source_note: str,
+    ttl_s: int | None = None,
+    provider_override: str | None = None,
+    model_override: str | None = None,
+    now: datetime | None = None,
+) -> SignedBillingAttestation:
+    """Validate catalogue/metadata and sign an operator_attested_free attestation."""
+    tier_u = tier.strip().upper()
+    if tier_u not in SUPPORTED_OPERATOR_TIERS:
+        raise ValueError(
+            f"Unsupported tier {tier!r}; supported tiers: {sorted(SUPPORTED_OPERATOR_TIERS)}."
+        )
+    tier_cfg = config.models.tiers.get(tier_u)
+    if tier_cfg is None:
+        raise ValueError(f"Tier {tier_u!r} is not configured in config/models.yaml.")
+    if tier_cfg.provider == "mock":
+        raise ValueError(f"Tier {tier_u!r} points to mock provider and cannot be live-attested.")
+    if provider_override is not None and provider_override.strip() != tier_cfg.provider:
+        raise ValueError(
+            f"Provider mismatch for tier {tier_u}: expected {tier_cfg.provider!r}, "
+            f"got {provider_override!r}."
+        )
+    if model_override is not None and model_override.strip() != tier_cfg.model_id:
+        raise ValueError(
+            f"Model ID mismatch for tier {tier_u}: expected {tier_cfg.model_id!r}, "
+            f"got {model_override!r}."
+        )
+
+    if tier_cfg.billing == "paid" or _tier_has_paid_usd_rates(tier_cfg):
+        raise ValueError(
+            f"Refusing --free attestation for tier {tier_u} ({tier_cfg.provider}/"
+            f"{tier_cfg.model_id}): configured model catalogue identifies it as paid."
+        )
+    for other_tier, other_cfg in config.models.tiers.items():
+        if (
+            other_cfg.provider == tier_cfg.provider
+            and other_cfg.model_id == tier_cfg.model_id
+            and (other_cfg.billing == "paid" or _tier_has_paid_usd_rates(other_cfg))
+        ):
+            raise ValueError(
+                f"Refusing --free attestation for {tier_cfg.provider}/{tier_cfg.model_id}: "
+                f"tier {other_tier} in configured model catalogue marks it as paid."
+            )
+    if tier_cfg.model_id.strip().lower() in KNOWN_PAID_MODEL_IDS:
+        raise ValueError(
+            f"Refusing --free attestation for {tier_cfg.provider}/{tier_cfg.model_id}: "
+            "authoritative catalogue identifies this model as paid."
+        )
+    ledger_paid_reason = guard._has_paid_metadata_in_ledger(
+        tier_cfg.provider, tier_cfg.model_id
+    )
+    if ledger_paid_reason is not None:
+        raise ValueError(
+            f"Refusing --free attestation for {tier_cfg.provider}/{tier_cfg.model_id}: "
+            f"{ledger_paid_reason}."
+        )
+
+    if not source_note.strip():
+        raise ValueError("--source verification note must be non-empty.")
+    if int(rpm) <= 0 or int(rpd) <= 0 or int(tpm) <= 0:
+        raise ValueError("Quota limits (--rpm, --rpd, --tpm) must all be positive integers.")
+
+    eff_ttl = (
+        int(ttl_s)
+        if ttl_s is not None
+        else int(getattr(config.policy, "operator_billing_ttl_s", DEFAULT_OPERATOR_BILLING_TTL_S))
+    )
+    if eff_ttl <= 0 or eff_ttl > guard.billing_max_expiry_horizon_s:
+        raise ValueError(
+            f"TTL seconds ({eff_ttl}) must be between 1 and "
+            f"{guard.billing_max_expiry_horizon_s}."
+        )
+
+    key_bytes, _ = load_local_operator_key(required=True)
+    assert key_bytes is not None
+    cur_now = _normalize_dt(now or datetime.now(UTC))
+    att = issue_signed_billing_attestation(
+        attestation_id=f"att_b_{tier_u}_{uuid.uuid4().hex[:12]}",
+        key_id=LOCAL_OPERATOR_KEY_ID,
+        secret_key=key_bytes,
+        tier=tier_u,
+        provider=tier_cfg.provider,
+        model_id=tier_cfg.model_id,
+        source_note=source_note.strip(),
+        free_rpm_limit=int(rpm),
+        free_rpd_limit=int(rpd),
+        free_tpm_limit=int(tpm),
+        verified_at=cur_now,
+        expires_at=cur_now + timedelta(seconds=eff_ttl),
+    )
+    guard.record_billing_attestation(att, expected_tier=tier_u, now=cur_now)
+    return att

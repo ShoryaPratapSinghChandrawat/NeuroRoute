@@ -15,10 +15,12 @@ from neuroroute.core.config import AppConfig, ModelTierConfig
 from neuroroute.core.cost import CostMeter
 from neuroroute.core.schemas import (
     ActualProviderCost,
+    BillingStatus,
     ErrorCode,
     NeuroRouteError,
 )
 from neuroroute.providers.base import (
+    KNOWN_PAID_MODEL_IDS,
     BillingVerificationEvidence,
     GenerationCapabilityEvidence,
     GenerationRequest,
@@ -28,9 +30,11 @@ from neuroroute.providers.base import (
     PricingVerificationEvidence,
     ProviderCallLedger,
     ProviderTransientError,
+    SignedBillingAttestation,
     SignedCapabilityAttestation,
     SignedPricingAttestation,
     TokenBoundKind,
+    _tier_has_paid_usd_rates,
     compute_max_request_cost_usd,
     estimate_conservative_input_tokens,
 )
@@ -40,6 +44,14 @@ from neuroroute.providers.groq import GroqProvider
 from neuroroute.providers.mock import MockProvider
 from neuroroute.providers.openrouter import OpenRouterProvider
 from neuroroute.providers.ratelimit import CircuitBreaker, TokenBucketRateLimiter
+
+
+def runtime_spend_ledger_path(config: AppConfig) -> Path:
+    """Resolve persistent operator/runtime SQLite ledger path across CLI, app, and preflight."""
+    if config.policy.shared_spend_ledger_path:
+        cfg_lp = Path(config.policy.shared_spend_ledger_path)
+        return cfg_lp if cfg_lp.is_absolute() else (config.project_root / cfg_lp)
+    return config.project_root / "backend" / "data" / "spend_ledger.db"
 
 
 class ProviderRegistry:
@@ -55,17 +67,27 @@ class ProviderRegistry:
         spend_ledger_path: Path | None = None,
         pricing_trust_roots: dict[str, bytes | str] | None = None,
         capability_trust_roots: dict[str, bytes | str] | None = None,
+        billing_trust_roots: dict[str, bytes | str] | None = None,
     ) -> None:
         self.config = config
         self.ledger = ledger or ProviderCallLedger()
         cache_path = config.project_root / "backend" / "data" / "cache" / "llm_cache.db"
         self.cache = cache or ResponseCache(cache_path, enabled=config.cache_enabled)
-        resolved_ledger_path: Path | None = spend_ledger_path
-        if resolved_ledger_path is None and config.policy.shared_spend_ledger_path:
+        resolved_ledger_path: Path | None = None
+        explicit_ledger = False
+        if spend_ledger_path is not None:
+            resolved_ledger_path = Path(spend_ledger_path)
+            default_runtime_db = config.project_root / "backend" / "data" / "spend_ledger.db"
+            explicit_ledger = bool(config.policy.shared_spend_ledger_path) or (
+                str(spend_ledger_path).strip().lower() != ":memory:"
+                and spend_ledger_path != default_runtime_db
+            )
+        elif config.policy.shared_spend_ledger_path:
             cfg_lp = Path(config.policy.shared_spend_ledger_path)
             resolved_ledger_path = (
                 cfg_lp if cfg_lp.is_absolute() else (config.project_root / cfg_lp)
             )
+            explicit_ledger = True
         auth_ledger_path: Path | None = None
         if config.policy.authoritative_spend_ledger_path:
             alp = Path(config.policy.authoritative_spend_ledger_path)
@@ -81,10 +103,14 @@ class ProviderRegistry:
             shared_ledger_guaranteed=config.policy.shared_ledger_guaranteed,
             pricing_trust_roots=pricing_trust_roots,
             capability_trust_roots=capability_trust_roots,
+            billing_trust_roots=billing_trust_roots,
             pricing_max_age_s=config.policy.pricing_max_age_s,
             pricing_max_expiry_horizon_s=config.policy.pricing_max_expiry_horizon_s,
             capability_max_age_s=config.policy.capability_max_age_s,
             capability_max_expiry_horizon_s=config.policy.capability_max_expiry_horizon_s,
+            billing_max_age_s=config.policy.operator_billing_max_age_s,
+            billing_max_expiry_horizon_s=config.policy.operator_billing_max_expiry_horizon_s,
+            explicit_ledger_path=explicit_ledger,
         )
 
         self.providers: dict[str, LLMProvider] = {
@@ -121,6 +147,35 @@ class ProviderRegistry:
         """Record independently sourced billing eligibility evidence for a live model."""
         self.spend_guard.record_billing_verification(evidence)
 
+    def record_billing_attestation(
+        self,
+        attestation: SignedBillingAttestation,
+        *,
+        expected_tier: str | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        """Verify and persist cryptographically signed operator FREE billing attestation."""
+        self.spend_guard.record_billing_attestation(
+            attestation, expected_tier=expected_tier, now=now
+        )
+
+    def _resolve_effective_billing(self, cand: ModelTierConfig, cand_tier: str) -> BillingStatus:
+        """Resolve effective runtime billing classification, keeping paid always disabled."""
+        if cand.provider == "mock":
+            return "free"
+        if cand.billing == "paid" or _tier_has_paid_usd_rates(cand):
+            return "paid"
+        if cand.model_id.strip().lower() in KNOWN_PAID_MODEL_IDS:
+            return "paid"
+        if cand.billing == "free":
+            return "free"
+        ver = self.spend_guard.get_billing_verification(
+            cand.provider, cand.model_id, tier=cand_tier
+        )
+        if ver.get("verified") and ver.get("verified_billing") == "free":
+            return "free"
+        return cand.billing
+
     def record_pricing_verification(self, evidence: PricingVerificationEvidence) -> None:
         """Reject unauthenticated PricingVerificationEvidence (signed attestation required)."""
         self.spend_guard.record_pricing_verification(evidence)
@@ -140,14 +195,26 @@ class ProviderRegistry:
         self.spend_guard.record_generation_capability_attestation(attestation, now=now)
 
     async def _prepare_candidate_dispatch(
-        self, provider: LLMProvider, cand: ModelTierConfig, cand_req: GenerationRequest
+        self,
+        provider: LLMProvider,
+        cand: ModelTierConfig,
+        cand_req: GenerationRequest,
+        *,
+        cand_tier: str | None = None,
     ) -> tuple[float, TokenBoundKind]:
-        if cand.provider == "mock" or cand.billing == "free":
+        eff_billing = cand_req.billing
+        if cand.provider == "mock" or eff_billing == "free":
             await self.spend_guard.check_policy(
-                cand.provider, cand.model_id, cand.billing, estimated_cost_usd=0.0
+                cand.provider,
+                cand.model_id,
+                eff_billing,
+                estimated_cost_usd=0.0,
+                tier=cand_tier,
             )
             return 0.0, "exact_provider_count"
-        await self.spend_guard.check_pre_count_policy(cand.provider, cand.model_id, cand.billing)
+        await self.spend_guard.check_pre_count_policy(
+            cand.provider, cand.model_id, eff_billing, tier=cand_tier
+        )
         count_fn = getattr(provider, "count_input_tokens", None)
         token_bound = await count_fn(cand_req) if callable(count_fn) else None
         pricing_ev = self.spend_guard.get_pricing_evidence_model(cand.provider, cand.model_id)
@@ -164,11 +231,18 @@ class ProviderRegistry:
         return est_usd, token_bound.bound_kind
 
     async def _enforce_free_quota(
-        self, provider: LLMProvider, cand: ModelTierConfig, cand_req: GenerationRequest
+        self,
+        provider: LLMProvider,
+        cand: ModelTierConfig,
+        cand_req: GenerationRequest,
+        *,
+        cand_tier: str | None = None,
     ) -> int:
-        if cand.provider == "mock" or cand.billing != "free":
+        if cand.provider == "mock" or cand_req.billing != "free":
             return 0
-        ver = self.spend_guard.get_billing_verification(cand.provider, cand.model_id)
+        ver = self.spend_guard.get_billing_verification(
+            cand.provider, cand.model_id, tier=cand_tier
+        )
         tpm_limit = ver.get("free_tpm_limit")
         est_tokens: int | None = None
         has_unbounded_images = False
@@ -280,47 +354,51 @@ class ProviderRegistry:
         """Invoke a tier with cache, paid-spend guard, atomic ledger, rate limiter,
         circuit breaker, and fallback chain (Section 3, 12AI, 12AL, 12AD)."""
         cfg = self.resolve_tier_config(tier, strict_live=strict_live)
-        candidates: list[ModelTierConfig] = [cfg]
+        candidates: list[tuple[str, ModelTierConfig]] = [(tier.upper(), cfg)]
 
         for fb_name in cfg.fallback_chain:
             fb_cfg = self.config.models.tiers.get(fb_name)
             if fb_cfg is not None:
-                candidates.append(fb_cfg)
+                candidates.append((fb_name.upper(), fb_cfg))
 
         if allow_mock_fallback and not strict_live and cfg.provider != "mock":
             mock_fb = self.config.models.mock_tiers.get(tier.upper())
             if mock_fb is not None:
-                candidates.append(mock_fb)
+                candidates.append((tier.upper(), mock_fb))
 
         last_err: Exception | None = None
-        for idx, cand in enumerate(candidates):
+        for idx, (cand_tier, cand) in enumerate(candidates):
             is_fallback = idx > 0
             provider = self.providers.get(cand.provider)
             if provider is None:
                 continue
 
+            eff_billing = self._resolve_effective_billing(cand, cand_tier)
             eff_reasoning = (
                 req.max_reasoning_tokens
                 if req.max_reasoning_tokens is not None
-                else (cand.max_reasoning_tokens if cand.billing == "paid" else None)
+                else (cand.max_reasoning_tokens if eff_billing == "paid" else None)
             )
             cand_req = req.model_copy(
                 update={
-                    "tier": tier.upper(),
+                    "tier": cand_tier,
                     "model_id": cand.model_id,
                     "family": cand.family,
-                    "billing": cand.billing,
+                    "billing": eff_billing,
                     "max_reasoning_tokens": eff_reasoning,
                 }
             )
-            est_usd, bound_kind = await self._prepare_candidate_dispatch(provider, cand, cand_req)
+            est_usd, bound_kind = await self._prepare_candidate_dispatch(
+                provider, cand, cand_req, cand_tier=cand_tier
+            )
 
             # Paid-spend guard check before cache lookup (never serves blocked live tiers)
             await self.spend_guard.check_policy(
                 cand.provider,
                 cand.model_id,
-                cand.billing,
+                eff_billing,
                 estimated_cost_usd=est_usd,
+                tier=cand_tier,
                 token_bound_kind=bound_kind,
             )
 
@@ -372,8 +450,9 @@ class ProviderRegistry:
                 reservation = await self.spend_guard.check_and_reserve(
                     cand.provider,
                     cand.model_id,
-                    cand.billing,
+                    eff_billing,
                     estimated_cost_usd=est_usd,
+                    tier=cand_tier,
                     token_bound_kind=bound_kind,
                 )
                 res_id = reservation.reservation_id
@@ -382,7 +461,7 @@ class ProviderRegistry:
                 reserved_free_tokens = 0
                 try:
                     reserved_free_tokens = await self._enforce_free_quota(
-                        provider, cand, cand_req
+                        provider, cand, cand_req, cand_tier=cand_tier
                     )
                     await self.ledger.reserve_call(
                         cand.provider, is_retry=is_retry, is_fallback=is_fallback
@@ -393,7 +472,7 @@ class ProviderRegistry:
                     await self.spend_guard.reconcile(
                         res_id,
                         0.0,
-                        billing=cand.billing,
+                        billing=eff_billing,
                         call_dispatched=False,
                         provider=cand.provider,
                         model_id=cand.model_id,
@@ -409,7 +488,7 @@ class ProviderRegistry:
                         res = await provider.generate(cand_req)
                     breaker.record_success()
                     await self.ledger.record_tokens(cand.provider, res.tokens_in, res.tokens_out)
-                    if cand.billing == "free" and reserved_free_tokens > 0:
+                    if eff_billing == "free" and reserved_free_tokens > 0:
                         await self.spend_guard.reconcile_free_actual_tokens(
                             cand.provider,
                             cand.model_id,
@@ -425,7 +504,7 @@ class ProviderRegistry:
                     await self.spend_guard.reconcile(
                         res_id,
                         actual_usd,
-                        billing=cand.billing,
+                        billing=eff_billing,
                         call_dispatched=True,
                         provider=cand.provider,
                         model_id=cand.model_id,
@@ -453,7 +532,7 @@ class ProviderRegistry:
                         await self.spend_guard.reconcile(
                             res_id,
                             None,
-                            billing=cand.billing,
+                            billing=eff_billing,
                             call_dispatched=call_dispatched,
                             provider=cand.provider,
                             model_id=cand.model_id,
@@ -474,7 +553,7 @@ class ProviderRegistry:
                         await self.spend_guard.reconcile(
                             res_id,
                             None,
-                            billing=cand.billing,
+                            billing=eff_billing,
                             call_dispatched=call_dispatched,
                             provider=cand.provider,
                             model_id=cand.model_id,
@@ -490,7 +569,7 @@ class ProviderRegistry:
                         await self.spend_guard.reconcile(
                             res_id,
                             None,
-                            billing=cand.billing,
+                            billing=eff_billing,
                             call_dispatched=call_dispatched,
                             provider=cand.provider,
                             model_id=cand.model_id,
@@ -504,7 +583,7 @@ class ProviderRegistry:
                         await self.spend_guard.reconcile(
                             res_id,
                             None,
-                            billing=cand.billing,
+                            billing=eff_billing,
                             call_dispatched=call_dispatched,
                             provider=cand.provider,
                             model_id=cand.model_id,
@@ -529,40 +608,43 @@ class ProviderRegistry:
     ) -> AsyncIterator[str]:
         """Guarded streaming dispatch enforcing spend bounds, ledger, limiter, and fallback."""
         cfg = self.resolve_tier_config(tier, strict_live=strict_live)
-        candidates: list[ModelTierConfig] = [cfg]
+        candidates: list[tuple[str, ModelTierConfig]] = [(tier.upper(), cfg)]
 
         for fb_name in cfg.fallback_chain:
             fb_cfg = self.config.models.tiers.get(fb_name)
             if fb_cfg is not None:
-                candidates.append(fb_cfg)
+                candidates.append((fb_name.upper(), fb_cfg))
 
         if allow_mock_fallback and not strict_live and cfg.provider != "mock":
             mock_fb = self.config.models.mock_tiers.get(tier.upper())
             if mock_fb is not None:
-                candidates.append(mock_fb)
+                candidates.append((tier.upper(), mock_fb))
 
         last_err: Exception | None = None
-        for idx, cand in enumerate(candidates):
+        for idx, (cand_tier, cand) in enumerate(candidates):
             is_fallback = idx > 0
             provider = self.providers.get(cand.provider)
             if provider is None:
                 continue
 
+            eff_billing = self._resolve_effective_billing(cand, cand_tier)
             eff_reasoning = (
                 req.max_reasoning_tokens
                 if req.max_reasoning_tokens is not None
-                else (cand.max_reasoning_tokens if cand.billing == "paid" else None)
+                else (cand.max_reasoning_tokens if eff_billing == "paid" else None)
             )
             cand_req = req.model_copy(
                 update={
-                    "tier": tier.upper(),
+                    "tier": cand_tier,
                     "model_id": cand.model_id,
                     "family": cand.family,
-                    "billing": cand.billing,
+                    "billing": eff_billing,
                     "max_reasoning_tokens": eff_reasoning,
                 }
             )
-            est_usd, bound_kind = await self._prepare_candidate_dispatch(provider, cand, cand_req)
+            est_usd, bound_kind = await self._prepare_candidate_dispatch(
+                provider, cand, cand_req, cand_tier=cand_tier
+            )
             breaker = self._get_breaker(f"{cand.provider}:{cand.model_id}")
             if breaker.is_open():
                 continue
@@ -571,8 +653,9 @@ class ProviderRegistry:
             reservation = await self.spend_guard.check_and_reserve(
                 cand.provider,
                 cand.model_id,
-                cand.billing,
+                eff_billing,
                 estimated_cost_usd=est_usd,
+                tier=cand_tier,
                 token_bound_kind=bound_kind,
             )
             res_id = reservation.reservation_id
@@ -580,7 +663,7 @@ class ProviderRegistry:
             reconciled = False
             yielded_any = False
             try:
-                await self._enforce_free_quota(provider, cand, cand_req)
+                await self._enforce_free_quota(provider, cand, cand_req, cand_tier=cand_tier)
                 await self.ledger.reserve_call(
                     cand.provider, is_retry=False, is_fallback=is_fallback
                 )
@@ -605,7 +688,7 @@ class ProviderRegistry:
                     await self.spend_guard.reconcile(
                         res_id,
                         None if call_dispatched else 0.0,
-                        billing=cand.billing,
+                        billing=eff_billing,
                         call_dispatched=call_dispatched,
                         provider=cand.provider,
                         model_id=cand.model_id,
@@ -623,7 +706,7 @@ class ProviderRegistry:
                     await self.spend_guard.reconcile(
                         res_id,
                         None if call_dispatched else 0.0,
-                        billing=cand.billing,
+                        billing=eff_billing,
                         call_dispatched=call_dispatched,
                         provider=cand.provider,
                         model_id=cand.model_id,
@@ -638,7 +721,7 @@ class ProviderRegistry:
                     await self.spend_guard.reconcile(
                         res_id,
                         None if call_dispatched else 0.0,
-                        billing=cand.billing,
+                        billing=eff_billing,
                         call_dispatched=call_dispatched,
                         provider=cand.provider,
                         model_id=cand.model_id,
@@ -651,7 +734,7 @@ class ProviderRegistry:
                 await self.spend_guard.reconcile(
                     res_id,
                     None,
-                    billing=cand.billing,
+                    billing=eff_billing,
                     call_dispatched=True,
                     provider=cand.provider,
                     model_id=cand.model_id,
@@ -772,32 +855,49 @@ class ProviderRegistry:
                 )
             )
             b_ver_info = self.spend_guard.get_billing_verification(
-                cfg.provider, cfg.model_id, now=cur_now
+                cfg.provider, cfg.model_id, tier=tier_name, now=cur_now
             )
-            if cfg.billing == "free":
+            op_attested_free = bool(
+                b_ver_info.get("verified")
+                and b_ver_info.get("operator_attested_free")
+                and b_ver_info.get("verified_billing") == "free"
+            )
+            op_attest_valid = bool(b_ver_info.get("operator_attestation_valid"))
+            prov_billing_indep = bool(
+                b_ver_info.get("verified")
+                and b_ver_info.get("provider_billing_independently_verified")
+            )
+            if (
+                cfg.billing == "paid"
+                or _tier_has_paid_usd_rates(cfg)
+                or cfg.model_id.strip().lower() in KNOWN_PAID_MODEL_IDS
+            ):
+                billing_verified = False
+                billing_policy_eligible = False
+                billing_classification = "paid_disabled"
+            elif cfg.billing == "free":
                 billing_verified = bool(
                     b_ver_info.get("verified") and b_ver_info.get("verified_billing") == "free"
                 )
                 billing_policy_eligible = billing_verified
-            elif cfg.billing == "paid":
-                p_ver_info = self.spend_guard.get_pricing_verification(
-                    cfg.provider, cfg.model_id, now=cur_now
-                )
-                billing_verified = bool(p_ver_info.get("verified"))
-                try:
-                    self.spend_guard._check_shared_ledger_guaranteed()
-                    ledger_ready = True
-                except NeuroRouteError:
-                    ledger_ready = False
-                billing_policy_eligible = bool(
-                    billing_verified
-                    and self.config.policy.allow_paid_providers
-                    and self.config.policy.max_actual_cost_usd > 0.0
-                    and ledger_ready
+                billing_classification = str(
+                    b_ver_info.get("billing_classification") or "unverified"
                 )
             else:
-                billing_verified = False
-                billing_policy_eligible = False
+                if op_attested_free:
+                    billing_verified = True
+                    billing_policy_eligible = True
+                    billing_classification = "operator_attested_free"
+                elif prov_billing_indep and b_ver_info.get("verified_billing") == "free":
+                    billing_verified = True
+                    billing_policy_eligible = True
+                    billing_classification = "provider_verified_free"
+                else:
+                    billing_verified = False
+                    billing_policy_eligible = False
+                    billing_classification = str(
+                        b_ver_info.get("billing_classification") or "unverified"
+                    )
 
             gen_cap_info = self.spend_guard.get_generation_capability(
                 cfg.provider, cfg.model_id, now=cur_now
@@ -822,6 +922,7 @@ class ProviderRegistry:
                 "resolved_underlying_family": self._resolve_underlying_family(cfg),
                 "billing": cfg.billing,
                 "billing_status_configured": cfg.billing,
+                "billing_classification": billing_classification,
                 "capabilities": cfg.capabilities,
                 "configured": True,
                 "key_configured": has_key,
@@ -833,7 +934,19 @@ class ProviderRegistry:
                 "account_list_status": accessibility_status,
                 "account_status": account_status,
                 "billing_verified": billing_verified,
-                "billing_eligibility_independently_verified": billing_verified,
+                "operator_attested_free": op_attested_free,
+                "operator_attestation_valid": op_attest_valid,
+                "operator_attestation_key_id": (
+                    b_ver_info.get("key_id") if op_attested_free else None
+                ),
+                "operator_attestation_source_note": (
+                    b_ver_info.get("source_note") if op_attested_free else None
+                ),
+                "operator_attestation_expiry": (
+                    b_ver_info.get("expires_at") if op_attested_free else None
+                ),
+                "provider_billing_independently_verified": prov_billing_indep,
+                "billing_eligibility_independently_verified": prov_billing_indep,
                 "billing_verification_source": b_ver_info.get("source"),
                 "billing_policy_eligible": billing_policy_eligible,
                 "blocked_by_billing_policy": not billing_policy_eligible,
@@ -849,15 +962,20 @@ class ProviderRegistry:
                 warnings.append(
                     f"Tier {tier_name} ({cfg.provider}/{cfg.model_id}) is NOT IN ACCOUNT LIST."
                 )
-            if cfg.billing == "unknown":
+            if cfg.billing == "paid":
+                warnings.append(
+                    f"Tier {tier_name} ({cfg.provider}/{cfg.model_id}) is marked billing=paid; "
+                    "paid dispatch is disabled in this release (paid_dispatch_not_supported)."
+                )
+            elif cfg.billing == "unknown" and not billing_verified:
                 warnings.append(
                     f"Tier {tier_name} ({cfg.provider}/{cfg.model_id}) has billing=unknown "
-                    "and is blocked until verified against provider docs/console."
+                    "and is blocked until verified via `neuroroute attest billing`."
                 )
             elif cfg.billing == "free" and not billing_verified:
                 warnings.append(
                     f"Tier {tier_name} ({cfg.provider}/{cfg.model_id}) has billing=free in YAML "
-                    "without fresh independent billing verification."
+                    "without valid free billing verification/attestation."
                 )
 
         # Check M-to-L model tier collision (configured live tiers)
@@ -949,10 +1067,30 @@ class ProviderRegistry:
         live_billing_verified = bool(
             l_entry and v_entry and l_entry["billing_verified"] and v_entry["billing_verified"]
         )
+        live_operator_attested_free = bool(
+            l_entry
+            and v_entry
+            and l_entry["operator_attested_free"]
+            and v_entry["operator_attested_free"]
+        )
+        live_operator_attestation_valid = bool(
+            l_entry
+            and v_entry
+            and l_entry["operator_attestation_valid"]
+            and v_entry["operator_attestation_valid"]
+        )
+        live_prov_billing_indep = bool(
+            l_entry
+            and v_entry
+            and l_entry["provider_billing_independently_verified"]
+            and v_entry["provider_billing_independently_verified"]
+        )
+        if self.config.provider_mode != "mock" and self.spend_guard._local_operator_key_error:
+            live_reasons.append(self.spend_guard._local_operator_key_error)
         if l_entry and not l_entry["billing_verified"]:
-            live_reasons.append(f"tier L billing='{l_entry['billing']}' lacks independent evidence")
+            live_reasons.append(f"tier L billing='{l_entry['billing']}' lacks verified billing")
         if v_entry and not v_entry["billing_verified"]:
-            live_reasons.append(f"tier V billing='{v_entry['billing']}' lacks independent evidence")
+            live_reasons.append(f"tier V billing='{v_entry['billing']}' lacks verified billing")
 
         live_billing_eligible = bool(
             l_entry
@@ -1036,7 +1174,11 @@ class ProviderRegistry:
                 "V": live_v.billing if live_v else None,
             },
             "billing_verified": live_billing_verified,
-            "billing_eligibility_independently_verified": live_billing_verified,
+            "operator_attested_free": live_operator_attested_free,
+            "operator_attestation_valid": live_operator_attestation_valid,
+            "operator_attestation_key_status": self.spend_guard._local_operator_key_status,
+            "provider_billing_independently_verified": live_prov_billing_indep,
+            "billing_eligibility_independently_verified": live_prov_billing_indep,
             "billing_policy_eligible": live_billing_eligible,
             "families_independent": live_families_indep,
             "generator_verifier_families_independent": live_families_indep,

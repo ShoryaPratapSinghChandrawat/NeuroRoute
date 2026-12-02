@@ -367,7 +367,9 @@ class OpenRouterProvider(LLMProvider):
             est_usd = 0.0
             bound_kind = "exact_provider_count"
         elif req.billing == "paid" and tier_config is not None:
-            await self._spend_guard.check_pre_count_policy("openrouter", req.model_id, req.billing)
+            await self._spend_guard.check_pre_count_policy(
+                "openrouter", req.model_id, req.billing, tier=req.tier or None
+            )
             token_bound = await self.count_input_tokens(req)
             pricing_ev = self._spend_guard.get_pricing_evidence_model("openrouter", req.model_id)
             est_usd = compute_max_request_cost_usd(
@@ -389,13 +391,16 @@ class OpenRouterProvider(LLMProvider):
             req.model_id,
             req.billing,
             estimated_cost_usd=est_usd,
+            tier=req.tier or None,
             token_bound_kind=bound_kind,
         )
         call_dispatched = False
         reconciled = False
         try:
             if req.billing == "free":
-                ver = self._spend_guard.get_billing_verification("openrouter", req.model_id)
+                ver = self._spend_guard.get_billing_verification(
+                    "openrouter", req.model_id, tier=req.tier or None
+                )
                 tpm_limit = ver.get("free_tpm_limit")
                 est_tokens: int | None = None
                 has_unbounded_images = False

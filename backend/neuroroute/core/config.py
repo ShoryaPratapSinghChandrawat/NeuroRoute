@@ -132,6 +132,9 @@ class PolicyConfig(BaseModel):
     expected_ledger_id: str | None = None
     ledger_host_id: str | None = None
     billing_verification_ttl_s: int = 3600
+    operator_billing_ttl_s: int = 3600
+    operator_billing_max_age_s: int = 86400
+    operator_billing_max_expiry_horizon_s: int = 86400
     pricing_max_age_s: int = 86400
     pricing_max_expiry_horizon_s: int = 86400
     capability_max_age_s: int = 3600
@@ -264,6 +267,10 @@ def load_config(
     env_host_id = os.getenv("NEUROROUTE_HOST_ID")
     if env_host_id is not None and env_host_id.strip() != "":
         policy.ledger_host_id = env_host_id.strip()
+
+    env_op_ttl = os.getenv("NEUROROUTE_OPERATOR_BILLING_TTL_S")
+    if env_op_ttl is not None and env_op_ttl.strip() != "":
+        policy.operator_billing_ttl_s = int(env_op_ttl)
 
     env_topo = os.getenv("NEUROROUTE_EXECUTION_TOPOLOGY")
     if env_topo is not None and env_topo.strip() != "":

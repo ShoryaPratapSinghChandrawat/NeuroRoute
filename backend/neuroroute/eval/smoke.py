@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import uuid
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from neuroroute.baselines.fixed import run_fixed_pipeline
 from neuroroute.components.retriever import HybridRetriever
 from neuroroute.core.config import AppConfig
-from neuroroute.core.schemas import QueryRequest
-from neuroroute.providers.base import ProviderCallLedger
+from neuroroute.core.schemas import NeuroRouteError, QueryRequest
+from neuroroute.providers.base import (
+    LOCAL_OPERATOR_KEY_ID,
+    GenerationRequest,
+    ProviderCallLedger,
+    compute_request_digest,
+    issue_signed_capability_attestation,
+    load_local_operator_key,
+)
 from neuroroute.providers.registry import ProviderRegistry
 from neuroroute.router.policy import run_adaptive
 
@@ -159,43 +169,224 @@ async def run_smoke_test(
             "account_models": health.get("account_models", {}),
         }
 
+    op_key, op_key_err = load_local_operator_key(required=False)
+    if op_key is None:
+        return {
+            "status": "FAILED_ATTESTATION_KEY",
+            "reason": op_key_err or "NEUROROUTE_ATTEST_KEY missing or invalid.",
+            "independent_verifier_available": False,
+            "verifier_status": health.get("verifier_status", {}),
+            "capability_probes": [],
+            "results": [],
+        }
+
     if max_live_calls is not None:
         registry.ledger = ProviderCallLedger(max_calls=max_live_calls)
 
+    # Explicitly probe models individually (L and V first, then remaining active tiers)
+    priority_order = ["L", "V", "S", "M", "VIS", "ASR"]
+    active_tiers: list[str] = [t for t in priority_order if t in config.models.tiers]
+    for t in config.models.tiers:
+        if t not in active_tiers:
+            active_tiers.append(t)
+
+    cap_ttl_s = max(1, int(registry.spend_guard.capability_max_expiry_horizon_s))
+    probed_models: dict[tuple[str, str], dict[str, Any]] = {}
+    capability_probes: list[dict[str, Any]] = []
+
+    for tier_name in active_tiers:
+        if tier_name == "ASR" and not config.policy.features.asr:
+            continue
+        if tier_name == "VIS" and not config.policy.features.vision:
+            continue
+        tier_cfg = config.models.tiers[tier_name]
+        if tier_cfg.provider == "mock":
+            continue
+
+        model_key = (tier_cfg.provider, tier_cfg.model_id)
+        if model_key in probed_models and probed_models[model_key].get("verified"):
+            prev = probed_models[model_key]
+            capability_probes.append({**prev, "tier": tier_name, "shared_probe": True})
+            continue
+
+        if max_live_calls is not None and registry.ledger.total_calls >= max_live_calls:
+            entry = {
+                "tier": tier_name,
+                "provider": tier_cfg.provider,
+                "model_id": tier_cfg.model_id,
+                "verified": False,
+                "status": "unverified",
+                "reason": f"skipped: max_live_calls={max_live_calls} reached",
+            }
+            probed_models[model_key] = entry
+            capability_probes.append(entry)
+            continue
+
+        probe_req = GenerationRequest(
+            messages=[{"role": "user", "content": "Reply with OK."}],
+            tier=tier_name,
+            model_id=tier_cfg.model_id,
+            family=tier_cfg.family,
+            billing=tier_cfg.billing,
+            temperature=0.0,
+            max_tokens=16,
+            cache_namespace=f"smoke_probe:{uuid.uuid4().hex}",
+        )
+        try:
+            gen_res = await registry.invoke(
+                tier_name,
+                probe_req,
+                strict_live=True,
+                allow_mock_fallback=False,
+            )
+        except Exception as exc:
+            entry = {
+                "tier": tier_name,
+                "provider": tier_cfg.provider,
+                "model_id": tier_cfg.model_id,
+                "verified": False,
+                "status": "unverified",
+                "reason": f"probe_failed: {exc}",
+            }
+            probed_models[model_key] = entry
+            capability_probes.append(entry)
+            continue
+
+        if gen_res.provider == "mock":
+            entry = {
+                "tier": tier_name,
+                "provider": tier_cfg.provider,
+                "model_id": tier_cfg.model_id,
+                "verified": False,
+                "status": "unverified",
+                "reason": "mock_fallback_disallowed_for_capability",
+            }
+            probed_models[model_key] = entry
+            capability_probes.append(entry)
+            continue
+
+        if (
+            gen_res.provider != tier_cfg.provider
+            or gen_res.resolved_model_id != tier_cfg.model_id
+        ):
+            entry = {
+                "tier": tier_name,
+                "provider": tier_cfg.provider,
+                "model_id": tier_cfg.model_id,
+                "verified": False,
+                "status": "unverified",
+                "reason": (
+                    f"fallback_or_model_mismatch: requested "
+                    f"{tier_cfg.provider}/{tier_cfg.model_id}, got "
+                    f"{gen_res.provider}/{gen_res.resolved_model_id}"
+                ),
+            }
+            probed_models[model_key] = entry
+            capability_probes.append(entry)
+            continue
+
+        if not (gen_res.text or "").strip():
+            entry = {
+                "tier": tier_name,
+                "provider": tier_cfg.provider,
+                "model_id": tier_cfg.model_id,
+                "verified": False,
+                "status": "unverified",
+                "reason": "empty_generation_response",
+            }
+            probed_models[model_key] = entry
+            capability_probes.append(entry)
+            continue
+
+        probe_now = datetime.now(UTC)
+        req_digest = compute_request_digest(
+            tier_cfg.provider,
+            tier_cfg.model_id,
+            probe_req.messages,
+            tools=probe_req.tools,
+            tool_choice=probe_req.tool_choice,
+            image_b64=probe_req.image_b64,
+        )
+        resp_digest = hashlib.sha256(gen_res.text.encode("utf-8")).hexdigest()
+        att = issue_signed_capability_attestation(
+            attestation_id=f"att_cap_smoke_{tier_name}_{uuid.uuid4().hex[:10]}",
+            key_id=LOCAL_OPERATOR_KEY_ID,
+            secret_key=op_key,
+            provider=tier_cfg.provider,
+            model_id=tier_cfg.model_id,
+            capable=True,
+            status="verified",
+            probe_mode="bounded_generation_probe",
+            probe_request_digest_sha256=req_digest,
+            probe_response_digest_sha256=resp_digest,
+            origin="local_operator_smoke_probe",
+            verified_at=probe_now,
+            expires_at=probe_now + timedelta(seconds=cap_ttl_s),
+            reason="smoke_exact_model_generation_verified",
+        )
+        registry.record_generation_capability_attestation(att, now=probe_now)
+        entry = {
+            "tier": tier_name,
+            "provider": tier_cfg.provider,
+            "model_id": tier_cfg.model_id,
+            "verified": True,
+            "status": "verified",
+            "attestation_id": att.attestation_id,
+            "key_id": LOCAL_OPERATOR_KEY_ID,
+            "probe_request_digest_sha256": req_digest,
+            "probe_response_digest_sha256": resp_digest,
+            "expires_at": att.expires_at.isoformat(),
+        }
+        probed_models[model_key] = entry
+        capability_probes.append(entry)
+
     results: list[dict[str, Any]] = []
-    calls_used = 0
     for item in SMOKE_QUERIES:
-        if max_live_calls is not None and calls_used >= max_live_calls:
+        if max_live_calls is not None and registry.ledger.total_calls >= max_live_calls:
             break
         req = QueryRequest(query=item["query"], mode=item["mode"])  # type: ignore[arg-type]
-        if item["mode"] == "adaptive":
-            resp = await run_adaptive(
-                req, config, registry, retriever, strict_live=True, allow_mock_fallback=False
+        try:
+            if item["mode"] == "adaptive":
+                resp = await run_adaptive(
+                    req, config, registry, retriever, strict_live=True, allow_mock_fallback=False
+                )
+            else:
+                resp = await run_fixed_pipeline(
+                    req, config, registry, retriever, strict_live=True, allow_mock_fallback=False
+                )
+            results.append(
+                {
+                    "id": item["id"],
+                    "mode": item["mode"],
+                    "status": "COMPLETED",
+                    "answer_non_empty": bool((resp.answer or "").strip()),
+                    "abstained": resp.abstained,
+                    "abstention_reason": resp.abstention_reason,
+                    "verification_status": resp.verification_status,
+                    "tokens_in": sum(n.tokens_in for n in resp.trace),
+                    "tokens_out": sum(n.tokens_out for n in resp.trace),
+                    "cost_units": resp.totals.relative_cost_units,
+                }
             )
-        else:
-            resp = await run_fixed_pipeline(
-                req, config, registry, retriever, strict_live=True, allow_mock_fallback=False
+        except NeuroRouteError as exc:
+            results.append(
+                {
+                    "id": item["id"],
+                    "mode": item["mode"],
+                    "status": "BLOCKED_OR_FAILED",
+                    "error_code": exc.code.value,
+                    "reason": exc.message,
+                }
             )
-        calls_used += len(
-            [n for n in resp.trace if n.type in ("generate", "verify", "grounding_check")]
-        )
-        results.append(
-            {
-                "id": item["id"],
-                "mode": item["mode"],
-                "answer_non_empty": bool((resp.answer or "").strip()),
-                "abstained": resp.abstained,
-                "abstention_reason": resp.abstention_reason,
-                "verification_status": resp.verification_status,
-                "tokens_in": sum(n.tokens_in for n in resp.trace),
-                "tokens_out": sum(n.tokens_out for n in resp.trace),
-                "cost_units": resp.totals.relative_cost_units,
-            }
-        )
+
+    # Recompute health AFTER capability evidence has been recorded
+    health_after = await registry.health_models(query_live=False)
 
     return {
         "status": "COMPLETED",
-        "independent_verifier_available": health["independent_verifier_available"],
-        "calls_used": calls_used,
+        "independent_verifier_available": health_after["independent_verifier_available"],
+        "verifier_status": health_after.get("verifier_status", {}),
+        "calls_used": registry.ledger.total_calls,
+        "capability_probes": capability_probes,
         "results": results,
     }
