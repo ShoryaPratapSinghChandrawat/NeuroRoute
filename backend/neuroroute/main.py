@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Request
@@ -77,16 +80,32 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         index_dir=cfg.project_root / "backend" / "data" / "index",
         config=cfg.retrieval,
     )
-    store = RunStore(cfg.project_root / "backend" / "data" / "neuroroute.db")
+    db_override = getattr(cfg, "sqlite_path", None)
+    default_db = cfg.project_root / "backend" / "data" / "neuroroute.db"
+    db_path = Path(db_override) if db_override else default_db
+    store = RunStore(db_path)
+    job_manager = EvaluationJobManager(cfg, registry, retriever, store)
+    job_manager.recover_interrupted_jobs()
 
-    app = FastAPI(title="NeuroRoute", version="0.2.0")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        job_manager.recover_interrupted_jobs()
+        await job_manager.start_worker()
+        try:
+            yield
+        finally:
+            await job_manager.stop_worker()
+
+    app = FastAPI(title="NeuroRoute", version="0.2.0", lifespan=lifespan)
     app.state.config = cfg
     app.state.registry = registry
     app.state.retriever = retriever
     app.state.store = store
+    app.state.job_manager = job_manager
     app.include_router(build_workloads_router(cfg, registry, retriever, store))
     app.include_router(build_policies_router(cfg, registry, retriever, store))
     app.include_router(build_rollouts_router(cfg, registry, retriever, store))
+    app.include_router(jobs_router)
 
     app.add_middleware(
         CORSMiddleware,
@@ -299,13 +318,6 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             status_code=501,
             content={"message": "not implemented until Phase 3"},
         )
-
-    app.state.store = store
-    app.state.config = cfg
-    job_manager = EvaluationJobManager(cfg, registry, retriever, store)
-    job_manager.recover_interrupted_jobs()
-    app.state.job_manager = job_manager
-    app.include_router(jobs_router)
 
     return app
 

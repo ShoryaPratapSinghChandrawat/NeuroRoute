@@ -1,10 +1,10 @@
-"""Historical Telemetry Snapshots & Deterministic Regression Alerts (Sprint 4)."""
+"""Historical Telemetry Snapshots & Deterministic Regression Alerts (Sprint 5)."""
 
 from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -25,36 +25,48 @@ class AlertTransitionRequest(BaseModel):
 
 
 class TelemetrySnapshot(BaseModel):
-    """Append-only timestamped telemetry snapshot from a rollout simulation."""
+    """Append-only baseline-vs-candidate telemetry snapshot from a rollout simulation."""
 
     snapshot_id: str
     rollout_id: str
     simulation_id: str
+    source_evaluation_id: str
     policy_id: str
     policy_version: int
+    policy_hash: str
     baseline_policy_id: str
     baseline_policy_version: int
+    baseline_policy_hash: str
     collection_id: str
     collection_hash: str
     rollout_pct: int
-    baseline_assigned_count: int
-    candidate_assigned_count: int
-    candidate_success_rate: float | None = None
-    candidate_failure_rate: float | None = None
-    candidate_mean_latency_ms: float | None = None
-    candidate_median_latency_ms: float | None = None
-    candidate_mean_rcu: float | None = None
-    candidate_abstention_rate: float | None = None
-    candidate_escalations: int = 0
-    candidate_fallbacks: int = 0
-    candidate_pass_rate: float | None = None
-    overall_gate_status: str
     execution_kind: Literal["simulated_mock", "live_provider"] = "simulated_mock"
+    overall_gate_status: str
+    baseline_cohort_size: int
+    candidate_cohort_size: int
+    baseline_success_rate: float | None = None
+    candidate_success_rate: float | None = None
+    baseline_failure_rate: float | None = None
+    candidate_failure_rate: float | None = None
+    baseline_mean_latency_ms: float | None = None
+    candidate_mean_latency_ms: float | None = None
+    baseline_mean_cost_units: float | None = None
+    candidate_mean_cost_units: float | None = None
+    baseline_abstention_rate: float | None = None
+    candidate_abstention_rate: float | None = None
+    baseline_grader_pass_rate: float | None = None
+    candidate_grader_pass_rate: float | None = None
+    baseline_escalation_count: int | None = None
+    candidate_escalation_count: int | None = None
+    metric_deltas: list[dict[str, Any]] = Field(default_factory=list)
+    category_comparisons: list[dict[str, Any]] = Field(default_factory=list)
+    gate_results: list[dict[str, Any]] = Field(default_factory=list)
+    auto_paused: bool = False
     created_at: str
 
 
 class RegressionAlert(BaseModel):
-    """Deterministic rule-based regression alert."""
+    """Deterministic rule-based alert triggered by a rollout simulation regression."""
 
     alert_id: str
     rollout_id: str
@@ -74,47 +86,55 @@ class RegressionAlert(BaseModel):
     updated_at: str
 
 
-class AlertActionRequest(BaseModel):
-    """Request to acknowledge or resolve a regression alert."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    actor: str = Field(default="local-operator", min_length=1, max_length=80)
-    note: str = Field(..., min_length=1, max_length=500)
+def _safe_rate(numerator: int, denominator: int) -> float | None:
+    if denominator <= 0:
+        return None
+    return round(numerator / denominator, 6)
 
 
 def build_telemetry_snapshot(
     rollout: RolloutRecord,
     sim: RolloutSimulationResult,
 ) -> TelemetrySnapshot:
-    c = sim.candidate_summary
-    succ_rate = round(c.succeeded / c.total_workloads, 4) if c.total_workloads > 0 else None
-    fail_rate = round(c.failed / c.total_workloads, 4) if c.total_workloads > 0 else None
-    abs_rate = round(c.abstention_count / c.succeeded, 4) if c.succeeded > 0 else None
+    """Create a rich baseline-vs-candidate append-only telemetry snapshot (no invented values)."""
+    bs = sim.baseline_summary
+    cs = sim.candidate_summary
     return TelemetrySnapshot(
         snapshot_id=f"tsnap_{uuid.uuid4().hex[:12]}",
         rollout_id=rollout.rollout_id,
         simulation_id=sim.simulation_id,
+        source_evaluation_id=rollout.source_evaluation_id,
         policy_id=rollout.policy_id,
         policy_version=rollout.policy_version,
+        policy_hash=rollout.policy_hash,
         baseline_policy_id=rollout.fallback_policy_id,
         baseline_policy_version=rollout.fallback_policy_version,
+        baseline_policy_hash=rollout.fallback_policy_hash,
         collection_id=sim.collection_id,
         collection_hash=sim.collection_hash,
         rollout_pct=sim.rollout_pct,
-        baseline_assigned_count=sim.baseline_assigned_count,
-        candidate_assigned_count=sim.candidate_assigned_count,
-        candidate_success_rate=succ_rate,
-        candidate_failure_rate=fail_rate,
-        candidate_mean_latency_ms=c.mean_latency_ms,
-        candidate_median_latency_ms=c.median_latency_ms,
-        candidate_mean_rcu=c.mean_relative_cost_units,
-        candidate_abstention_rate=abs_rate,
-        candidate_escalations=c.escalation_count,
-        candidate_fallbacks=c.fallback_count,
-        candidate_pass_rate=c.pass_rate,
-        overall_gate_status=sim.overall_gate_status,
         execution_kind=sim.execution_kind,
+        overall_gate_status=sim.overall_gate_status,
+        baseline_cohort_size=bs.total_workloads,
+        candidate_cohort_size=cs.total_workloads,
+        baseline_success_rate=_safe_rate(bs.succeeded, bs.total_workloads),
+        candidate_success_rate=_safe_rate(cs.succeeded, cs.total_workloads),
+        baseline_failure_rate=_safe_rate(bs.failed, bs.total_workloads),
+        candidate_failure_rate=_safe_rate(cs.failed, cs.total_workloads),
+        baseline_mean_latency_ms=bs.mean_latency_ms,
+        candidate_mean_latency_ms=cs.mean_latency_ms,
+        baseline_mean_cost_units=bs.mean_relative_cost_units,
+        candidate_mean_cost_units=cs.mean_relative_cost_units,
+        baseline_abstention_rate=_safe_rate(bs.abstention_count, bs.total_workloads),
+        candidate_abstention_rate=_safe_rate(cs.abstention_count, cs.total_workloads),
+        baseline_grader_pass_rate=bs.pass_rate,
+        candidate_grader_pass_rate=cs.pass_rate,
+        baseline_escalation_count=bs.escalation_count if bs.total_workloads > 0 else None,
+        candidate_escalation_count=cs.escalation_count if cs.total_workloads > 0 else None,
+        metric_deltas=[d.model_dump(mode="json") for d in sim.metric_deltas],
+        category_comparisons=[c.model_dump(mode="json") for c in sim.category_comparisons],
+        gate_results=[g.model_dump(mode="json") for g in sim.gate_results],
+        auto_paused=sim.auto_paused,
         created_at=sim.created_at,
     )
 
@@ -124,17 +144,15 @@ def evaluate_and_record_alerts(
     rollout: RolloutRecord,
     sim: RolloutSimulationResult,
 ) -> list[RegressionAlert]:
-    """Deterministically generate and deduplicate regression alerts from gate/category results."""
-    created: list[RegressionAlert] = []
+    """Deterministically evaluate regression rules and persist concurrency-safe deduped alerts."""
     now_iso = datetime.now(UTC).isoformat()
+    created: list[RegressionAlert] = []
 
-    for gate in sim.gate_results:
-        if gate.status not in ("FAIL", "BLOCKED", "INSUFFICIENT_DATA"):
+    for g in sim.gate_results:
+        if g.status not in ("FAIL", "BLOCKED"):
             continue
-        severity: AlertSeverity = "critical" if gate.status in ("FAIL", "BLOCKED") else "warning"
-        dedup_key = f"{rollout.rollout_id}:{gate.gate_name}:{gate.status}"
-        if store.has_open_alert(dedup_key):
-            continue
+        dedup_key = f"{rollout.rollout_id}:gate:{g.gate_name}"
+        severity: AlertSeverity = "critical" if g.status == "BLOCKED" else "warning"
         alert = RegressionAlert(
             alert_id=f"alrt_{uuid.uuid4().hex[:12]}",
             rollout_id=rollout.rollout_id,
@@ -142,29 +160,28 @@ def evaluate_and_record_alerts(
             policy_version=rollout.policy_version,
             simulation_id=sim.simulation_id,
             dedup_key=dedup_key,
-            trigger_metric=gate.gate_name,
-            observed_value=gate.actual_delta,
-            threshold=gate.threshold,
+            trigger_metric=g.gate_name,
+            observed_value=g.actual_delta or g.candidate_value,
+            threshold=g.threshold,
             severity=severity,
             status="open",
-            message=gate.reason,
+            message=f"Gate '{g.gate_name}' {g.status}: {g.reason}",
             created_at=now_iso,
             updated_at=now_iso,
         )
-        store.save_regression_alert(
+        inserted = store.save_regression_alert_dedup_atomic(
             alert.model_dump(mode="json"),
             event_type="alert_opened",
             actor="deterministic_rule_engine",
-            note=gate.reason,
+            note=alert.message,
         )
-        created.append(alert)
+        if inserted:
+            created.append(alert)
 
     for cat in sim.category_comparisons:
         if cat.status != "regressed":
             continue
-        dedup_key = f"{rollout.rollout_id}:category_regression:{cat.category}"
-        if store.has_open_alert(dedup_key):
-            continue
+        dedup_key = f"{rollout.rollout_id}:category:{cat.category}"
         alert = RegressionAlert(
             alert_id=f"alrt_{uuid.uuid4().hex[:12]}",
             rollout_id=rollout.rollout_id,
@@ -181,13 +198,14 @@ def evaluate_and_record_alerts(
             created_at=now_iso,
             updated_at=now_iso,
         )
-        store.save_regression_alert(
+        inserted = store.save_regression_alert_dedup_atomic(
             alert.model_dump(mode="json"),
             event_type="alert_opened",
             actor="deterministic_rule_engine",
             note=alert.message,
         )
-        created.append(alert)
+        if inserted:
+            created.append(alert)
 
     return created
 
@@ -226,4 +244,3 @@ def transition_alert_status(
         note=note or f"Alert {target_status} by {actor}",
     )
     return updated
-

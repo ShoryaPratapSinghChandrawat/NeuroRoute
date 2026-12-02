@@ -301,6 +301,7 @@ export async function createRollout(payload: {
   fallback_policy_id: string;
   fallback_policy_version: number;
   source_evaluation_id: string;
+  approval_id: string;
   collection_id: string;
   routing_strategy: RouteMode;
   rollout_mode: RolloutMode;
@@ -445,6 +446,13 @@ export async function cancelEvaluationJob(jobId: string): Promise<EvaluationJobR
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ actor: "local-operator", reason: "Cancelled from Reliability Center" }),
+  });
+  return parseJsonOrThrow<EvaluationJobRecord>(res);
+}
+
+export async function retryEvaluationJob(jobId: string): Promise<EvaluationJobRecord> {
+  const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/retry`, {
+    method: "POST",
   });
   return parseJsonOrThrow<EvaluationJobRecord>(res);
 }

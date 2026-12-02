@@ -241,11 +241,28 @@ def test_operator_approval_binding_and_revocation(tmp_path: Path) -> None:
 def test_async_evaluation_jobs_idempotency_cancel_and_recovery(tmp_path: Path) -> None:
     """HTTP 202 submission, idempotency, cancellation, and restart recovery."""
     client = _make_client(tmp_path)
+    col = client.post("/api/workloads/collections/sample").json()
+    pol = client.post(
+        "/api/policies",
+        json={
+            "name": "Job Candidate",
+            "description": "Async job test",
+            "parameters": PolicyParameters(max_escalations=1).model_dump(),
+        },
+    ).json()
+    valid_payload = {
+        "collection_id": col["collection_id"],
+        "baseline_policy_id": "baseline-active",
+        "baseline_version": 1,
+        "candidate_policy_id": pol["policy_id"],
+        "candidate_version": 1,
+        "routing_strategy": "fixed_small",
+    }
     r1 = client.post(
         "/api/jobs/evaluations",
         json={
             "job_type": "policy_evaluation",
-            "payload": {"collection_id": "col-1"},
+            "payload": valid_payload,
             "idempotency_key": "idem-key-1",
         },
     )
@@ -257,7 +274,7 @@ def test_async_evaluation_jobs_idempotency_cancel_and_recovery(tmp_path: Path) -
         "/api/jobs/evaluations",
         json={
             "job_type": "policy_evaluation",
-            "payload": {"collection_id": "col-1"},
+            "payload": valid_payload,
             "idempotency_key": "idem-key-1",
         },
     )
@@ -332,6 +349,15 @@ def test_telemetry_snapshots_and_deterministic_regression_alerts(tmp_path: Path)
             ).model_dump(),
         },
     ).json()
+    appr = client.post(
+        "/api/approvals",
+        json={
+            "source_evaluation_id": ev["evaluation_id"],
+            "decision": "approved",
+            "approver_label": "telemetry-tester",
+            "reason": "Approved for telemetry test",
+        },
+    ).json()
     roll = client.post(
         "/api/rollouts",
         json={
@@ -340,6 +366,7 @@ def test_telemetry_snapshots_and_deterministic_regression_alerts(tmp_path: Path)
             "fallback_policy_id": "baseline-active",
             "fallback_policy_version": 1,
             "source_evaluation_id": ev["evaluation_id"],
+            "approval_id": appr["approval_id"],
             "collection_id": col["collection_id"],
             "routing_strategy": "fixed_small",
             "rollout_mode": "shadow",

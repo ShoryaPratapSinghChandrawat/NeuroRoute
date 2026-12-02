@@ -126,10 +126,10 @@ class PolicyApprovalService:
             return rec
         now_iso = datetime.now(UTC).isoformat()
         updated = rec.model_copy(update={"decision": "revoked", "updated_at": now_iso})
-        self.store.save_policy_approval(
-            updated.model_dump(mode="json"),
-            event_type="approval_revoked",
-            actor=req.actor_label.strip(),
+        self.store.revoke_approval_and_pause_rollouts_atomic(
+            approval_id=approval_id,
+            updated_approval=updated.model_dump(mode="json"),
+            actor_label=req.actor_label.strip(),
             reason=req.reason.strip(),
         )
         return updated

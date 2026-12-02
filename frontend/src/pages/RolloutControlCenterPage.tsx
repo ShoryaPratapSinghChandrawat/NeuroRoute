@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   advanceRollout,
   createRollout,
+  fetchApprovals,
   fetchPolicyAuditEvents,
   fetchPolicyEvaluations,
   fetchRolloutEvents,
@@ -16,6 +17,7 @@ import {
 import type {
   HealthResponse,
   LifecycleAuditEvent,
+  PolicyApprovalRecord,
   PolicyEvaluationSummary,
   RolloutEvent,
   RolloutMetricsSnapshot,
@@ -37,6 +39,8 @@ import { executionKindLabel, formatMetricOrUnavailable } from "../workloadHelper
 
 export function RolloutControlCenterPage({ health }: { health: HealthResponse | null }) {
   const [evaluations, setEvaluations] = useState<PolicyEvaluationSummary[]>([]);
+  const [approvals, setApprovals] = useState<PolicyApprovalRecord[]>([]);
+  const [selectedApprovalId, setSelectedApprovalId] = useState<string>("");
   const [collections, setCollections] = useState<WorkloadCollectionSummary[]>([]);
   const [rollouts, setRollouts] = useState<RolloutRecord[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -62,18 +66,24 @@ export function RolloutControlCenterPage({ health }: { health: HealthResponse | 
     setLoading(true);
     setPageError(null);
     try {
-      const [evRes, colRes, rollRes] = await Promise.all([
+      const [evRes, colRes, rollRes, apprRes] = await Promise.all([
         fetchPolicyEvaluations(),
         fetchWorkloadCollections(),
         fetchRollouts(),
+        fetchApprovals(),
       ]);
       const eligible = evRes.evaluations.filter((e) => e.overall_gate_status === "PASS");
+      const activeApprs = apprRes.approvals.filter((a) => a.decision === "approved");
       setEvaluations(eligible);
+      setApprovals(activeApprs);
       setCollections(colRes.collections);
       setRollouts(rollRes.rollouts);
 
       if (!sourceEvalId && eligible.length > 0) {
         setSourceEvalId(eligible[0].evaluation_id);
+      }
+      if (!selectedApprovalId && activeApprs.length > 0) {
+        setSelectedApprovalId(activeApprs[0].approval_id);
       }
 
       const targetId = keepRolloutId || activeRollout?.rollout_id || rollRes.rollouts[0]?.rollout_id;
@@ -116,6 +126,19 @@ export function RolloutControlCenterPage({ health }: { health: HealthResponse | 
       setPageError("Select an eligible PASSing policy evaluation first.");
       return;
     }
+    const matchingApproval = approvals.find(
+      (a) =>
+        a.approval_id === selectedApprovalId &&
+        a.source_evaluation_id === selectedEv.evaluation_id &&
+        a.decision === "approved",
+    );
+    if (!matchingApproval) {
+      setPageError(
+        "An active operator approval bound to this evaluation is mandatory. " +
+          "Approve the evaluation in Reliability Center first.",
+      );
+      return;
+    }
     setCreating(true);
     setPageError(null);
     setStatusMessage(null);
@@ -126,6 +149,7 @@ export function RolloutControlCenterPage({ health }: { health: HealthResponse | 
         fallback_policy_id: selectedEv.baseline_policy_id,
         fallback_policy_version: selectedEv.baseline_version,
         source_evaluation_id: selectedEv.evaluation_id,
+        approval_id: matchingApproval.approval_id,
         collection_id: selectedEv.collection_id,
         routing_strategy: selectedEv.routing_strategy,
         rollout_mode: rolloutMode,
@@ -280,6 +304,22 @@ export function RolloutControlCenterPage({ health }: { health: HealthResponse | 
                     {ev.candidate_policy_id} v{ev.candidate_version} on {ev.collection_name} (PASS)
                   </option>
                 ))}
+              </select>
+            </label>
+            <label>
+              Mandatory Operator Approval{" "}
+              <select
+                value={selectedApprovalId}
+                onChange={(e) => setSelectedApprovalId(e.target.value)}
+              >
+                <option value="">Select active approval...</option>
+                {approvals
+                  .filter((a) => !sourceEvalId || a.source_evaluation_id === sourceEvalId)
+                  .map((a) => (
+                    <option key={a.approval_id} value={a.approval_id}>
+                      {a.approval_id} ({a.approver_label})
+                    </option>
+                  ))}
               </select>
             </label>
             <label>

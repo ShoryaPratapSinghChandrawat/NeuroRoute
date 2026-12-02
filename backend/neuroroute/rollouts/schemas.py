@@ -65,6 +65,7 @@ class LifecycleAuditEvent(BaseModel):
     actor: str
     reason: str
     evaluation_id: str | None = None
+    approval_id: str | None = None
     rollout_id: str | None = None
     created_at: str
 
@@ -85,7 +86,7 @@ class RolloutCreateRequest(BaseModel):
     rollout_pct: RolloutStagePct = Field(default=5)
     cohort_seed: str = Field(default="default-cohort-v1", min_length=1, max_length=120)
     gate_id: str | None = None
-    approval_id: str | None = None
+    approval_id: str | None = None  # Validated as mandatory in create_rollout -> HTTP 409 if absent
     actor: str = Field(default="operator", min_length=1, max_length=80)
 
 
@@ -100,7 +101,7 @@ class RolloutRecord(BaseModel):
     fallback_policy_version: int
     fallback_policy_hash: str
     source_evaluation_id: str
-    approval_id: str | None = None
+    approval_id: str
     collection_id: str
     routing_strategy: PublicMode
     rollout_mode: RolloutMode

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -1612,3 +1613,639 @@ class RunStore:
         if status:
             items = [a for a in items if a.get("status") == status]
         return items
+
+    # ------------------------------------------------------------------
+    # Sprint 5: Atomic Job Claim/Complete/Cancel/Retry & Rollout/Approval CAS
+    # ------------------------------------------------------------------
+
+    def claim_next_queued_job(self) -> dict[str, Any] | None:
+        """Atomically claim the oldest queued job via BEGIN IMMEDIATE CAS."""
+        now_iso = datetime.now(UTC).isoformat()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """
+                SELECT job_id, record_json FROM evaluation_jobs
+                WHERE status = 'queued'
+                ORDER BY created_at ASC, rowid ASC
+                LIMIT 1
+                """
+            ).fetchone()
+            if row is None:
+                conn.commit()
+                return None
+            rec = json.loads(row["record_json"])
+            rec["status"] = "running"
+            rec["attempt_count"] = int(rec.get("attempt_count", 0)) + 1
+            rec["current_stage"] = "claimed"
+            rec["progress_pct"] = 5
+            rec["started_at"] = rec.get("started_at") or now_iso
+            cur = conn.execute(
+                """
+                UPDATE evaluation_jobs
+                SET status = 'running', record_json = ?
+                WHERE job_id = ? AND status = 'queued'
+                """,
+                (json.dumps(rec), rec["job_id"]),
+            )
+            if cur.rowcount == 0:
+                conn.rollback()
+                return None
+            conn.execute(
+                """
+                INSERT INTO evaluation_job_events (
+                    event_id, job_id, status, stage, message, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    f"jev_{uuid.uuid4().hex[:12]}",
+                    rec["job_id"],
+                    "running",
+                    "claimed",
+                    f"Worker claimed job (attempt {rec['attempt_count']}).",
+                    now_iso,
+                ),
+            )
+            conn.commit()
+            return rec
+
+    def update_running_job_progress(
+        self, job_id: str, progress_pct: int, current_stage: str, detail: str = ""
+    ) -> bool:
+        """Update progress only if the job is still in 'running' status."""
+        now_iso = datetime.now(UTC).isoformat()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT status, record_json FROM evaluation_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None or row["status"] != "running":
+                conn.rollback()
+                return False
+            rec = json.loads(row["record_json"])
+            rec["progress_pct"] = progress_pct
+            rec["current_stage"] = current_stage
+            cur = conn.execute(
+                """
+                UPDATE evaluation_jobs
+                SET record_json = ?
+                WHERE job_id = ? AND status = 'running'
+                """,
+                (json.dumps(rec), job_id),
+            )
+            if cur.rowcount == 0:
+                conn.rollback()
+                return False
+            conn.execute(
+                """
+                INSERT INTO evaluation_job_events (
+                    event_id, job_id, status, stage, message, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    f"jev_{uuid.uuid4().hex[:12]}",
+                    job_id,
+                    "running",
+                    current_stage,
+                    detail or current_stage,
+                    now_iso,
+                ),
+            )
+            conn.commit()
+            return True
+
+    def complete_job_atomic(
+        self,
+        job_id: str,
+        *,
+        new_status: str,
+        result_ref: dict[str, Any] | None = None,
+        error_detail: str | None = None,
+    ) -> bool:
+        """Atomically transition a 'running' job to 'succeeded' or 'failed'.
+
+        Returns False if the job was cancelled or otherwise no longer 'running',
+        guaranteeing a cancelled job can never be overwritten as succeeded.
+        """
+        now_iso = datetime.now(UTC).isoformat()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT status, record_json FROM evaluation_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None or row["status"] != "running":
+                conn.rollback()
+                return False
+            rec = json.loads(row["record_json"])
+            rec["status"] = new_status
+            rec["progress_pct"] = 100 if new_status == "succeeded" else rec.get("progress_pct", 0)
+            rec["current_stage"] = new_status
+            rec["result_ref"] = result_ref
+            rec["error_detail"] = error_detail
+            rec["completed_at"] = now_iso
+            cur = conn.execute(
+                """
+                UPDATE evaluation_jobs
+                SET status = ?, record_json = ?
+                WHERE job_id = ? AND status = 'running'
+                """,
+                (new_status, json.dumps(rec), job_id),
+            )
+            if cur.rowcount == 0:
+                conn.rollback()
+                return False
+            conn.execute(
+                """
+                INSERT INTO evaluation_job_events (
+                    event_id, job_id, status, stage, message, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    f"jev_{uuid.uuid4().hex[:12]}",
+                    job_id,
+                    new_status,
+                    new_status,
+                    error_detail or f"Job {new_status}.",
+                    now_iso,
+                ),
+            )
+            conn.commit()
+            return True
+
+    def cancel_job_atomic(self, job_id: str, actor: str, reason: str) -> dict[str, Any] | None:
+        """Atomically cancel a queued or running job via BEGIN IMMEDIATE CAS."""
+        now_iso = datetime.now(UTC).isoformat()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT status, record_json FROM evaluation_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                return None
+            if row["status"] not in ("queued", "running"):
+                conn.rollback()
+                raise ValueError(f"Cannot cancel job in terminal status '{row['status']}'.")
+            rec = json.loads(row["record_json"])
+            rec["status"] = "cancelled"
+            rec["current_stage"] = "cancelled"
+            rec["error_detail"] = f"Cancelled by {actor}: {reason}"
+            rec["completed_at"] = now_iso
+            cur = conn.execute(
+                """
+                UPDATE evaluation_jobs
+                SET status = 'cancelled', record_json = ?
+                WHERE job_id = ? AND status IN ('queued', 'running')
+                """,
+                (json.dumps(rec), job_id),
+            )
+            if cur.rowcount == 0:
+                conn.rollback()
+                raise ValueError("Concurrent job status change prevented cancellation.")
+            conn.execute(
+                """
+                INSERT INTO evaluation_job_events (
+                    event_id, job_id, status, stage, message, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    f"jev_{uuid.uuid4().hex[:12]}",
+                    job_id,
+                    "cancelled",
+                    "cancelled",
+                    f"Cancelled by {actor}: {reason}",
+                    now_iso,
+                ),
+            )
+            conn.commit()
+            return rec
+
+    def retry_interrupted_job_atomic(self, job_id: str) -> dict[str, Any] | None:
+        """Explicitly re-queue an interrupted job via BEGIN IMMEDIATE CAS."""
+        now_iso = datetime.now(UTC).isoformat()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT status, record_json FROM evaluation_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                return None
+            if row["status"] != "interrupted":
+                conn.rollback()
+                raise ValueError(
+                    f"Only 'interrupted' jobs can be retried (current status: '{row['status']}')."
+                )
+            rec = json.loads(row["record_json"])
+            rec["status"] = "queued"
+            rec["current_stage"] = "queued_for_retry"
+            rec["progress_pct"] = 0
+            rec["error_detail"] = None
+            rec["completed_at"] = None
+            cur = conn.execute(
+                """
+                UPDATE evaluation_jobs
+                SET status = 'queued', record_json = ?
+                WHERE job_id = ? AND status = 'interrupted'
+                """,
+                (json.dumps(rec), job_id),
+            )
+            if cur.rowcount == 0:
+                conn.rollback()
+                raise ValueError("Concurrent job status change prevented retry.")
+            conn.execute(
+                """
+                INSERT INTO evaluation_job_events (
+                    event_id, job_id, status, stage, message, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    f"jev_{uuid.uuid4().hex[:12]}",
+                    job_id,
+                    "queued",
+                    "queued_for_retry",
+                    "Explicitly re-queued after interruption.",
+                    now_iso,
+                ),
+            )
+            conn.commit()
+            return rec
+
+    def create_rollout_atomic(
+        self,
+        *,
+        rollout: dict[str, Any],
+        rollout_event: dict[str, Any],
+        policy_id: str,
+        policy_version: int,
+        policy_new_status: str | None = None,
+        policy_audit_events: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Atomically insert a rollout, its creation event, and policy lifecycle transitions."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                INSERT INTO rollouts (
+                    rollout_id, policy_id, policy_version, status, rollout_pct,
+                    record_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rollout["rollout_id"],
+                    rollout["policy_id"],
+                    int(rollout["policy_version"]),
+                    rollout["status"],
+                    int(rollout["rollout_pct"]),
+                    json.dumps(rollout),
+                    rollout["created_at"],
+                    rollout["updated_at"],
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO rollout_events (
+                    event_id, rollout_id, event_type, event_json, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    rollout_event["event_id"],
+                    rollout_event["rollout_id"],
+                    rollout_event["event_type"],
+                    json.dumps(rollout_event),
+                    rollout_event["created_at"],
+                ),
+            )
+            if policy_new_status is not None:
+                conn.execute(
+                    """
+                    UPDATE routing_policy_versions
+                    SET status = ?
+                    WHERE policy_id = ? AND version = ?
+                    """,
+                    (policy_new_status, policy_id, int(policy_version)),
+                )
+            for audit_ev in policy_audit_events or []:
+                conn.execute(
+                    """
+                    INSERT INTO policy_audit_events (
+                        event_id, policy_id, version, previous_state, new_state,
+                        actor, reason, evaluation_id, rollout_id, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        audit_ev["event_id"],
+                        audit_ev["policy_id"],
+                        int(audit_ev["version"]),
+                        audit_ev["previous_state"],
+                        audit_ev["new_state"],
+                        audit_ev["actor"],
+                        audit_ev["reason"],
+                        audit_ev.get("evaluation_id"),
+                        audit_ev.get("rollout_id"),
+                        audit_ev["created_at"],
+                    ),
+                )
+            conn.commit()
+
+    def commit_rollout_simulation_atomic(
+        self,
+        *,
+        expected_status: str,
+        expected_updated_at: str,
+        simulation: dict[str, Any],
+        updated_rollout: dict[str, Any],
+        rollout_event: dict[str, Any],
+        telemetry_snapshot: dict[str, Any],
+        policy_new_status: str | None = None,
+        policy_audit_event: dict[str, Any] | None = None,
+    ) -> bool:
+        """Atomically commit simulation + CAS rollout update + telemetry + optional auto-pause.
+
+        Returns False if the rollout status or updated_at changed concurrently
+        (e.g. due to a rollback, pause, or approval revocation).
+        """
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute(
+                """
+                UPDATE rollouts
+                SET status = ?, rollout_pct = ?, record_json = ?, updated_at = ?
+                WHERE rollout_id = ? AND status = ? AND updated_at = ?
+                """,
+                (
+                    updated_rollout["status"],
+                    int(updated_rollout["rollout_pct"]),
+                    json.dumps(updated_rollout),
+                    updated_rollout["updated_at"],
+                    updated_rollout["rollout_id"],
+                    expected_status,
+                    expected_updated_at,
+                ),
+            )
+            if cur.rowcount == 0:
+                conn.rollback()
+                return False
+
+            conn.execute(
+                """
+                INSERT INTO rollout_simulations (
+                    simulation_id, rollout_id, overall_gate_status, detail_json, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    simulation["simulation_id"],
+                    simulation["rollout_id"],
+                    simulation["overall_gate_status"],
+                    json.dumps(simulation),
+                    simulation["created_at"],
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO rollout_events (
+                    event_id, rollout_id, event_type, event_json, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    rollout_event["event_id"],
+                    rollout_event["rollout_id"],
+                    rollout_event["event_type"],
+                    json.dumps(rollout_event),
+                    rollout_event["created_at"],
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO rollout_telemetry_snapshots (
+                    snapshot_id, rollout_id, simulation_id, snapshot_json, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    telemetry_snapshot["snapshot_id"],
+                    telemetry_snapshot["rollout_id"],
+                    telemetry_snapshot["simulation_id"],
+                    json.dumps(telemetry_snapshot),
+                    telemetry_snapshot["created_at"],
+                ),
+            )
+            if policy_new_status is not None and policy_audit_event is not None:
+                conn.execute(
+                    """
+                    UPDATE routing_policy_versions
+                    SET status = ?
+                    WHERE policy_id = ? AND version = ?
+                    """,
+                    (
+                        policy_new_status,
+                        updated_rollout["policy_id"],
+                        int(updated_rollout["policy_version"]),
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO policy_audit_events (
+                        event_id, policy_id, version, previous_state, new_state,
+                        actor, reason, evaluation_id, rollout_id, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        policy_audit_event["event_id"],
+                        policy_audit_event["policy_id"],
+                        int(policy_audit_event["version"]),
+                        policy_audit_event["previous_state"],
+                        policy_audit_event["new_state"],
+                        policy_audit_event["actor"],
+                        policy_audit_event["reason"],
+                        policy_audit_event.get("evaluation_id"),
+                        policy_audit_event.get("rollout_id"),
+                        policy_audit_event["created_at"],
+                    ),
+                )
+            conn.commit()
+            return True
+
+    def revoke_approval_and_pause_rollouts_atomic(
+        self,
+        *,
+        approval_id: str,
+        updated_approval: dict[str, Any],
+        actor_label: str,
+        reason: str,
+    ) -> list[str]:
+        """Atomically revoke an approval and pause any active associated rollouts."""
+        now_iso = updated_approval["updated_at"]
+        paused_rollout_ids: list[str] = []
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                UPDATE policy_approvals
+                SET decision = ?, record_json = ?, updated_at = ?
+                WHERE approval_id = ?
+                """,
+                (
+                    updated_approval["decision"],
+                    json.dumps(updated_approval),
+                    now_iso,
+                    approval_id,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO policy_approval_events (
+                    approval_id, event_type, actor, reason, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (approval_id, "approval_revoked", actor_label, reason, now_iso),
+            )
+
+            rows = conn.execute("SELECT rollout_id, status, record_json FROM rollouts").fetchall()
+            for r in rows:
+                rec = json.loads(r["record_json"])
+                if rec.get("approval_id") != approval_id:
+                    continue
+                if rec["status"] in ("shadow_configured", "canary_configured"):
+                    prev_status = rec["status"]
+                    pause_reason = f"Approval {approval_id} revoked by {actor_label}: {reason}"
+                    rec["status"] = "paused"
+                    rec["pause_reason"] = pause_reason
+                    rec["updated_at"] = now_iso
+                    conn.execute(
+                        """
+                        UPDATE rollouts
+                        SET status = 'paused', record_json = ?, updated_at = ?
+                        WHERE rollout_id = ?
+                        """,
+                        (json.dumps(rec), now_iso, rec["rollout_id"]),
+                    )
+                    rev = {
+                        "event_id": f"rev_{uuid.uuid4().hex[:12]}",
+                        "rollout_id": rec["rollout_id"],
+                        "event_type": "approval_revoked_auto_pause",
+                        "previous_status": prev_status,
+                        "new_status": "paused",
+                        "rollout_pct": int(rec["rollout_pct"]),
+                        "actor": actor_label,
+                        "reason": pause_reason,
+                        "metadata": {"approval_id": approval_id},
+                        "created_at": now_iso,
+                    }
+                    conn.execute(
+                        """
+                        INSERT INTO rollout_events (
+                            event_id, rollout_id, event_type, event_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (
+                            rev["event_id"],
+                            rev["rollout_id"],
+                            rev["event_type"],
+                            json.dumps(rev),
+                            now_iso,
+                        ),
+                    )
+                    pol_row = conn.execute(
+                        """
+                        SELECT status FROM routing_policy_versions
+                        WHERE policy_id = ? AND version = ?
+                        """,
+                        (rec["policy_id"], int(rec["policy_version"])),
+                    ).fetchone()
+                    if pol_row and pol_row["status"] in ("shadow_configured", "canary_configured"):
+                        conn.execute(
+                            """
+                            UPDATE routing_policy_versions
+                            SET status = 'paused'
+                            WHERE policy_id = ? AND version = ?
+                            """,
+                            (rec["policy_id"], int(rec["policy_version"])),
+                        )
+                        paud = {
+                            "event_id": f"paud_{uuid.uuid4().hex[:12]}",
+                            "policy_id": rec["policy_id"],
+                            "version": int(rec["policy_version"]),
+                            "previous_state": pol_row["status"],
+                            "new_state": "paused",
+                            "actor": actor_label,
+                            "reason": pause_reason,
+                            "rollout_id": rec["rollout_id"],
+                            "created_at": now_iso,
+                        }
+                        conn.execute(
+                            """
+                            INSERT INTO policy_audit_events (
+                                event_id, policy_id, version, previous_state, new_state,
+                                actor, reason, evaluation_id, rollout_id, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                paud["event_id"],
+                                paud["policy_id"],
+                                int(paud["version"]),
+                                paud["previous_state"],
+                                paud["new_state"],
+                                paud["actor"],
+                                paud["reason"],
+                                paud.get("evaluation_id"),
+                                paud.get("rollout_id"),
+                                now_iso,
+                            ),
+                        )
+                    paused_rollout_ids.append(rec["rollout_id"])
+            conn.commit()
+        return paused_rollout_ids
+
+    def save_regression_alert_dedup_atomic(
+        self,
+        alert: dict[str, Any],
+        *,
+        event_type: str,
+        actor: str,
+        note: str,
+    ) -> bool:
+        """Atomically insert a regression alert only if no unresolved alert exists for dedup_key."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                """
+                SELECT alert_id FROM regression_alerts
+                WHERE rollout_id = ? AND dedup_key = ? AND status IN ('open', 'acknowledged')
+                LIMIT 1
+                """,
+                (alert["rollout_id"], alert["dedup_key"]),
+            ).fetchone()
+            if existing is not None:
+                conn.commit()
+                return False
+            conn.execute(
+                """
+                INSERT INTO regression_alerts (
+                    alert_id, rollout_id, dedup_key, status, alert_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    alert["alert_id"],
+                    alert["rollout_id"],
+                    alert["dedup_key"],
+                    alert["status"],
+                    json.dumps(alert),
+                    alert["created_at"],
+                    alert["updated_at"],
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO regression_alert_events (
+                    alert_id, event_type, actor, note, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (alert["alert_id"], event_type, actor, note, alert["updated_at"]),
+            )
+            conn.commit()
+            return True
+

@@ -161,13 +161,19 @@ def build_rollouts_router(
         body: dict[str, Any] | None = Body(default=None),
     ) -> RolloutSimulationResult:
         overrides: PromotionGateConfig | None = None
+        actor = "operator"
         if body:
-            raw_gate = body.get("gate_overrides", body)
+            if isinstance(body.get("actor"), str) and body["actor"].strip():
+                actor = body["actor"].strip()
+            raw_gate = body.get("gate_overrides")
+            if raw_gate is None and "gate_id" in body:
+                raw_gate = body
             if isinstance(raw_gate, dict) and raw_gate:
                 overrides = PromotionGateConfig.model_validate(raw_gate)
         try:
             return await service.simulate_rollout(
                 rollout_id,
+                actor=actor,
                 gate_overrides=overrides,
             )
         except LookupError as exc:

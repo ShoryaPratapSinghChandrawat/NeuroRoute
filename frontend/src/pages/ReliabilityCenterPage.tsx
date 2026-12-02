@@ -5,11 +5,14 @@ import {
   createApproval,
   fetchApprovals,
   fetchEvaluationJobs,
+  fetchPolicies,
   fetchPolicyEvaluations,
   fetchRegressionAlerts,
   fetchRollouts,
   fetchRolloutTelemetry,
+  fetchWorkloadCollections,
   resolveRegressionAlert,
+  retryEvaluationJob,
   revokeApproval,
   submitEvaluationJob,
 } from "../api";
@@ -17,9 +20,12 @@ import type {
   EvaluationJobRecord,
   PolicyApprovalRecord,
   PolicyEvaluationSummary,
+  PolicySummary,
   RegressionAlert,
   RolloutRecord,
+  RouteMode,
   TelemetrySnapshot,
+  WorkloadCollectionSummary,
 } from "../types";
 import {
   alertStatusBadgeClass,
@@ -28,9 +34,20 @@ import {
   jobStatusBadgeClass,
 } from "./reliabilityHelpers";
 
+const STRATEGIES: RouteMode[] = [
+  "adaptive",
+  "static_rules",
+  "fixed_small",
+  "fixed_medium",
+  "fixed_large",
+  "fixed_max",
+];
+
 export function ReliabilityCenterPage() {
   const [approvals, setApprovals] = useState<PolicyApprovalRecord[]>([]);
   const [evaluations, setEvaluations] = useState<PolicyEvaluationSummary[]>([]);
+  const [collections, setCollections] = useState<WorkloadCollectionSummary[]>([]);
+  const [policies, setPolicies] = useState<PolicySummary[]>([]);
   const [jobs, setJobs] = useState<EvaluationJobRecord[]>([]);
   const [rollouts, setRollouts] = useState<RolloutRecord[]>([]);
   const [selectedRolloutId, setSelectedRolloutId] = useState<string>("");
@@ -46,21 +63,33 @@ export function ReliabilityCenterPage() {
     "Verified offline mock evaluation metrics.",
   );
 
+  // Real Async Policy Evaluation Job form state (Sprint 5)
+  const [jobCollectionId, setJobCollectionId] = useState<string>("");
+  const [jobBaselinePolicyId, setJobBaselinePolicyId] = useState<string>("baseline-active");
+  const [jobCandidatePolicyId, setJobCandidatePolicyId] = useState<string>("");
+  const [jobStrategy, setJobStrategy] = useState<RouteMode>("adaptive");
+  const [jobIdempotencyKey, setJobIdempotencyKey] = useState<string>("");
+
   const loadAll = useCallback(async () => {
     try {
       setError(null);
-      const [apprRes, evalRes, jobRes, rollRes, alertRes] = await Promise.all([
+      const [apprRes, evalRes, jobRes, rollRes, alertRes, colRes, polRes] = await Promise.all([
         fetchApprovals(),
         fetchPolicyEvaluations(),
         fetchEvaluationJobs(),
         fetchRollouts(),
         fetchRegressionAlerts(),
+        fetchWorkloadCollections(),
+        fetchPolicies(),
       ]);
       setApprovals(apprRes.approvals);
       setEvaluations(evalRes.evaluations);
       setJobs(jobRes.jobs);
       setRollouts(rollRes.rollouts);
       setAlerts(alertRes.alerts);
+      setCollections(colRes.collections);
+      setPolicies(polRes.policies);
+
       if (!sourceEvalId && evalRes.evaluations.length > 0) {
         const passEval = evalRes.evaluations.find((e) => e.overall_gate_status === "PASS");
         setSourceEvalId((passEval ?? evalRes.evaluations[0]).evaluation_id);
@@ -68,10 +97,17 @@ export function ReliabilityCenterPage() {
       if (!selectedRolloutId && rollRes.rollouts.length > 0) {
         setSelectedRolloutId(rollRes.rollouts[0].rollout_id);
       }
+      if (!jobCollectionId && colRes.collections.length > 0) {
+        setJobCollectionId(colRes.collections[0].collection_id);
+      }
+      if (!jobCandidatePolicyId && polRes.policies.length > 0) {
+        const nonBase = polRes.policies.find((p) => p.policy_id !== "baseline-active");
+        setJobCandidatePolicyId((nonBase ?? polRes.policies[0]).policy_id);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load Reliability Center data.");
     }
-  }, [selectedRolloutId, sourceEvalId]);
+  }, [jobCandidatePolicyId, jobCollectionId, selectedRolloutId, sourceEvalId]);
 
   useEffect(() => {
     void loadAll();
@@ -118,12 +154,24 @@ export function ReliabilityCenterPage() {
   }
 
   async function handleSubmitJob() {
+    if (!jobCollectionId || !jobCandidatePolicyId) return;
     setBusy(true);
     try {
+      const basePol = policies.find((p) => p.policy_id === jobBaselinePolicyId);
+      const candPol = policies.find((p) => p.policy_id === jobCandidatePolicyId);
       await submitEvaluationJob({
         job_type: "policy_evaluation",
-        payload: { source: "reliability_center_ui" },
+        payload: {
+          collection_id: jobCollectionId,
+          baseline_policy_id: jobBaselinePolicyId,
+          baseline_version: basePol?.latest_version ?? 1,
+          candidate_policy_id: jobCandidatePolicyId,
+          candidate_version: candPol?.latest_version ?? 1,
+          routing_strategy: jobStrategy,
+        },
+        idempotency_key: jobIdempotencyKey.trim() || undefined,
       });
+      setJobIdempotencyKey("");
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to submit async evaluation job.");
@@ -139,6 +187,18 @@ export function ReliabilityCenterPage() {
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to cancel job.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRetryJob(jobId: string) {
+    setBusy(true);
+    try {
+      await retryEvaluationJob(jobId);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to retry interrupted job.");
     } finally {
       setBusy(false);
     }
@@ -176,9 +236,10 @@ export function ReliabilityCenterPage() {
             <span className="mr-2 rounded bg-amber-500/20 px-2 py-0.5 font-mono text-xs font-semibold text-amber-300">
               SIMULATED / OFFLINE
             </span>
-            <strong>Reliability & Governance Center (Sprint 4)</strong> — Mock-only offline
-            governance. Paid dispatch remains blocked. Approvals use{" "}
-            <code className="text-amber-300">local_operator_self_assertion</code> (not SSO/RBAC).
+            <strong>Reliability & Governance Center (Sprint 5)</strong> — Mock-only offline
+            governance with live single-process SQLite worker. Paid dispatch remains blocked.
+            Approvals use <code className="text-amber-300">local_operator_self_assertion</code>{" "}
+            (not SSO/RBAC).
           </div>
           <button
             type="button"
@@ -199,7 +260,7 @@ export function ReliabilityCenterPage() {
       {/* Operator Approvals */}
       <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-4">
         <h2 className="text-base font-semibold text-slate-100">
-          1. Operator Approvals (Evidence-Bound)
+          1. Mandatory Operator Approvals (Evidence-Bound)
         </h2>
         <div className="grid gap-3 md:grid-cols-3">
           <label className="text-xs text-slate-400">
@@ -291,7 +352,7 @@ export function ReliabilityCenterPage() {
                         onClick={() => void handleRevoke(a.approval_id)}
                         className="rounded border border-amber-700 px-2 py-0.5 text-[11px] text-amber-300 hover:bg-amber-950"
                       >
-                        Revoke
+                        Revoke (Pauses Rollouts)
                       </button>
                     )}
                   </td>
@@ -310,18 +371,87 @@ export function ReliabilityCenterPage() {
       </section>
 
       {/* Durable Async Evaluation Jobs */}
-      <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-base font-semibold text-slate-100">
-            2. Durable Asynchronous Evaluation Jobs (SQLite-Backed)
-          </h2>
+      <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-4">
+        <h2 className="text-base font-semibold text-slate-100">
+          2. Durable Asynchronous Evaluation Jobs (Single-Process SQLite Worker)
+        </h2>
+        <div className="grid gap-3 md:grid-cols-5">
+          <label className="text-xs text-slate-400">
+            Workload Collection
+            <select
+              value={jobCollectionId}
+              onChange={(e) => setJobCollectionId(e.target.value)}
+              className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
+            >
+              <option value="">Select collection...</option>
+              {collections.map((c) => (
+                <option key={c.collection_id} value={c.collection_id}>
+                  {c.name} ({c.record_count})
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="text-xs text-slate-400">
+            Baseline Policy
+            <select
+              value={jobBaselinePolicyId}
+              onChange={(e) => setJobBaselinePolicyId(e.target.value)}
+              className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
+            >
+              {policies.map((p) => (
+                <option key={p.policy_id} value={p.policy_id}>
+                  {p.name} (v{p.latest_version})
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="text-xs text-slate-400">
+            Candidate Policy
+            <select
+              value={jobCandidatePolicyId}
+              onChange={(e) => setJobCandidatePolicyId(e.target.value)}
+              className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
+            >
+              <option value="">Select candidate...</option>
+              {policies.map((p) => (
+                <option key={p.policy_id} value={p.policy_id}>
+                  {p.name} (v{p.latest_version})
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="text-xs text-slate-400">
+            Routing Strategy
+            <select
+              value={jobStrategy}
+              onChange={(e) => setJobStrategy(e.target.value as RouteMode)}
+              className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
+            >
+              {STRATEGIES.map((s) => (
+                <option key={s} value={s}>
+                  {s}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="text-xs text-slate-400">
+            Idempotency Key (Optional)
+            <input
+              value={jobIdempotencyKey}
+              onChange={(e) => setJobIdempotencyKey(e.target.value)}
+              placeholder="e.g. eval-run-01"
+              className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
+            />
+          </label>
+        </div>
+        <div>
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || !jobCollectionId || !jobCandidatePolicyId}
             onClick={() => void handleSubmitJob()}
             className="rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
           >
-            Submit Async Job (HTTP 202)
+            Submit Async Policy Evaluation (HTTP 202)
           </button>
         </div>
         <div className="overflow-x-auto">
@@ -332,7 +462,7 @@ export function ReliabilityCenterPage() {
                 <th className="py-2 pr-3">Type</th>
                 <th className="py-2 pr-3">Status</th>
                 <th className="py-2 pr-3">Progress</th>
-                <th className="py-2 pr-3">Created</th>
+                <th className="py-2 pr-3">Result / Error</th>
                 <th className="py-2">Action</th>
               </tr>
             </thead>
@@ -348,9 +478,15 @@ export function ReliabilityCenterPage() {
                       {j.status}
                     </span>
                   </td>
-                  <td className="py-2 pr-3">{j.progress_pct}%</td>
-                  <td className="py-2 pr-3 text-slate-400">{j.created_at}</td>
-                  <td className="py-2">
+                  <td className="py-2 pr-3">
+                    {j.progress_pct}% ({j.current_stage})
+                  </td>
+                  <td className="py-2 pr-3 font-mono text-[11px] text-slate-400">
+                    {j.result_ref
+                      ? JSON.stringify(j.result_ref)
+                      : j.error_detail || j.error_message || "—"}
+                  </td>
+                  <td className="py-2 flex gap-1.5">
                     {(j.status === "queued" || j.status === "running") && (
                       <button
                         type="button"
@@ -359,6 +495,16 @@ export function ReliabilityCenterPage() {
                         className="rounded border border-rose-700 px-2 py-0.5 text-[11px] text-rose-300 hover:bg-rose-950"
                       >
                         Cancel
+                      </button>
+                    )}
+                    {j.status === "interrupted" && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleRetryJob(j.job_id)}
+                        className="rounded border border-sky-700 px-2 py-0.5 text-[11px] text-sky-300 hover:bg-sky-950"
+                      >
+                        Retry
                       </button>
                     )}
                   </td>
@@ -381,7 +527,7 @@ export function ReliabilityCenterPage() {
         <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-base font-semibold text-slate-100">
-              3. Historical Telemetry Snapshots
+              3. Historical Telemetry (Baseline vs Candidate)
             </h2>
             <select
               value={selectedRolloutId}
@@ -400,24 +546,36 @@ export function ReliabilityCenterPage() {
             <table className="w-full text-left text-xs text-slate-300">
               <thead className="border-b border-slate-800 text-slate-400">
                 <tr>
-                  <th className="py-2 pr-2">Snapshot</th>
                   <th className="py-2 pr-2">Pct</th>
+                  <th className="py-2 pr-2">Cohorts (B/C)</th>
+                  <th className="py-2 pr-2">Cost (B/C)</th>
                   <th className="py-2 pr-2">Gate</th>
-                  <th className="py-2">Auto-Paused</th>
+                  <th className="py-2">Paused</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
                 {snapshots.map((s) => (
                   <tr key={s.snapshot_id}>
-                    <td className="py-2 pr-2 font-mono">{s.snapshot_id}</td>
                     <td className="py-2 pr-2">{s.rollout_pct}%</td>
+                    <td className="py-2 pr-2">
+                      {s.baseline_cohort_size ?? "—"} / {s.candidate_cohort_size ?? "—"}
+                    </td>
+                    <td className="py-2 pr-2 font-mono">
+                      {s.baseline_mean_cost_units != null
+                        ? s.baseline_mean_cost_units.toFixed(2)
+                        : "—"}{" "}
+                      /{" "}
+                      {s.candidate_mean_cost_units != null
+                        ? s.candidate_mean_cost_units.toFixed(2)
+                        : "—"}
+                    </td>
                     <td className="py-2 pr-2">{s.overall_gate_status}</td>
                     <td className="py-2">{s.auto_paused ? "Yes" : "No"}</td>
                   </tr>
                 ))}
                 {snapshots.length === 0 && (
                   <tr>
-                    <td colSpan={4} className="py-3 text-slate-500">
+                    <td colSpan={5} className="py-3 text-slate-500">
                       No telemetry snapshots for the selected rollout.
                     </td>
                   </tr>

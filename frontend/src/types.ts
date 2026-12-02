@@ -498,6 +498,7 @@ export interface RolloutRecord {
   fallback_policy_version: number;
   fallback_policy_hash: string;
   source_evaluation_id: string;
+  approval_id?: string;
   collection_id: string;
   routing_strategy: RouteMode;
   rollout_mode: RolloutMode;
@@ -639,6 +640,7 @@ export interface EvaluationJobRecord {
   execution_kind: "simulated_mock" | "live_provider";
   payload: Record<string, unknown>;
   result_ref?: Record<string, unknown> | null;
+  error_detail?: string | null;
   error_message?: string | null;
   created_at: string;
   started_at?: string | null;
@@ -657,6 +659,8 @@ export interface TelemetrySnapshot {
   collection_hash: string;
   rollout_pct: number;
   overall_gate_status: GateOutcomeStatus;
+  baseline_cohort_size?: number;
+  candidate_cohort_size?: number;
   baseline_mean_latency_ms?: number | null;
   candidate_mean_latency_ms?: number | null;
   baseline_mean_cost_units?: number | null;

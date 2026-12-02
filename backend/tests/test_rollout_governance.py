@@ -38,6 +38,8 @@ def _make_isolated_client(tmp_path: Path) -> TestClient:
                 "/api/policy-lifecycle",
                 "/api/policy-applicability",
                 "/api/rollouts",
+                "/api/approvals",
+                "/api/alerts",
             )
         )
     ]
@@ -207,6 +209,17 @@ def test_full_lifecycle_rollout_simulation_auto_pause_and_idempotent_rollback(
     ).json()
     assert ev["overall_gate_status"] == "PASS"
 
+    # Sprint 5: Create mandatory operator approval bound to the passing evaluation
+    appr = client.post(
+        "/api/approvals",
+        json={
+            "source_evaluation_id": ev["evaluation_id"],
+            "decision": "approved",
+            "approver_label": "sprint3-tester",
+            "reason": "Approved offline mock evaluation",
+        },
+    ).json()
+
     # Create simulated shadow rollout
     r_roll = client.post(
         "/api/rollouts",
@@ -215,8 +228,9 @@ def test_full_lifecycle_rollout_simulation_auto_pause_and_idempotent_rollback(
             "policy_version": 1,
             "fallback_policy_id": "baseline-active",
             "fallback_policy_version": 1,
-                "source_evaluation_id": ev["evaluation_id"],
-                "collection_id": col["collection_id"],
+            "source_evaluation_id": ev["evaluation_id"],
+            "approval_id": appr["approval_id"],
+            "collection_id": col["collection_id"],
                 "routing_strategy": "fixed_small",
                 "rollout_mode": "shadow",
             "rollout_pct": 5,

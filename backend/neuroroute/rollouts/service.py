@@ -254,25 +254,34 @@ class RolloutGovernanceService:
                 f"Source evaluation must have status PASS (got {ev_raw['overall_gate_status']})."
             )
 
-        # Validate approval record if supplied
-        if req.approval_id is not None:
-            appr = self.store.get_policy_approval(req.approval_id)
-            if appr is None:
-                raise LookupError(f"Approval '{req.approval_id}' not found.")
-            if appr["decision"] != "approved":
-                raise ValueError(
-                    f"Approval '{req.approval_id}' is not active (decision='{appr['decision']}')."
-                )
-            if (
-                appr["source_evaluation_id"] != req.source_evaluation_id
-                or appr["policy_id"] != req.policy_id
-                or int(appr["policy_version"]) != req.policy_version
-                or appr["policy_hash"] != cand_raw["content_sha256"]
-                or appr["collection_id"] != req.collection_id
-                or appr["collection_hash"] != col_raw["content_sha256"]
-                or appr["routing_strategy"] != req.routing_strategy
-            ):
-                raise ValueError("Approval evidence does not match rollout parameters.")
+        # Sprint 5: Mandatory operator approval validation (HTTP 409 if missing/revoked/mismatched)
+        if not req.approval_id:
+            raise ValueError(
+                "Operator approval_id is mandatory for rollout creation. "
+                "Create an approval bound to the source evaluation first."
+            )
+        appr = self.store.get_policy_approval(req.approval_id)
+        if appr is None:
+            raise ValueError(f"Approval '{req.approval_id}' not found.")
+        if appr["decision"] != "approved":
+            raise ValueError(
+                f"Approval '{req.approval_id}' is not active (decision='{appr['decision']}')."
+            )
+        if (
+            appr["source_evaluation_id"] != req.source_evaluation_id
+            or appr["policy_id"] != req.policy_id
+            or int(appr["policy_version"]) != req.policy_version
+            or appr["policy_hash"] != cand_raw["content_sha256"]
+            or appr["baseline_policy_id"] != req.fallback_policy_id
+            or int(appr["baseline_version"]) != req.fallback_policy_version
+            or appr["baseline_hash"] != fb_raw["content_sha256"]
+            or appr["collection_id"] != req.collection_id
+            or appr["collection_hash"] != col_raw["content_sha256"]
+            or appr["routing_strategy"] != req.routing_strategy
+            or appr["execution_kind"] != "simulated_mock"
+            or appr["gate_status"] != "PASS"
+        ):
+            raise ValueError("Approval evidence does not match rollout parameters.")
 
         if req.gate_id:
             g_raw = self.store.get_promotion_gate(req.gate_id)
@@ -288,42 +297,75 @@ class RolloutGovernanceService:
             "shadow_configured" if req.rollout_mode == "shadow" else "canary_configured"
         )
 
-        # Auto-advance policy lifecycle cleanly if evaluated -> approved_for_shadow -> configured
+        # Build atomic policy lifecycle transitions backed by validated approval_id
         cur_status = str(cand_raw["status"])
+        policy_audit_events: list[dict[str, Any]] = []
+        target_policy_status: str | None = None
+
         if cur_status == "evaluated":
-            self.transition_policy_state(
-                policy_id=req.policy_id,
-                version=req.policy_version,
-                target_state="approved_for_shadow",
-                actor=req.actor,
-                reason=f"Approved from passing evaluation {req.source_evaluation_id}",
-                evaluation_id=req.source_evaluation_id,
-                rollout_id=rollout_id,
+            policy_audit_events.append(
+                LifecycleAuditEvent(
+                    event_id=f"paud_{uuid.uuid4().hex[:12]}",
+                    policy_id=req.policy_id,
+                    version=req.policy_version,
+                    previous_state="evaluated",
+                    new_state="approved_for_shadow",
+                    actor=req.actor,
+                    reason=(
+                        f"Approved via {req.approval_id} from passing evaluation "
+                        f"{req.source_evaluation_id}"
+                    ),
+                    evaluation_id=req.source_evaluation_id,
+                    approval_id=req.approval_id,
+                    rollout_id=rollout_id,
+                    created_at=now_iso,
+                ).model_dump(mode="json")
             )
             cur_status = "approved_for_shadow"
+            target_policy_status = "approved_for_shadow"
 
         if cur_status == "approved_for_shadow":
-            self.transition_policy_state(
-                policy_id=req.policy_id,
-                version=req.policy_version,
-                target_state="shadow_configured",
-                actor=req.actor,
-                reason=f"Configured simulated rollout {rollout_id}",
-                evaluation_id=req.source_evaluation_id,
-                rollout_id=rollout_id,
+            policy_audit_events.append(
+                LifecycleAuditEvent(
+                    event_id=f"paud_{uuid.uuid4().hex[:12]}",
+                    policy_id=req.policy_id,
+                    version=req.policy_version,
+                    previous_state="approved_for_shadow",
+                    new_state="shadow_configured",
+                    actor=req.actor,
+                    reason=(
+                        f"Configured simulated rollout {rollout_id} "
+                        f"(approval {req.approval_id})"
+                    ),
+                    evaluation_id=req.source_evaluation_id,
+                    approval_id=req.approval_id,
+                    rollout_id=rollout_id,
+                    created_at=now_iso,
+                ).model_dump(mode="json")
             )
             cur_status = "shadow_configured"
+            target_policy_status = "shadow_configured"
 
         if req.rollout_mode == "canary" and cur_status == "shadow_configured":
-            self.transition_policy_state(
-                policy_id=req.policy_id,
-                version=req.policy_version,
-                target_state="canary_configured",
-                actor=req.actor,
-                reason=f"Configured simulated canary rollout {rollout_id} at {req.rollout_pct}%",
-                evaluation_id=req.source_evaluation_id,
-                rollout_id=rollout_id,
+            policy_audit_events.append(
+                LifecycleAuditEvent(
+                    event_id=f"paud_{uuid.uuid4().hex[:12]}",
+                    policy_id=req.policy_id,
+                    version=req.policy_version,
+                    previous_state="shadow_configured",
+                    new_state="canary_configured",
+                    actor=req.actor,
+                    reason=(
+                        f"Configured simulated canary rollout {rollout_id} at {req.rollout_pct}% "
+                        f"(approval {req.approval_id})"
+                    ),
+                    evaluation_id=req.source_evaluation_id,
+                    approval_id=req.approval_id,
+                    rollout_id=rollout_id,
+                    created_at=now_iso,
+                ).model_dump(mode="json")
             )
+            target_policy_status = "canary_configured"
 
         record = RolloutRecord(
             rollout_id=rollout_id,
@@ -356,14 +398,31 @@ class RolloutGovernanceService:
             rollout_pct=req.rollout_pct,
             actor=req.actor,
             reason=f"Created simulated {req.rollout_mode} rollout at {req.rollout_pct}%.",
-            metadata={"source_evaluation_id": req.source_evaluation_id},
+            metadata={
+                "source_evaluation_id": req.source_evaluation_id,
+                "approval_id": req.approval_id,
+            },
             created_at=now_iso,
         )
-        self.store.save_rollout_with_event(
-            record.model_dump(mode="json"),
-            init_event.model_dump(mode="json"),
+        self.store.create_rollout_atomic(
+            rollout=record.model_dump(mode="json"),
+            rollout_event=init_event.model_dump(mode="json"),
+            policy_id=req.policy_id,
+            policy_version=req.policy_version,
+            policy_new_status=target_policy_status,
+            policy_audit_events=policy_audit_events,
         )
         return record
+
+    def _require_active_approval(self, rollout: RolloutRecord) -> None:
+        """Revalidate that the rollout's bound approval is still active (not revoked)."""
+        appr = self.store.get_policy_approval(rollout.approval_id)
+        if appr is None or appr["decision"] != "approved":
+            decision = appr["decision"] if appr else "missing"
+            raise ValueError(
+                f"Rollout '{rollout.rollout_id}' cannot proceed: bound approval "
+                f"'{rollout.approval_id}' is '{decision}' (must be 'approved')."
+            )
 
     async def simulate_rollout(
         self,
@@ -381,6 +440,7 @@ class RolloutGovernanceService:
         rollout = RolloutRecord.model_validate(raw)
         if rollout.status == "rolled_back":
             raise ValueError("Cannot simulate a rollout that has already been rolled back.")
+        self._require_active_approval(rollout)
 
         col_raw = self.store.get_workload_collection(rollout.collection_id)
         if col_raw is None:
@@ -549,28 +609,43 @@ class RolloutGovernanceService:
             metadata={"simulation_id": sim_id, "gate_status": overall_gate_status},
             created_at=now_iso,
         )
-        self.store.save_rollout_simulation(
-            sim_result.model_dump(mode="json"),
-            updated_rollout.model_dump(mode="json"),
-            ev.model_dump(mode="json"),
-        )
-        # Sprint 4: Persist append-only telemetry snapshot & deterministic regression alerts
-        self.store.save_telemetry_snapshot(
-            build_telemetry_snapshot(updated_rollout, sim_result).model_dump(mode="json")
-        )
-        evaluate_and_record_alerts(self.store, updated_rollout, sim_result)
-
+        pol_new_status: str | None = None
+        pol_audit: dict[str, Any] | None = None
         if auto_paused:
             cur_pol = self.store.get_policy_version(rollout.policy_id, rollout.policy_version)
             if cur_pol and cur_pol["status"] in ("shadow_configured", "canary_configured"):
-                self.transition_policy_state(
+                pol_new_status = "paused"
+                pol_audit = LifecycleAuditEvent(
+                    event_id=f"paud_{uuid.uuid4().hex[:12]}",
                     policy_id=rollout.policy_id,
                     version=rollout.policy_version,
-                    target_state="paused",
+                    previous_state=str(cur_pol["status"]),
+                    new_state="paused",
                     actor="safety_gate",
                     reason=auto_pause_reason or "Safety gate failed",
                     rollout_id=rollout.rollout_id,
-                )
+                    created_at=now_iso,
+                ).model_dump(mode="json")
+
+        # Re-verify approval is still active right before atomic CAS commit
+        self._require_active_approval(rollout)
+        snapshot = build_telemetry_snapshot(updated_rollout, sim_result)
+        committed = self.store.commit_rollout_simulation_atomic(
+            expected_status=rollout.status,
+            expected_updated_at=rollout.updated_at,
+            simulation=sim_result.model_dump(mode="json"),
+            updated_rollout=updated_rollout.model_dump(mode="json"),
+            rollout_event=ev.model_dump(mode="json"),
+            telemetry_snapshot=snapshot.model_dump(mode="json"),
+            policy_new_status=pol_new_status,
+            policy_audit_event=pol_audit,
+        )
+        if not committed:
+            raise ValueError(
+                "Concurrent rollout state change detected during simulation; "
+                "simulation result discarded without overwriting newer state."
+            )
+        evaluate_and_record_alerts(self.store, updated_rollout, sim_result)
         return sim_result
 
     def advance_rollout(self, rollout_id: str, req: RolloutAdvanceRequest) -> RolloutRecord:
@@ -581,6 +656,7 @@ class RolloutGovernanceService:
         rollout = RolloutRecord.model_validate(raw)
         if rollout.status in ("paused", "rolled_back"):
             raise ValueError(f"Cannot advance rollout in status '{rollout.status}'.")
+        self._require_active_approval(rollout)
         if rollout.last_gate_status != "PASS":
             raise ValueError(
                 f"Cannot advance rollout: latest safety gate status is "
@@ -702,6 +778,7 @@ class RolloutGovernanceService:
         rollout = RolloutRecord.model_validate(raw)
         if rollout.status != "paused":
             raise ValueError(f"Only paused rollouts can be resumed (current: {rollout.status}).")
+        self._require_active_approval(rollout)
         if rollout.last_gate_status in ("FAIL", "BLOCKED", "INSUFFICIENT_DATA"):
             raise ValueError(
                 f"Cannot resume rollout while last safety gate is '{rollout.last_gate_status}'. "
