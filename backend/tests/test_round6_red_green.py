@@ -246,3 +246,126 @@ async def test_finding_c_authoritative_spend_ledger_consistency_and_fail_closed(
     reg = ProviderRegistry(cfg, spend_ledger_path=p1)
     health = await reg.health_models(query_live=False)
     assert Path(health["spend_ledger"]["path"]).resolve() == p1.resolve()
+
+
+@pytest.mark.asyncio
+async def test_r61_finding_a_actual_failed_probe_and_blocked_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GROQ_API_KEY", "dummy-groq")
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini")
+    monkeypatch.setenv("NEUROROUTE_ATTEST_KEY", "r6-test-operator-secret-key-32bytes!!")
+
+    cfg = load_config()
+    cfg.policy.features.vision = False
+    cfg.policy.features.asr = False
+    reg = ProviderRegistry(cfg, spend_ledger_path=tmp_path / "r61_a.db")
+    ret = HybridRetriever(
+        cfg.project_root / "backend" / "data" / "kb_docs",
+        cfg.project_root / "backend" / "data" / "index",
+        cfg.retrieval,
+    )
+    health_ok = {
+        "models": [],
+        "account_models": {},
+        "independent_verifier_available": True,
+        "verifier_status": {},
+    }
+
+    # 1. Actual failed generation probe (simulated provider exception, zero real network)
+    reg.invoke = AsyncMock(side_effect=RuntimeError("simulated provider 500"))  # type: ignore[method-assign]
+    with (
+        patch.object(reg, "health_models", new=AsyncMock(return_value=health_ok)),
+        patch(
+            "neuroroute.eval.smoke.run_fixed_pipeline",
+            new=AsyncMock(return_value=_dummy_resp("Paris", abstained=False)),
+        ),
+        patch(
+            "neuroroute.eval.smoke.run_adaptive",
+            new=AsyncMock(return_value=_dummy_resp("", abstained=True)),
+        ),
+    ):
+        res_fail = await run_smoke_test(cfg, reg, ret, dry_run=False, max_live_calls=50)
+    assert res_fail["status"] == "FAILED"
+    assert any(c.startswith("probe:") for c in res_fail["failed_checks"])
+
+    # 2. Blocked generation probe (PAID_PROVIDER_BLOCKED)
+    reg.invoke = AsyncMock(  # type: ignore[method-assign]
+        side_effect=NeuroRouteError(
+            ErrorCode.PAID_PROVIDER_BLOCKED, "paid_dispatch_not_supported", status_code=403
+        )
+    )
+    with (
+        patch.object(reg, "health_models", new=AsyncMock(return_value=health_ok)),
+        patch(
+            "neuroroute.eval.smoke.run_fixed_pipeline",
+            new=AsyncMock(return_value=_dummy_resp("Paris", abstained=False)),
+        ),
+        patch(
+            "neuroroute.eval.smoke.run_adaptive",
+            new=AsyncMock(return_value=_dummy_resp("", abstained=True)),
+        ),
+    ):
+        res_blk = await run_smoke_test(cfg, reg, ret, dry_run=False, max_live_calls=50)
+    assert res_blk["status"] == "BLOCKED"
+    assert any(c.startswith("probe:") for c in res_blk["blocked_checks"])
+
+
+@pytest.mark.asyncio
+async def test_r61_finding_b_unsigned_billing_evidence_cannot_claim_provider_certified(
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from neuroroute.providers.base import BillingVerificationEvidence
+
+    cfg = load_config()
+    reg = ProviderRegistry(cfg, spend_ledger_path=tmp_path / "r61_b.db")
+    now = datetime.now(UTC)
+    ev = BillingVerificationEvidence(
+        provider="groq",
+        model_id=cfg.models.tiers["S"].model_id,
+        verified_billing="free",
+        source="provider_billing_api",
+        verified_at=now,
+        expires_at=now + timedelta(hours=1),
+        free_rpm_limit=30,
+        free_rpd_limit=1000,
+        free_tpm_limit=100000,
+    )
+    reg.record_billing_verification(ev)
+    info = reg.spend_guard.get_billing_verification("groq", cfg.models.tiers["S"].model_id, now=now)
+    assert info["provider_billing_independently_verified"] is False
+    assert info.get("provider_certified") is False
+    assert info["billing_classification"] == "source_asserted_unverified"
+
+    health = await reg.health_models(query_live=False)
+    assert health["verifier_status"]["provider_certified"] is False
+    assert health["verifier_status"]["provider_billing_independently_verified"] is False
+
+
+@pytest.mark.asyncio
+async def test_r61_finding_c_authoritative_only_env_and_per_call_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    p_auth = tmp_path / "auth_only.db"
+    p_other = tmp_path / "other.db"
+
+    # 1. Authoritative-only policy path must be used as actual ledger_path (never temp DB)
+    cfg = load_config()
+    cfg.policy.shared_spend_ledger_path = None
+    cfg.policy.authoritative_spend_ledger_path = str(p_auth)
+    reg = ProviderRegistry(cfg)
+    health = await reg.health_models(query_live=False)
+    assert Path(health["spend_ledger"]["path"]).resolve() == p_auth.resolve()
+    assert Path(reg.spend_guard.ledger_path).resolve() == p_auth.resolve()
+    assert health["spend_ledger"]["ledger_id"] == reg.spend_guard.ledger_id
+
+    # 2. Conflicting spend_ledger_path vs policy.authoritative_spend_ledger_path -> fail closed
+    with pytest.raises(ValueError, match="Conflicting spend ledger path"):
+        ProviderRegistry(cfg, spend_ledger_path=p_other)
+
+    # 3. NEUROROUTE_AUTHORITATIVE_SPEND_LEDGER reconciled & conflicting -> fail closed
+    monkeypatch.setenv("NEUROROUTE_AUTHORITATIVE_SPEND_LEDGER", str(p_other))
+    with pytest.raises(ValueError, match="Conflicting spend ledger path"):
+        runtime_spend_ledger_path(cfg)

@@ -504,9 +504,7 @@ def estimate_conservative_input_tokens(
                 raise _block_unbounded("Gemini message entry must be a dict.")
             extra_keys = set(msg.keys()) - _GEMINI_ALLOWED_MSG_KEYS
             if extra_keys:
-                raise _block_unbounded(
-                    f"Unsupported Gemini message fields: {sorted(extra_keys)}."
-                )
+                raise _block_unbounded(f"Unsupported Gemini message fields: {sorted(extra_keys)}.")
             role = msg.get("role")
             if not isinstance(role, str) or role not in _GEMINI_ALLOWED_ROLES:
                 raise _block_unbounded(f"Unsupported Gemini message role: {role!r}.")
@@ -802,9 +800,7 @@ def verify_pricing_attestation(
                 else None
             ),
             "usd_per_image": (
-                float(attestation.usd_per_image)
-                if attestation.usd_per_image is not None
-                else None
+                float(attestation.usd_per_image) if attestation.usd_per_image is not None else None
             ),
             "currency": attestation.currency,
             "pricing_units": attestation.pricing_units,
@@ -1243,9 +1239,7 @@ def compute_max_request_cost_usd(
             f"Paid request blocked: max_tokens must be positive, got {req.max_tokens}."
         )
     max_out_caps = [
-        c
-        for c in (tier_cfg.max_output_tokens, pricing_evidence.max_output_tokens)
-        if c is not None
+        c for c in (tier_cfg.max_output_tokens, pricing_evidence.max_output_tokens) if c is not None
     ]
     if max_out_caps and max_out_tokens > min(int(c) for c in max_out_caps):
         raise _block_unbounded(
@@ -1589,9 +1583,7 @@ class PaidSpendGuard:
                     )
                     fq_cols = {
                         r["name"]
-                        for r in conn.execute(
-                            "PRAGMA table_info(free_quota_counters)"
-                        ).fetchall()
+                        for r in conn.execute("PRAGMA table_info(free_quota_counters)").fetchall()
                     }
                     if "tokens_used" not in fq_cols:
                         conn.execute(
@@ -1883,9 +1875,7 @@ class PaidSpendGuard:
 
         raw_att = str(row["attestation_json"] or "").strip()
         src_str = str(row["source"] or "").strip().lower()
-        is_operator_record = bool(raw_att) or src_str.startswith(
-            ("local_operator", "operator_")
-        )
+        is_operator_record = bool(raw_att) or src_str.startswith(("local_operator", "operator_"))
         if is_operator_record:
             if not raw_att:
                 return {
@@ -1979,25 +1969,24 @@ class PaidSpendGuard:
                 "expires_at": row["expires_at"],
                 "reason": "verification_expired",
             }
+        # Finding B: unsigned caller-asserted BillingVerificationEvidence (even with an
+        # allowlisted source string) is NOT independently authenticated provider certification.
         return {
             "verified": True,
             "expired": False,
             "verified_billing": row["verified_billing"],
-            "billing_classification": (
-                "provider_verified_free"
-                if row["verified_billing"] == "free"
-                else "provider_verified_paid"
-            ),
+            "billing_classification": "source_asserted_unverified",
             "operator_attested_free": False,
             "operator_attestation_valid": False,
-            "provider_billing_independently_verified": True,
+            "provider_billing_independently_verified": False,
+            "provider_certified": False,
             "source": row["source"],
             "verified_at": row["verified_at"],
             "expires_at": row["expires_at"],
             "free_rpm_limit": row["free_rpm_limit"],
             "free_rpd_limit": row["free_rpd_limit"],
             "free_tpm_limit": row["free_tpm_limit"],
-            "reason": "ok",
+            "reason": "unsigned_source_assertion_not_provider_certified",
         }
 
     def record_pricing_verification(self, evidence: PricingVerificationEvidence) -> None:
@@ -2755,9 +2744,7 @@ class PaidSpendGuard:
         if not reservation_id.strip():
             raise ValueError("reconcile requires a non-empty reservation_id.")
 
-        if actual_usd is not None and (
-            not math.isfinite(actual_usd) or float(actual_usd) < 0.0
-        ):
+        if actual_usd is not None and (not math.isfinite(actual_usd) or float(actual_usd) < 0.0):
             raise ValueError(f"Invalid actual_usd settlement amount: {actual_usd!r}.")
 
         if reservation_id.startswith("free_"):
@@ -3063,9 +3050,7 @@ def attest_free_billing_for_tier(
             f"Refusing --free attestation for {tier_cfg.provider}/{tier_cfg.model_id}: "
             "authoritative catalogue identifies this model as paid."
         )
-    ledger_paid_reason = guard._has_paid_metadata_in_ledger(
-        tier_cfg.provider, tier_cfg.model_id
-    )
+    ledger_paid_reason = guard._has_paid_metadata_in_ledger(tier_cfg.provider, tier_cfg.model_id)
     if ledger_paid_reason is not None:
         raise ValueError(
             f"Refusing --free attestation for {tier_cfg.provider}/{tier_cfg.model_id}: "

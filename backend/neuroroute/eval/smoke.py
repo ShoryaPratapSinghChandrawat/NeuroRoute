@@ -133,6 +133,25 @@ async def run_smoke_test(
     if dry_run:
         return build_smoke_plan(config, max_live_calls=max_live_calls)
 
+    # Compute full required_checks upfront so every early return has a consistent schema (A.2)
+    priority_order = ["L", "V", "S", "M", "VIS", "ASR"]
+    active_tiers: list[str] = [t for t in priority_order if t in config.models.tiers]
+    for t in config.models.tiers:
+        if t not in active_tiers:
+            active_tiers.append(t)
+    required_probe_ids: list[str] = []
+    for t_name in active_tiers:
+        if t_name == "ASR" and not config.policy.features.asr:
+            continue
+        if t_name == "VIS" and not config.policy.features.vision:
+            continue
+        t_cfg = config.models.tiers[t_name]
+        if t_cfg.provider == "mock":
+            continue
+        required_probe_ids.append(f"probe:{t_name}:{t_cfg.provider}/{t_cfg.model_id}")
+    required_query_ids = [f"query:{q['id']}" for q in SMOKE_QUERIES]
+    all_required_checks = required_probe_ids + required_query_ids
+
     req_provs = required_live_providers(config)
     missing_envs = [
         _PROVIDER_ENV_VARS.get(p, f"{p.upper()}_API_KEY")
@@ -150,12 +169,15 @@ async def run_smoke_test(
             "status": "NOT_RUN",
             "required_providers": req_provs,
             "reason": reason,
-            "required_checks": [q["id"] for q in SMOKE_QUERIES],
+            "required_checks": all_required_checks,
             "completed_checks": [],
             "failed_checks": [],
             "blocked_checks": [],
-            "skipped_checks": [q["id"] for q in SMOKE_QUERIES],
+            "skipped_checks": list(all_required_checks),
             "reasons": [reason],
+            "capability_probes": [],
+            "results": [],
+            "calls_used": 0,
         }
 
     # Fail before generation if any configured model_id is not in the account's returned list
@@ -166,36 +188,51 @@ async def run_smoke_test(
         if m.get("account_status") == "NOT IN ACCOUNT LIST"
     ]
     if missing_models:
+        reason = (
+            "One or more configured model_ids are NOT IN ACCOUNT LIST; "
+            "aborting before generation."
+        )
         return {
             "status": "FAILED_MODEL_AVAILABILITY",
-            "reason": (
-                "One or more configured model_ids are NOT IN ACCOUNT LIST; "
-                "aborting before generation."
-            ),
+            "reason": reason,
             "missing_models": missing_models,
             "account_models": health.get("account_models", {}),
+            "required_checks": all_required_checks,
+            "completed_checks": [],
+            "failed_checks": [f"probe:{m}" for m in missing_models],
+            "blocked_checks": [],
+            "skipped_checks": [
+                c for c in all_required_checks if c not in {f"probe:{m}" for m in missing_models}
+            ],
+            "reasons": [reason],
+            "capability_probes": [],
+            "results": [],
+            "calls_used": 0,
         }
 
     op_key, op_key_err = load_local_operator_key(required=False)
     if op_key is None:
+        reason = op_key_err or "NEUROROUTE_ATTEST_KEY missing or invalid."
         return {
             "status": "FAILED_ATTESTATION_KEY",
-            "reason": op_key_err or "NEUROROUTE_ATTEST_KEY missing or invalid.",
+            "reason": reason,
             "independent_verifier_available": False,
             "verifier_status": health.get("verifier_status", {}),
+            "required_checks": all_required_checks,
+            "completed_checks": [],
+            "failed_checks": [],
+            "blocked_checks": [],
+            "skipped_checks": list(all_required_checks),
+            "reasons": [reason],
             "capability_probes": [],
             "results": [],
+            "calls_used": 0,
         }
 
     if max_live_calls is not None:
         registry.ledger = ProviderCallLedger(max_calls=max_live_calls)
 
     # Explicitly probe models individually (L and V first, then remaining active tiers)
-    priority_order = ["L", "V", "S", "M", "VIS", "ASR"]
-    active_tiers: list[str] = [t for t in priority_order if t in config.models.tiers]
-    for t in config.models.tiers:
-        if t not in active_tiers:
-            active_tiers.append(t)
 
     cap_ttl_s = max(1, int(registry.spend_guard.capability_max_expiry_horizon_s))
     probed_models: dict[tuple[str, str], dict[str, Any]] = {}

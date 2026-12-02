@@ -53,18 +53,32 @@ def _normalize_ledger_path(raw: str | Path, project_root: Path) -> Path:
     return p.resolve()
 
 
-def runtime_spend_ledger_path(config: AppConfig) -> Path:
+def runtime_spend_ledger_path(
+    config: AppConfig,
+    *,
+    spend_ledger_path: Path | str | None = None,
+) -> Path:
     """Resolve one authoritative SQLite ledger path across CLI, app, preflight, and smoke.
 
-    Fails closed (raises ValueError) if NEUROROUTE_SPEND_LEDGER_PATH,
-    config.policy.authoritative_spend_ledger_path, and config.policy.shared_spend_ledger_path
-    specify conflicting paths.
+    Reconciles all 5 sources:
+    - NEUROROUTE_SPEND_LEDGER_PATH
+    - NEUROROUTE_AUTHORITATIVE_SPEND_LEDGER
+    - config.policy.authoritative_spend_ledger_path
+    - config.policy.shared_spend_ledger_path
+    - explicit per-call spend_ledger_path (when not None and not ':memory:')
+
+    Fails closed (raises ValueError) if any two configured sources resolve to different paths.
     """
     candidates: dict[str, Path] = {}
     env_lp = os.getenv("NEUROROUTE_SPEND_LEDGER_PATH", "").strip()
     if env_lp:
         candidates["NEUROROUTE_SPEND_LEDGER_PATH"] = _normalize_ledger_path(
             env_lp, config.project_root
+        )
+    env_auth_lp = os.getenv("NEUROROUTE_AUTHORITATIVE_SPEND_LEDGER", "").strip()
+    if env_auth_lp:
+        candidates["NEUROROUTE_AUTHORITATIVE_SPEND_LEDGER"] = _normalize_ledger_path(
+            env_auth_lp, config.project_root
         )
     if config.policy.authoritative_spend_ledger_path:
         candidates["policy.authoritative_spend_ledger_path"] = _normalize_ledger_path(
@@ -73,6 +87,10 @@ def runtime_spend_ledger_path(config: AppConfig) -> Path:
     if config.policy.shared_spend_ledger_path:
         candidates["policy.shared_spend_ledger_path"] = _normalize_ledger_path(
             config.policy.shared_spend_ledger_path, config.project_root
+        )
+    if spend_ledger_path is not None and str(spend_ledger_path).strip().lower() != ":memory:":
+        candidates["spend_ledger_path"] = _normalize_ledger_path(
+            spend_ledger_path, config.project_root
         )
 
     unique_paths = set(candidates.values())
@@ -106,29 +124,32 @@ class ProviderRegistry:
         resolved_ledger_path: Path | None = None
         explicit_ledger = False
         env_lp = os.getenv("NEUROROUTE_SPEND_LEDGER_PATH", "").strip()
-        if spend_ledger_path is not None:
-            resolved_ledger_path = Path(spend_ledger_path)
-            is_memory = str(spend_ledger_path).strip().lower() == ":memory:"
-            if not is_memory and env_lp:
-                env_norm = _normalize_ledger_path(env_lp, config.project_root)
-                call_norm = _normalize_ledger_path(spend_ledger_path, config.project_root)
-                if env_norm != call_norm:
-                    raise ValueError(
-                        "Conflicting spend ledger path configuration (fail-closed): "
-                        f"NEUROROUTE_SPEND_LEDGER_PATH={env_norm} vs "
-                        f"spend_ledger_path={call_norm}"
-                    )
+        env_auth_lp = os.getenv("NEUROROUTE_AUTHORITATIVE_SPEND_LEDGER", "").strip()
+        has_any_configured_ledger = bool(
+            env_lp
+            or env_auth_lp
+            or config.policy.authoritative_spend_ledger_path
+            or config.policy.shared_spend_ledger_path
+        )
+        is_memory = (
+            spend_ledger_path is not None and str(spend_ledger_path).strip().lower() == ":memory:"
+        )
+        if spend_ledger_path is not None and not is_memory:
+            resolved_ledger_path = runtime_spend_ledger_path(
+                config, spend_ledger_path=spend_ledger_path
+            )
             default_runtime_db = (
                 config.project_root / "backend" / "data" / "spend_ledger.db"
             ).resolve()
-            explicit_ledger = bool(config.policy.shared_spend_ledger_path) or (
-                not is_memory
-                and _normalize_ledger_path(spend_ledger_path, config.project_root)
-                != default_runtime_db
+            explicit_ledger = has_any_configured_ledger or (
+                resolved_ledger_path != default_runtime_db
             )
-        elif env_lp or config.policy.shared_spend_ledger_path:
+        elif has_any_configured_ledger and not is_memory:
             resolved_ledger_path = runtime_spend_ledger_path(config)
             explicit_ledger = True
+        elif is_memory:
+            resolved_ledger_path = Path(":memory:")
+            explicit_ledger = False
         auth_ledger_path: Path | None = None
         if config.policy.authoritative_spend_ledger_path:
             alp = Path(config.policy.authoritative_spend_ledger_path)
@@ -1259,11 +1280,7 @@ class ProviderRegistry:
             "simulated_verifier_available": simulated_verifier_available,
             "verifier_status": verifier_status,
             "spend_ledger": {
-                "path": (
-                    str(self._resolved_spend_ledger_path)
-                    if self._resolved_spend_ledger_path is not None
-                    else ":memory:"
-                ),
+                "path": str(getattr(self.spend_guard, "ledger_path", None) or ":memory:"),
                 "ledger_id": getattr(self.spend_guard, "ledger_id", None),
             },
             "artifact_status": self.config.artifact_status.value,

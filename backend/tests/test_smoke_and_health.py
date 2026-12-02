@@ -185,7 +185,8 @@ async def test_health_models_verifier_eligibility_distinguishes_checks(
     )
     info_list_only = await reg.health_models(query_live=True, probe_ttl_s=60.0, now=t0)
     assert info_list_only["verifier_status"]["account_model_list_accessible"] is True
-    assert info_list_only["verifier_status"]["billing_eligibility_independently_verified"] is True
+    # Finding B: unsigned BillingVerificationEvidence is NOT independently provider-verified
+    assert info_list_only["verifier_status"]["billing_eligibility_independently_verified"] is False
     assert info_list_only["verifier_status"]["generation_capability_verified"] is False
     assert info_list_only["verifier_status"]["operational_available"] is False
     assert info_list_only["independent_verifier_available"] is False
@@ -240,7 +241,8 @@ async def test_health_models_verifier_eligibility_distinguishes_checks(
         now=t0,
     )
     info_ok = await reg.health_models(query_live=True, probe_ttl_s=60.0, now=t0)
-    assert info_ok["verifier_status"]["billing_eligibility_independently_verified"] is True
+    # Finding B: unsigned BillingVerificationEvidence is NOT independently provider-verified
+    assert info_ok["verifier_status"]["billing_eligibility_independently_verified"] is False
     assert info_ok["verifier_status"]["generation_capability_verified"] is True
     assert info_ok["verifier_status"]["generation_capability_status"] == "verified"
     assert info_ok["verifier_status"]["generator_verifier_families_independent"] is True
