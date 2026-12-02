@@ -25,6 +25,7 @@ import type {
   RolloutStagePct,
   RouteMode,
   RunSummary,
+  SpendCapPlanRecord,
   StreamEvent,
   TelemetrySnapshot,
   WorkloadCollectionDetail,
@@ -494,5 +495,30 @@ export async function resolveRegressionAlert(
     body: JSON.stringify({ actor: "local-operator", note }),
   });
   return parseJsonOrThrow<RegressionAlert>(res);
+}
+
+// ---- Sprint 6: Offline Spend-Cap Planner ----
+
+export async function createSpendCapPlan(payload: {
+  source_evaluation_id: string;
+  collection_id: string;
+  rollout_mode: "shadow" | "canary";
+  rollout_pct: 5 | 25 | 50 | 100;
+  max_cost_cap_units: number;
+  actor?: string;
+}): Promise<SpendCapPlanRecord> {
+  const res = await fetch("/api/spend-cap-plans", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<SpendCapPlanRecord>(res);
+}
+
+export async function listSpendCapPlans(
+  limit = 50,
+): Promise<{ plans: SpendCapPlanRecord[] }> {
+  const res = await fetch(`/api/spend-cap-plans?limit=${limit}`);
+  return parseJsonOrThrow<{ plans: SpendCapPlanRecord[] }>(res);
 }
 

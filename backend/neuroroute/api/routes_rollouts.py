@@ -36,6 +36,11 @@ from neuroroute.rollouts.schemas import (
     RolloutSimulationResult,
 )
 from neuroroute.rollouts.service import ALLOWED_POLICY_TRANSITIONS, RolloutGovernanceService
+from neuroroute.rollouts.spend_cap import (
+    SpendCapPlanCreateRequest,
+    SpendCapPlannerService,
+    SpendCapPlanRecord,
+)
 from neuroroute.rollouts.telemetry import AlertTransitionRequest, transition_alert_status
 from neuroroute.storage.db import RunStore
 
@@ -365,5 +370,29 @@ def build_rollouts_router(
             "alert_id": alert_id,
             "events": store.list_regression_alert_events(alert_id),
         }
+
+    # ---- Sprint 6: Offline Spend-Cap Planner ----
+
+    spend_cap_service = SpendCapPlannerService(store)
+
+    @router.post("/api/spend-cap-plans", response_model=SpendCapPlanRecord, status_code=201)
+    async def create_spend_cap_plan(req: SpendCapPlanCreateRequest) -> SpendCapPlanRecord:
+        try:
+            return spend_cap_service.create_plan(req)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.get("/api/spend-cap-plans")
+    async def list_spend_cap_plans(limit: int = 50) -> dict[str, Any]:
+        return {"plans": store.list_spend_cap_plans(limit=limit)}
+
+    @router.get("/api/spend-cap-plans/{plan_id}", response_model=SpendCapPlanRecord)
+    async def get_spend_cap_plan(plan_id: str) -> SpendCapPlanRecord:
+        raw = store.get_spend_cap_plan(plan_id)
+        if raw is None:
+            raise HTTPException(status_code=404, detail="Spend-cap plan not found.")
+        return SpendCapPlanRecord.model_validate(raw)
 
     return router

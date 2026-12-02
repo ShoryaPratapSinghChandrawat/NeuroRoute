@@ -94,6 +94,8 @@ class EvaluationJobManager:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         self._active_tasks.clear()
+        # Sprint 6: Atomically mark any remaining running jobs as interrupted on shutdown
+        self.store.mark_running_jobs_interrupted()
 
     def _notify_worker(self) -> None:
         if self._wakeup is not None:
@@ -116,19 +118,6 @@ class EvaluationJobManager:
         normalized_payload = validate_job_payload(req.job_type, req.payload)
         fingerprint = compute_job_fingerprint(req.job_type, normalized_payload)
 
-        if req.idempotency_key:
-            existing = self.store.get_evaluation_job_by_idempotency_key(req.idempotency_key)
-            if existing is not None:
-                existing_fp = existing.get("payload_fingerprint") or compute_job_fingerprint(
-                    existing["job_type"], existing.get("payload", {})
-                )
-                if existing_fp != fingerprint:
-                    raise ValueError(
-                        f"Idempotency key '{req.idempotency_key}' was already used with a "
-                        "different request payload."
-                    )
-                return EvaluationJobRecord.model_validate(existing)
-
         now_iso = datetime.now(UTC).isoformat()
         job = EvaluationJobRecord(
             job_id=f"job_{uuid.uuid4().hex[:12]}",
@@ -143,10 +132,13 @@ class EvaluationJobManager:
             payload=normalized_payload,
             created_at=now_iso,
         )
-        self.store.create_evaluation_job(job.model_dump(mode="json"))
-        if auto_schedule:
+        stored, created_new = self.store.create_evaluation_job_idempotent(
+            job.model_dump(mode="json"),
+            fingerprint_fn=compute_job_fingerprint,
+        )
+        if created_new and auto_schedule:
             self._notify_worker()
-        return job
+        return EvaluationJobRecord.model_validate(stored)
 
     def cancel_job(
         self, job_id: str, req: JobCancelRequest | None = None

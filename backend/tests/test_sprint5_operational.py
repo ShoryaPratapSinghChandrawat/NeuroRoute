@@ -215,7 +215,7 @@ def test_mandatory_approval_revocation_pauses_and_blocks_rollout(tmp_path: Path)
         ).json()
         assert ev["overall_gate_status"] == "PASS"
 
-        # Missing approval_id -> HTTP 409
+        # Missing approval_id -> HTTP 422 (structurally required since Sprint 6)
         r_no_appr = client.post(
             "/api/rollouts",
             json={
@@ -230,7 +230,7 @@ def test_mandatory_approval_revocation_pauses_and_blocks_rollout(tmp_path: Path)
                 "rollout_pct": 5,
             },
         )
-        assert r_no_appr.status_code == 409
+        assert r_no_appr.status_code == 422
 
         # Create valid approval and rollout
         appr = client.post(

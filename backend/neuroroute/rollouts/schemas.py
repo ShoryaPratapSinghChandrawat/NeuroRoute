@@ -86,7 +86,7 @@ class RolloutCreateRequest(BaseModel):
     rollout_pct: RolloutStagePct = Field(default=5)
     cohort_seed: str = Field(default="default-cohort-v1", min_length=1, max_length=120)
     gate_id: str | None = None
-    approval_id: str | None = None  # Validated as mandatory in create_rollout -> HTTP 409 if absent
+    approval_id: str = Field(..., min_length=1)
     actor: str = Field(default="operator", min_length=1, max_length=80)
 
 

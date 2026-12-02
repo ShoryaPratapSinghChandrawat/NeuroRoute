@@ -3,6 +3,7 @@ import {
   acknowledgeRegressionAlert,
   cancelEvaluationJob,
   createApproval,
+  createSpendCapPlan,
   fetchApprovals,
   fetchEvaluationJobs,
   fetchPolicies,
@@ -11,6 +12,7 @@ import {
   fetchRollouts,
   fetchRolloutTelemetry,
   fetchWorkloadCollections,
+  listSpendCapPlans,
   resolveRegressionAlert,
   retryEvaluationJob,
   revokeApproval,
@@ -24,6 +26,7 @@ import type {
   RegressionAlert,
   RolloutRecord,
   RouteMode,
+  SpendCapPlanRecord,
   TelemetrySnapshot,
   WorkloadCollectionSummary,
 } from "../types";
@@ -48,6 +51,10 @@ export function ReliabilityCenterPage() {
   const [evaluations, setEvaluations] = useState<PolicyEvaluationSummary[]>([]);
   const [collections, setCollections] = useState<WorkloadCollectionSummary[]>([]);
   const [policies, setPolicies] = useState<PolicySummary[]>([]);
+  const [spendCapPlans, setSpendCapPlans] = useState<SpendCapPlanRecord[]>([]);
+  const [scapMode, setScapMode] = useState<"shadow" | "canary">("shadow");
+  const [scapPct, setScapPct] = useState<5 | 25 | 50 | 100>(5);
+  const [scapMaxUnits, setScapMaxUnits] = useState<string>("25.0");
   const [jobs, setJobs] = useState<EvaluationJobRecord[]>([]);
   const [rollouts, setRollouts] = useState<RolloutRecord[]>([]);
   const [selectedRolloutId, setSelectedRolloutId] = useState<string>("");
@@ -73,15 +80,17 @@ export function ReliabilityCenterPage() {
   const loadAll = useCallback(async () => {
     try {
       setError(null);
-      const [apprRes, evalRes, jobRes, rollRes, alertRes, colRes, polRes] = await Promise.all([
-        fetchApprovals(),
-        fetchPolicyEvaluations(),
-        fetchEvaluationJobs(),
-        fetchRollouts(),
-        fetchRegressionAlerts(),
-        fetchWorkloadCollections(),
-        fetchPolicies(),
-      ]);
+      const [apprRes, evalRes, jobRes, rollRes, alertRes, colRes, polRes, scapRes] =
+        await Promise.all([
+          fetchApprovals(),
+          fetchPolicyEvaluations(),
+          fetchEvaluationJobs(),
+          fetchRollouts(),
+          fetchRegressionAlerts(),
+          fetchWorkloadCollections(),
+          fetchPolicies(),
+          listSpendCapPlans(),
+        ]);
       setApprovals(apprRes.approvals);
       setEvaluations(evalRes.evaluations);
       setJobs(jobRes.jobs);
@@ -89,6 +98,7 @@ export function ReliabilityCenterPage() {
       setAlerts(alertRes.alerts);
       setCollections(colRes.collections);
       setPolicies(polRes.policies);
+      setSpendCapPlans(scapRes.plans);
 
       if (!sourceEvalId && evalRes.evaluations.length > 0) {
         const passEval = evalRes.evaluations.find((e) => e.overall_gate_status === "PASS");
@@ -223,6 +233,31 @@ export function ReliabilityCenterPage() {
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to resolve alert.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCreateSpendCapPlan() {
+    const selectedEval = evaluations.find((e) => e.evaluation_id === sourceEvalId);
+    const maxCap = Number(scapMaxUnits);
+    if (!selectedEval || !Number.isFinite(maxCap) || maxCap <= 0) {
+      setError("Select a source evaluation and enter a positive simulated cost-unit cap.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await createSpendCapPlan({
+        source_evaluation_id: selectedEval.evaluation_id,
+        collection_id: selectedEval.collection_id,
+        rollout_mode: scapMode,
+        rollout_pct: scapPct,
+        max_cost_cap_units: maxCap,
+      });
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create spend-cap plan.");
     } finally {
       setBusy(false);
     }
@@ -639,6 +674,110 @@ export function ReliabilityCenterPage() {
           </div>
         </section>
       </div>
+
+      {/* Sprint 6: Offline Spend-Cap Planner */}
+      <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-100">
+              Offline Spend-Cap Planner (Simulated Relative Cost Units)
+            </h3>
+            <p className="text-xs text-slate-400">
+              Preflight projection in simulated relative cost units (RCU) from pinned offline mock
+              evaluations. Not real currency (no USD/INR) and does not bypass operator approvals or
+              enable live/paid provider dispatch.
+            </p>
+          </div>
+          <span className="rounded-full border border-amber-700/60 bg-amber-950/40 px-2.5 py-0.5 text-[11px] font-medium text-amber-300">
+            simulated_mock · RCU only
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
+          <select
+            aria-label="Spend-cap rollout mode"
+            value={scapMode}
+            onChange={(e) => setScapMode(e.target.value as "shadow" | "canary")}
+            className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+          >
+            <option value="shadow">Shadow (Baseline + Candidate)</option>
+            <option value="canary">Canary (Weighted Split)</option>
+          </select>
+          <select
+            aria-label="Spend-cap rollout percentage"
+            value={scapPct}
+            onChange={(e) => setScapPct(Number(e.target.value) as 5 | 25 | 50 | 100)}
+            className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+          >
+            <option value={5}>5% stage</option>
+            <option value={25}>25% stage</option>
+            <option value={50}>50% stage</option>
+            <option value={100}>100% stage</option>
+          </select>
+          <input
+            aria-label="Max simulated cost-unit cap (RCU)"
+            type="number"
+            min="0.01"
+            step="0.5"
+            value={scapMaxUnits}
+            onChange={(e) => setScapMaxUnits(e.target.value)}
+            placeholder="Max cap (RCU)"
+            className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+          />
+          <button
+            type="button"
+            disabled={busy || !sourceEvalId}
+            onClick={() => void handleCreateSpendCapPlan()}
+            className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+          >
+            Compute &amp; Save Preflight Plan
+          </button>
+        </div>
+
+        <div className="space-y-2 max-h-56 overflow-y-auto">
+          {spendCapPlans.map((plan) => (
+            <div
+              key={plan.plan_id}
+              className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5 text-xs"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-mono text-slate-200">
+                  {plan.plan_id} · {plan.rollout_mode} ({plan.rollout_pct}%)
+                </span>
+                <span
+                  className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                    plan.status === "PASS"
+                      ? "border-emerald-700 bg-emerald-950/50 text-emerald-300"
+                      : plan.status === "BLOCKED"
+                        ? "border-rose-700 bg-rose-950/50 text-rose-300"
+                        : "border-amber-700 bg-amber-950/50 text-amber-300"
+                  }`}
+                >
+                  {plan.status}
+                </span>
+              </div>
+              <p className="mt-1 text-slate-400">
+                Projected:{" "}
+                <span className="font-mono text-slate-200">
+                  {plan.projected_combined_cost_units !== null
+                    ? `${plan.projected_combined_cost_units.toFixed(4)} RCU`
+                    : "INSUFFICIENT_EVIDENCE"}
+                </span>{" "}
+                / Cap:{" "}
+                <span className="font-mono text-slate-200">
+                  {plan.max_cost_cap_units.toFixed(4)} RCU
+                </span>{" "}
+                · {plan.reason}
+              </p>
+            </div>
+          ))}
+          {spendCapPlans.length === 0 && (
+            <p className="text-xs text-slate-500">
+              No offline spend-cap preflight plans recorded yet.
+            </p>
+          )}
+        </div>
+      </section>
     </div>
   );
 }

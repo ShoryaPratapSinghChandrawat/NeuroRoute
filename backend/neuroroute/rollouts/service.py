@@ -409,6 +409,7 @@ class RolloutGovernanceService:
             rollout_event=init_event.model_dump(mode="json"),
             policy_id=req.policy_id,
             policy_version=req.policy_version,
+            expected_collection_hash=col_raw["content_sha256"],
             policy_new_status=target_policy_status,
             policy_audit_events=policy_audit_events,
         )
@@ -633,6 +634,7 @@ class RolloutGovernanceService:
         committed = self.store.commit_rollout_simulation_atomic(
             expected_status=rollout.status,
             expected_updated_at=rollout.updated_at,
+            required_approval_id=rollout.approval_id,
             simulation=sim_result.model_dump(mode="json"),
             updated_rollout=updated_rollout.model_dump(mode="json"),
             rollout_event=ev.model_dump(mode="json"),
@@ -715,9 +717,12 @@ class RolloutGovernanceService:
             rollout_event=ev.model_dump(mode="json"),
             policy_new_status=pol_new_status,
             policy_audit_event=pol_audit,
+            required_approval_id=rollout.approval_id,
         )
         if not ok:
-            raise ValueError("Concurrent rollout state change detected; advance aborted.")
+            raise ValueError(
+                "Concurrent rollout state or approval change detected; advance aborted."
+            )
         return updated
 
     def pause_rollout(self, rollout_id: str, req: RolloutPauseRequest) -> RolloutRecord:
@@ -824,9 +829,12 @@ class RolloutGovernanceService:
             rollout_event=ev.model_dump(mode="json"),
             policy_new_status=pol_new_status,
             policy_audit_event=pol_audit,
+            required_approval_id=rollout.approval_id,
         )
         if not ok:
-            raise ValueError("Concurrent rollout state change detected; resume aborted.")
+            raise ValueError(
+                "Concurrent rollout state or approval revocation detected; resume aborted."
+            )
         return updated
 
     def rollback_rollout(self, rollout_id: str, req: RolloutRollbackRequest) -> RolloutRecord:

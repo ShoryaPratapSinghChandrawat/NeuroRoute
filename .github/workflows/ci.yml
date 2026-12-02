@@ -1,0 +1,46 @@
+name: NeuroRoute Offline CI
+
+on:
+  push:
+    branches: ["main", "arena/**"]
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e backend[dev]
+      - name: Lint with ruff
+        run: ruff check backend scripts
+      - name: Verify README benchmark numbers
+        run: PYTHONPATH=backend python scripts/check_readme_numbers.py
+      - name: Run offline pytest suite
+        env:
+          NEUROROUTE_PROVIDER_MODE: mock
+        run: PYTHONPATH=backend pytest -q
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+      - name: Run Vitest suite
+        run: npm test -- --run
+      - name: Production Vite build
+        run: npm run build

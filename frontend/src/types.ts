@@ -691,3 +691,35 @@ export interface RegressionAlert {
   updated_at: string;
 }
 
+export type SpendCapPlanStatus = "PASS" | "BLOCKED" | "INSUFFICIENT_EVIDENCE";
+
+export interface SpendCapPlanRecord {
+  plan_id: string;
+  source_evaluation_id: string;
+  source_gate_status: string;
+  collection_id: string;
+  collection_hash: string;
+  workload_count: number;
+  baseline_policy_id: string;
+  baseline_version: number;
+  baseline_hash: string;
+  candidate_policy_id: string;
+  candidate_version: number;
+  candidate_hash: string;
+  rollout_mode: "shadow" | "canary";
+  rollout_pct: 5 | 25 | 50 | 100;
+  calculation_version: string;
+  cost_unit_label: string;
+  baseline_unit_cost: number | null;
+  candidate_unit_cost: number | null;
+  projected_baseline_cost_units: number | null;
+  projected_candidate_cost_units: number | null;
+  projected_combined_cost_units: number | null;
+  max_cost_cap_units: number;
+  headroom_cost_units: number | null;
+  status: SpendCapPlanStatus;
+  reason: string;
+  execution_kind: "simulated_mock";
+  created_at: string;
+}
+

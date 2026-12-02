@@ -335,6 +335,30 @@ class RunStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS spend_cap_plans (
+                    plan_id TEXT PRIMARY KEY,
+                    source_evaluation_id TEXT NOT NULL,
+                    collection_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    record_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS spend_cap_plan_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    plan_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
             conn.commit()
 
     def save_run(self, query: str, response: QueryResponse) -> None:
@@ -1121,10 +1145,19 @@ class RunStore:
         rollout_event: dict[str, Any],
         policy_new_status: str | None = None,
         policy_audit_event: dict[str, Any] | None = None,
+        required_approval_id: str | None = None,
     ) -> bool:
-        """Compare-and-swap rollout state + policy lifecycle + audit/timeline in ONE transaction."""
+        """Compare-and-swap rollout state + optional active approval check + policy lifecycle."""
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if required_approval_id is not None:
+                appr_row = conn.execute(
+                    "SELECT decision FROM policy_approvals WHERE approval_id = ?",
+                    (required_approval_id,),
+                ).fetchone()
+                if appr_row is None or appr_row["decision"] != "approved":
+                    conn.rollback()
+                    return False
             cur = conn.execute(
                 """
                 UPDATE rollouts
@@ -1844,6 +1877,7 @@ class RunStore:
             rec["status"] = "queued"
             rec["current_stage"] = "queued_for_retry"
             rec["progress_pct"] = 0
+            rec["started_at"] = None
             rec["error_detail"] = None
             rec["completed_at"] = None
             cur = conn.execute(
@@ -1882,12 +1916,49 @@ class RunStore:
         rollout_event: dict[str, Any],
         policy_id: str,
         policy_version: int,
+        expected_collection_hash: str,
         policy_new_status: str | None = None,
         policy_audit_events: list[dict[str, Any]] | None = None,
     ) -> None:
-        """Atomically insert a rollout, its creation event, and policy lifecycle transitions."""
+        """Atomically verify active approval evidence, insert rollout, and update policy."""
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            approval_id = rollout.get("approval_id")
+            if not approval_id:
+                conn.rollback()
+                raise ValueError("Operator approval_id is mandatory for rollout creation.")
+            appr_row = conn.execute(
+                "SELECT decision, record_json FROM policy_approvals WHERE approval_id = ?",
+                (approval_id,),
+            ).fetchone()
+            if appr_row is None:
+                conn.rollback()
+                raise ValueError(f"Approval '{approval_id}' not found.")
+            if appr_row["decision"] != "approved":
+                conn.rollback()
+                raise ValueError(
+                    f"Approval '{approval_id}' is not active (decision='{appr_row['decision']}')."
+                )
+            appr = json.loads(appr_row["record_json"])
+            if (
+                appr.get("source_evaluation_id") != rollout["source_evaluation_id"]
+                or appr.get("policy_id") != rollout["policy_id"]
+                or int(appr.get("policy_version", -1)) != int(rollout["policy_version"])
+                or appr.get("policy_hash") != rollout["policy_hash"]
+                or appr.get("baseline_policy_id") != rollout["fallback_policy_id"]
+                or int(appr.get("baseline_version", -1)) != int(rollout["fallback_policy_version"])
+                or appr.get("baseline_hash") != rollout["fallback_policy_hash"]
+                or appr.get("collection_id") != rollout["collection_id"]
+                or appr.get("collection_hash") != expected_collection_hash
+                or appr.get("routing_strategy") != rollout["routing_strategy"]
+                or appr.get("execution_kind") != "simulated_mock"
+                or appr.get("gate_status") != "PASS"
+            ):
+                conn.rollback()
+                raise ValueError(
+                    "Approval evidence does not match rollout parameters inside transaction."
+                )
+
             conn.execute(
                 """
                 INSERT INTO rollouts (
@@ -1957,6 +2028,7 @@ class RunStore:
         *,
         expected_status: str,
         expected_updated_at: str,
+        required_approval_id: str,
         simulation: dict[str, Any],
         updated_rollout: dict[str, Any],
         rollout_event: dict[str, Any],
@@ -1964,13 +2036,20 @@ class RunStore:
         policy_new_status: str | None = None,
         policy_audit_event: dict[str, Any] | None = None,
     ) -> bool:
-        """Atomically commit simulation + CAS rollout update + telemetry + optional auto-pause.
+        """Atomically verify active approval + CAS rollout update + simulation + telemetry.
 
-        Returns False if the rollout status or updated_at changed concurrently
-        (e.g. due to a rollback, pause, or approval revocation).
+        Returns False if the approval is no longer active or if the rollout status/updated_at
+        changed concurrently (e.g. due to a rollback, pause, or approval revocation).
         """
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            appr_row = conn.execute(
+                "SELECT decision FROM policy_approvals WHERE approval_id = ?",
+                (required_approval_id,),
+            ).fetchone()
+            if appr_row is None or appr_row["decision"] != "approved":
+                conn.rollback()
+                return False
             cur = conn.execute(
                 """
                 UPDATE rollouts
@@ -2197,6 +2276,34 @@ class RunStore:
                             ),
                         )
                     paused_rollout_ids.append(rec["rollout_id"])
+                elif rec["status"] == "paused":
+                    # Retain paused state & original pause_reason; append explicit audit event
+                    rev = {
+                        "event_id": f"rev_{uuid.uuid4().hex[:12]}",
+                        "rollout_id": rec["rollout_id"],
+                        "event_type": "approval_revoked_while_paused",
+                        "previous_status": "paused",
+                        "new_status": "paused",
+                        "rollout_pct": int(rec["rollout_pct"]),
+                        "actor": actor_label,
+                        "reason": f"Approval {approval_id} revoked while rollout paused: {reason}",
+                        "metadata": {"approval_id": approval_id},
+                        "created_at": now_iso,
+                    }
+                    conn.execute(
+                        """
+                        INSERT INTO rollout_events (
+                            event_id, rollout_id, event_type, event_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (
+                            rev["event_id"],
+                            rev["rollout_id"],
+                            rev["event_type"],
+                            json.dumps(rev),
+                            now_iso,
+                        ),
+                    )
             conn.commit()
         return paused_rollout_ids
 
@@ -2248,4 +2355,132 @@ class RunStore:
             )
             conn.commit()
             return True
+
+    # ------------------------------------------------------------------
+    # Sprint 6: Atomic Idempotent Job Submission & Spend-Cap Plans
+    # ------------------------------------------------------------------
+
+    def create_evaluation_job_idempotent(
+        self,
+        record: dict[str, Any],
+        *,
+        fingerprint_fn: Any,
+    ) -> tuple[dict[str, Any], bool]:
+        """Atomically insert a job or return existing job for idempotency_key.
+
+        Returns `(job_record, created_new)`.
+        Raises `ValueError` (HTTP 409) if the idempotency_key already exists with
+        a different payload fingerprint. Never raises an unhandled IntegrityError.
+        """
+        idem_key = record.get("idempotency_key")
+        new_fp = record.get("payload_fingerprint", "")
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if idem_key:
+                existing_row = conn.execute(
+                    "SELECT record_json FROM evaluation_jobs WHERE idempotency_key = ?",
+                    (idem_key,),
+                ).fetchone()
+                if existing_row is not None:
+                    existing = json.loads(existing_row["record_json"])
+                    existing_fp = existing.get("payload_fingerprint") or fingerprint_fn(
+                        existing["job_type"], existing.get("payload", {})
+                    )
+                    if existing_fp != new_fp:
+                        conn.rollback()
+                        raise ValueError(
+                            f"Idempotency key '{idem_key}' was already used with a "
+                            "different request payload."
+                        )
+                    conn.commit()
+                    return existing, False
+
+            conn.execute(
+                """
+                INSERT INTO evaluation_jobs (
+                    job_id, job_type, idempotency_key, status, record_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record["job_id"],
+                    record["job_type"],
+                    idem_key,
+                    record["status"],
+                    json.dumps(record),
+                    record["created_at"],
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO evaluation_job_events (
+                    event_id, job_id, status, stage, message, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    f"jev_{uuid.uuid4().hex[:12]}",
+                    record["job_id"],
+                    record["status"],
+                    record.get("current_stage", "queued"),
+                    "Job queued.",
+                    record["created_at"],
+                ),
+            )
+            conn.commit()
+            return record, True
+
+    def save_spend_cap_plan(
+        self,
+        plan: dict[str, Any],
+        *,
+        actor: str = "operator",
+    ) -> None:
+        """Persist an immutable offline spend-cap preflight plan and audit event."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                INSERT INTO spend_cap_plans (
+                    plan_id, source_evaluation_id, collection_id, status, record_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    plan["plan_id"],
+                    plan["source_evaluation_id"],
+                    plan["collection_id"],
+                    plan["status"],
+                    json.dumps(plan),
+                    plan["created_at"],
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO spend_cap_plan_events (
+                    plan_id, event_type, actor, detail, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    plan["plan_id"],
+                    "spend_cap_plan_created",
+                    actor,
+                    f"Status={plan['status']} cap={plan['max_cost_cap_units']} RCU",
+                    plan["created_at"],
+                ),
+            )
+            conn.commit()
+
+    def get_spend_cap_plan(self, plan_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT record_json FROM spend_cap_plans WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()
+        return json.loads(row["record_json"]) if row is not None else None
+
+    def list_spend_cap_plans(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT record_json FROM spend_cap_plans ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [json.loads(r["record_json"]) for r in rows]
 
