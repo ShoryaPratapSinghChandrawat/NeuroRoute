@@ -19,6 +19,7 @@ from neuroroute.providers.base import (
     PaidSpendGuard,
     ProviderTransientError,
     compute_max_request_cost_usd,
+    estimate_conservative_input_tokens,
 )
 
 if TYPE_CHECKING:
@@ -272,14 +273,7 @@ class OpenRouterProvider(LLMProvider):
             model_revision=data.get("system_fingerprint"),
         )
 
-    async def generate_once(self, req: GenerationRequest) -> GenerationResult:
-        """Execute one generation attempt (raises ProviderTransientError on 429/5xx)."""
-        if not self.is_configured:
-            raise NeuroRouteError(
-                ErrorCode.RATE_LIMITED,
-                "OPENROUTER_API_KEY is not configured.",
-                status_code=503,
-            )
+    def _build_payload(self, req: GenerationRequest, *, stream: bool = False) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": req.model_id,
             "messages": req.messages,
@@ -288,6 +282,23 @@ class OpenRouterProvider(LLMProvider):
         }
         if req.max_reasoning_tokens is not None:
             payload["reasoning"] = {"max_tokens": req.max_reasoning_tokens}
+        if req.tools is not None:
+            payload["tools"] = req.tools
+        if req.tool_choice is not None:
+            payload["tool_choice"] = req.tool_choice
+        if stream:
+            payload["stream"] = True
+        return payload
+
+    async def generate_once(self, req: GenerationRequest) -> GenerationResult:
+        """Execute one generation attempt (raises ProviderTransientError on 429/5xx)."""
+        if not self.is_configured:
+            raise NeuroRouteError(
+                ErrorCode.RATE_LIMITED,
+                "OPENROUTER_API_KEY is not configured.",
+                status_code=503,
+            )
+        payload = self._build_payload(req, stream=False)
         t0 = time.perf_counter()
         data = await self._post_chat_once(payload)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -300,14 +311,7 @@ class OpenRouterProvider(LLMProvider):
                 "OPENROUTER_API_KEY is not configured.",
                 status_code=503,
             )
-        payload: dict[str, Any] = {
-            "model": req.model_id,
-            "messages": req.messages,
-            "temperature": req.temperature,
-            "max_tokens": req.max_tokens,
-        }
-        if req.max_reasoning_tokens is not None:
-            payload["reasoning"] = {"max_tokens": req.max_reasoning_tokens}
+        payload = self._build_payload(req, stream=False)
         t0 = time.perf_counter()
         try:
             data = await self._post_chat(payload)
@@ -328,15 +332,7 @@ class OpenRouterProvider(LLMProvider):
                 "OPENROUTER_API_KEY is not configured.",
                 status_code=503,
             )
-        payload: dict[str, Any] = {
-            "model": req.model_id,
-            "messages": req.messages,
-            "temperature": req.temperature,
-            "max_tokens": req.max_tokens,
-            "stream": True,
-        }
-        if req.max_reasoning_tokens is not None:
-            payload["reasoning"] = {"max_tokens": req.max_reasoning_tokens}
+        payload = self._build_payload(req, stream=True)
         async with self._client() as client:
             async with client.stream(
                 "POST",
@@ -368,27 +364,56 @@ class OpenRouterProvider(LLMProvider):
         if req.billing == "free":
             est_usd = 0.0
         elif tier_config is not None:
-            est_usd = compute_max_request_cost_usd(tier_config, req)
+            pricing_ev = self._spend_guard.get_pricing_evidence_model("openrouter", req.model_id)
+            est_usd = compute_max_request_cost_usd(
+                tier_config, req, pricing_evidence=pricing_ev
+            )
         else:
             est_usd = None
 
-        reserved_usd = await self._spend_guard.check_and_reserve(
+        reservation = await self._spend_guard.check_and_reserve(
             "openrouter",
             req.model_id,
             req.billing,
             estimated_cost_usd=est_usd,
         )
         call_dispatched = False
+        reconciled = False
         try:
+            if req.billing == "free":
+                ver = self._spend_guard.get_billing_verification("openrouter", req.model_id)
+                tpm_limit = ver.get("free_tpm_limit")
+                est_tokens: int | None = None
+                if tpm_limit is not None:
+                    est_in = estimate_conservative_input_tokens(
+                        req.messages,
+                        model_id=req.model_id,
+                        provider="openrouter",
+                        tools=req.tools,
+                        tool_choice=req.tool_choice,
+                        image_b64=req.image_b64,
+                    ).tokens
+                    est_tokens = est_in + int(req.max_tokens) + int(req.max_reasoning_tokens or 0)
+                await self._spend_guard.check_and_consume_free_quota(
+                    "openrouter",
+                    req.model_id,
+                    rpm_limit=ver.get("free_rpm_limit"),
+                    rpd_limit=ver.get("free_rpd_limit"),
+                    tpm_limit=tpm_limit,
+                    estimated_tokens=est_tokens,
+                )
+            await self._spend_guard.mark_dispatched(reservation.reservation_id)
             call_dispatched = True
             async for chunk in self._stream_generate_raw(req):
                 yield chunk
         finally:
-            await self._spend_guard.reconcile(
-                reserved_usd,
-                None,
-                billing=req.billing,
-                call_dispatched=call_dispatched,
-                provider="openrouter",
-                model_id=req.model_id,
-            )
+            if not reconciled:
+                reconciled = True
+                await self._spend_guard.reconcile(
+                    reservation.reservation_id,
+                    None if call_dispatched else 0.0,
+                    billing=req.billing,
+                    call_dispatched=call_dispatched,
+                    provider="openrouter",
+                    model_id=req.model_id,
+                )

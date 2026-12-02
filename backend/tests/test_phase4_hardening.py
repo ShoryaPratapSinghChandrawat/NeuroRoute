@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 import httpx
 import pytest
@@ -167,12 +168,13 @@ async def test_1b_empty_query_spoofed_image_and_disabled_modality_rejected() -> 
 
 
 @pytest.mark.asyncio
-async def test_1b_billable_fallback_blocked_and_parallel_ledger_atomic() -> None:
+async def test_1b_billable_fallback_blocked_and_parallel_ledger_atomic(tmp_path: Path) -> None:
     """Task 1b: PaidSpendGuard blocks unknown/paid billing and serializes parallel reservations."""
     import asyncio
+    from datetime import UTC, datetime, timedelta
 
     from neuroroute.core.schemas import NeuroRouteError
-    from neuroroute.providers.base import PaidSpendGuard
+    from neuroroute.providers.base import PaidSpendGuard, PricingVerificationEvidence
 
     guard = PaidSpendGuard(allow_paid_providers=False, max_actual_cost_usd=0.0)
 
@@ -187,13 +189,32 @@ async def test_1b_billable_fallback_blocked_and_parallel_ledger_atomic() -> None
         )
 
     # Parallel reservation race test with allow_paid_providers=True and cap=0.50 USD
-    guard_paid = PaidSpendGuard(allow_paid_providers=True, max_actual_cost_usd=0.50)
+    guard_paid = PaidSpendGuard(
+        allow_paid_providers=True,
+        max_actual_cost_usd=0.50,
+        spend_ledger_path=tmp_path / "paid_1b.db",
+    )
+    now = datetime.now(UTC)
+    guard_paid.record_pricing_verification(
+        PricingVerificationEvidence(
+            provider="groq",
+            model_id="m-paid",
+            usd_per_1k_in=0.01,
+            usd_per_1k_out=0.02,
+            max_input_tokens=4096,
+            source="groq_pricing_api",
+            verified_at=now,
+            effective_date=now,
+            expires_at=now + timedelta(hours=1),
+        )
+    )
 
     async def try_reserve(_: int) -> bool:
         try:
-            await guard_paid.check_and_reserve(
+            res = await guard_paid.check_and_reserve(
                 provider="groq", model_id="m-paid", billing="paid", estimated_cost_usd=0.10
             )
+            assert res.reservation_id.startswith("res_")
             return True
         except NeuroRouteError:
             return False

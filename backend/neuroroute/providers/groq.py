@@ -164,14 +164,7 @@ class GroqProvider(LLMProvider):
             model_revision=data.get("system_fingerprint"),
         )
 
-    async def generate_once(self, req: GenerationRequest) -> GenerationResult:
-        """Execute one generation attempt (raises ProviderTransientError on 429/5xx)."""
-        if not self.is_configured:
-            raise NeuroRouteError(
-                ErrorCode.RATE_LIMITED,
-                "GROQ_API_KEY is not configured.",
-                status_code=503,
-            )
+    def _build_payload(self, req: GenerationRequest) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": req.model_id,
             "messages": req.messages,
@@ -180,6 +173,21 @@ class GroqProvider(LLMProvider):
         }
         if req.max_reasoning_tokens is not None:
             payload["max_completion_tokens"] = req.max_tokens + req.max_reasoning_tokens
+        if req.tools is not None:
+            payload["tools"] = req.tools
+        if req.tool_choice is not None:
+            payload["tool_choice"] = req.tool_choice
+        return payload
+
+    async def generate_once(self, req: GenerationRequest) -> GenerationResult:
+        """Execute one generation attempt (raises ProviderTransientError on 429/5xx)."""
+        if not self.is_configured:
+            raise NeuroRouteError(
+                ErrorCode.RATE_LIMITED,
+                "GROQ_API_KEY is not configured.",
+                status_code=503,
+            )
+        payload = self._build_payload(req)
         t0 = time.perf_counter()
         data = await self._post_chat_once(payload)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -192,14 +200,7 @@ class GroqProvider(LLMProvider):
                 "GROQ_API_KEY is not configured.",
                 status_code=503,
             )
-        payload: dict[str, Any] = {
-            "model": req.model_id,
-            "messages": req.messages,
-            "temperature": req.temperature,
-            "max_tokens": req.max_tokens,
-        }
-        if req.max_reasoning_tokens is not None:
-            payload["max_completion_tokens"] = req.max_tokens + req.max_reasoning_tokens
+        payload = self._build_payload(req)
         t0 = time.perf_counter()
         try:
             data = await self._post_chat(payload)

@@ -125,6 +125,7 @@ class PolicyConfig(BaseModel):
     allow_paid_providers: bool = False
     max_actual_cost_usd: float = 0.0
     shared_ledger_guaranteed: bool = True
+    shared_spend_ledger_path: str | None = None
     billing_verification_ttl_s: int = 3600
     input_limits: InputLimitsConfig = Field(default_factory=InputLimitsConfig)
     features: FeaturesConfig = Field(default_factory=FeaturesConfig)
@@ -238,6 +239,10 @@ def load_config(
     env_max_usd = os.getenv("NEUROROUTE_MAX_ACTUAL_COST_USD")
     if env_max_usd is not None and env_max_usd.strip() != "":
         policy.max_actual_cost_usd = float(env_max_usd)
+
+    env_ledger = os.getenv("NEUROROUTE_SHARED_SPEND_LEDGER")
+    if env_ledger is not None and env_ledger.strip() != "":
+        policy.shared_spend_ledger_path = env_ledger.strip()
 
     provider_mode = os.getenv("NEUROROUTE_PROVIDER_MODE", "mock").strip().lower()
     if provider_mode not in ("auto", "mock"):
