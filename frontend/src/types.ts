@@ -595,3 +595,95 @@ export interface LifecycleAuditEvent {
   rollout_id?: string | null;
   created_at: string;
 }
+
+// ---- Sprint 4: Reliability, Telemetry, Async Jobs & Operator Approvals ----
+
+export type ApprovalDecision = "approved" | "rejected" | "revoked";
+
+export interface PolicyApprovalRecord {
+  approval_id: string;
+  policy_id: string;
+  policy_version: number;
+  policy_hash: string;
+  baseline_policy_id: string;
+  baseline_version: number;
+  baseline_hash: string;
+  collection_id: string;
+  collection_hash: string;
+  routing_strategy: RouteMode;
+  source_evaluation_id: string;
+  decision: ApprovalDecision;
+  approver_label: string;
+  identity_verification_mode: "local_operator_self_assertion";
+  reason: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export type EvaluationJobStatus =
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "cancelled"
+  | "interrupted";
+
+export interface EvaluationJobRecord {
+  job_id: string;
+  job_type: "workload_replay" | "policy_evaluation" | "rollout_simulation";
+  idempotency_key?: string | null;
+  status: EvaluationJobStatus;
+  progress_pct: number;
+  current_stage: string;
+  attempt_count: number;
+  execution_kind: "simulated_mock" | "live_provider";
+  payload: Record<string, unknown>;
+  result_ref?: Record<string, unknown> | null;
+  error_message?: string | null;
+  created_at: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+}
+
+export interface TelemetrySnapshot {
+  snapshot_id: string;
+  rollout_id: string;
+  simulation_id: string;
+  policy_id: string;
+  policy_version: number;
+  baseline_policy_id: string;
+  baseline_policy_version: number;
+  collection_id: string;
+  collection_hash: string;
+  rollout_pct: number;
+  overall_gate_status: GateOutcomeStatus;
+  baseline_mean_latency_ms?: number | null;
+  candidate_mean_latency_ms?: number | null;
+  baseline_mean_cost_units?: number | null;
+  candidate_mean_cost_units?: number | null;
+  auto_paused: boolean;
+  created_at: string;
+}
+
+export type AlertStatus = "open" | "acknowledged" | "resolved";
+export type AlertSeverity = "warning" | "critical";
+
+export interface RegressionAlert {
+  alert_id: string;
+  rollout_id: string;
+  policy_id: string;
+  policy_version: number;
+  simulation_id: string;
+  dedup_key: string;
+  trigger_metric: string;
+  observed_value: string;
+  threshold: string;
+  severity: AlertSeverity;
+  status: AlertStatus;
+  message: string;
+  acknowledged_by?: string | null;
+  resolved_by?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+

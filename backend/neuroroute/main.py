@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from neuroroute.api.routes_demo import run_forced_escalation_demo
+from neuroroute.api.routes_jobs import router as jobs_router
 from neuroroute.api.routes_policies import build_policies_router
 from neuroroute.api.routes_rollouts import build_rollouts_router
 from neuroroute.api.routes_workloads import build_workloads_router
@@ -27,6 +28,7 @@ from neuroroute.core.schemas import (
     QueryRequest,
     QueryResponse,
 )
+from neuroroute.jobs.worker import EvaluationJobManager
 from neuroroute.providers.registry import ProviderRegistry, runtime_spend_ledger_path
 from neuroroute.router.policy import run_adaptive
 from neuroroute.storage.db import RunStore
@@ -297,6 +299,13 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             status_code=501,
             content={"message": "not implemented until Phase 3"},
         )
+
+    app.state.store = store
+    app.state.config = cfg
+    job_manager = EvaluationJobManager(cfg, registry, retriever, store)
+    job_manager.recover_interrupted_jobs()
+    app.state.job_manager = job_manager
+    app.include_router(jobs_router)
 
     return app
 

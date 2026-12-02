@@ -4,7 +4,7 @@ This document describes the Sprint 3 governance layer implemented in `backend/ne
 
 ## 1. Policy Parameter Applicability Matrix
 
-Not every routing strategy consumes every `PolicyParameters` field. Query `GET /api/policies/applicability` for the machine-readable matrix:
+Not every routing strategy consumes every `PolicyParameters` field. Query `GET /api/policy-applicability` for the machine-readable matrix:
 
 - **`adaptive`**: Consumes `tau_route`, `tau_accept`, `tau_abstain`, `epsilon`, `tau_kb`, `self_consistency_k`, `max_cost_units`, `max_latency_ms`, and `max_escalations`.
 - **`static_rules`**: Consumes `tau_accept`, `tau_abstain`, `max_cost_units`, and `max_latency_ms`. Ignores `tau_route`, `epsilon`, `tau_kb`, `self_consistency_k`, and `max_escalations`.
@@ -43,3 +43,18 @@ Every transition atomically updates `routing_policy_versions.status` and appends
 - All Sprint 3 rollouts set `production_traffic_enabled = False` and execute offline with the mock provider (`execution_kind = "simulated_mock"`).
 - Simulated `PASS` results qualify a policy only for offline shadow/canary simulation and **never** authorize production traffic activation.
 - Paid provider dispatch remains permanently blocked (`paid_dispatch_not_supported`).
+
+## 6. Sprint 4: Reliability, Telemetry, Async Jobs & Operator Approvals
+
+- **Strict Offline Mock Boundary**: Rollout creation, simulation, and async evaluation jobs enforce `provider_mode == "mock"` and reject non-mock or mismatched source evaluations with HTTP `409 Conflict`.
+- **Canary Metric Semantics**:
+  - Categories missing on either baseline or candidate side are marked `insufficient_evidence`.
+  - Empty cohorts yield `INSUFFICIENT_DATA` (distinguished from execution failures which yield `BLOCKED`).
+  - Relative cost comparisons normalize to per-workload `mean_relative_cost_units` when cohort sizes differ.
+  - At `100%` canary assignment, the pinned source evaluation baseline summary/outcomes are used as the baseline reference.
+  - Rollout metrics report `health_status = "insufficient_evidence"` (never `healthy_simulated`) when the latest gate status is `INSUFFICIENT_DATA`.
+- **Atomic State Transitions**: Rollout advance, pause, resume, rollback, and auto-pause execute inside SQLite `BEGIN IMMEDIATE` transactions with compare-and-swap guards so rollout status, policy lifecycle status, and audit events cannot diverge.
+- **Evidence-Bound Operator Approvals**: `POST /api/approvals`, `GET /api/approvals`, `POST /api/approvals/{id}/revoke`, and `GET /api/approvals/{id}/events` bind approvals to immutable policy/baseline/collection/evaluation hashes. Identity mode is explicitly labeled `local_operator_self_assertion` (unverified local operator label, not SSO/RBAC).
+- **Durable Async Evaluation Jobs**: `POST /api/jobs/evaluations` returns HTTP `202 Accepted` with SQLite-backed persistence, idempotency keys, cancellation (`POST /api/jobs/{id}/cancel`), and startup restart recovery (`recover_interrupted_jobs()` marking stale `running` jobs as `interrupted`).
+- **Historical Telemetry & Regression Alerts**: Every simulation appends a `TelemetrySnapshot` (`GET /api/rollouts/{id}/telemetry`) and evaluates deterministic deduplicated `RegressionAlert`s (`GET /api/alerts`, `POST /api/alerts/{id}/acknowledge`, `POST /api/alerts/{id}/resolve`).
+

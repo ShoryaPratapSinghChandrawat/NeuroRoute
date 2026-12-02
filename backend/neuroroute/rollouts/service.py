@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
 from neuroroute.components.retriever import HybridRetriever
 from neuroroute.core.config import AppConfig
@@ -34,9 +35,17 @@ from neuroroute.rollouts.schemas import (
     RolloutSimulationResult,
     RolloutStatus,
 )
+from neuroroute.rollouts.telemetry import (
+    build_telemetry_snapshot,
+    evaluate_and_record_alerts,
+)
 from neuroroute.storage.db import RunStore
 from neuroroute.workloads.replay import _execution_kind_for, aggregate_candidate_outcomes
-from neuroroute.workloads.schemas import ReplayItemOutcome, WorkloadCollectionDetail
+from neuroroute.workloads.schemas import (
+    ReplayCandidateSummary,
+    ReplayItemOutcome,
+    WorkloadCollectionDetail,
+)
 
 ALLOWED_POLICY_TRANSITIONS: dict[str, set[str]] = {
     "draft": {"evaluated", "archived"},
@@ -179,12 +188,22 @@ class RolloutGovernanceService:
         )
         return event
 
+    def _require_mock_only(self) -> None:
+        """Hard server-side offline/mock-only boundary for Sprint 4 rollout governance."""
+        if self.config.provider_mode != "mock":
+            raise ValueError(
+                f"Offline mock-only rollout boundary violated: active provider_mode is "
+                f"'{self.config.provider_mode}' (must be 'mock')."
+            )
+
     def create_rollout(
         self,
         req: RolloutCreateRequest,
         default_gate: PromotionGateConfig,
     ) -> RolloutRecord:
-        """Create a persisted simulated rollout configuration for an eligible policy version."""
+        """Create a persisted simulated rollout strictly bound to its source evaluation."""
+        self._require_mock_only()
+
         cand_raw = self.store.get_policy_version(req.policy_id, req.policy_version)
         if cand_raw is None:
             raise LookupError("Candidate policy version not found.")
@@ -202,15 +221,58 @@ class RolloutGovernanceService:
         ev_raw = self.store.get_policy_evaluation(req.source_evaluation_id)
         if ev_raw is None:
             raise LookupError("Source policy evaluation not found.")
+
+        # Strict source-evaluation binding (Sprint 4 Section 4)
         if (
             ev_raw["candidate_policy_id"] != req.policy_id
             or int(ev_raw["candidate_version"]) != req.policy_version
+            or ev_raw["candidate_hash"] != cand_raw["content_sha256"]
         ):
-            raise ValueError("Source evaluation does not match candidate policy version.")
+            raise ValueError("Source evaluation candidate policy ID/version/hash mismatch.")
+        if (
+            ev_raw["baseline_policy_id"] != req.fallback_policy_id
+            or int(ev_raw["baseline_version"]) != req.fallback_policy_version
+            or ev_raw["baseline_hash"] != fb_raw["content_sha256"]
+        ):
+            raise ValueError("Source evaluation baseline/fallback policy ID/version/hash mismatch.")
+        if (
+            ev_raw["collection_id"] != req.collection_id
+            or ev_raw["collection_hash"] != col_raw["content_sha256"]
+        ):
+            raise ValueError("Source evaluation workload collection ID/hash mismatch.")
+        if ev_raw["routing_strategy"] != req.routing_strategy:
+            raise ValueError(
+                f"Source evaluation routing_strategy ('{ev_raw['routing_strategy']}') "
+                f"does not match requested rollout routing_strategy ('{req.routing_strategy}')."
+            )
+        if ev_raw["execution_kind"] != "simulated_mock" or ev_raw["provider_mode"] != "mock":
+            raise ValueError(
+                "Source evaluation must be offline mock evidence (execution_kind='simulated_mock')."
+            )
         if ev_raw["overall_gate_status"] != "PASS":
             raise ValueError(
                 f"Source evaluation must have status PASS (got {ev_raw['overall_gate_status']})."
             )
+
+        # Validate approval record if supplied
+        if req.approval_id is not None:
+            appr = self.store.get_policy_approval(req.approval_id)
+            if appr is None:
+                raise LookupError(f"Approval '{req.approval_id}' not found.")
+            if appr["decision"] != "approved":
+                raise ValueError(
+                    f"Approval '{req.approval_id}' is not active (decision='{appr['decision']}')."
+                )
+            if (
+                appr["source_evaluation_id"] != req.source_evaluation_id
+                or appr["policy_id"] != req.policy_id
+                or int(appr["policy_version"]) != req.policy_version
+                or appr["policy_hash"] != cand_raw["content_sha256"]
+                or appr["collection_id"] != req.collection_id
+                or appr["collection_hash"] != col_raw["content_sha256"]
+                or appr["routing_strategy"] != req.routing_strategy
+            ):
+                raise ValueError("Approval evidence does not match rollout parameters.")
 
         if req.gate_id:
             g_raw = self.store.get_promotion_gate(req.gate_id)
@@ -272,6 +334,7 @@ class RolloutGovernanceService:
             fallback_policy_version=req.fallback_policy_version,
             fallback_policy_hash=fb_raw["content_sha256"],
             source_evaluation_id=req.source_evaluation_id,
+            approval_id=req.approval_id,
             collection_id=req.collection_id,
             routing_strategy=req.routing_strategy,
             rollout_mode=req.rollout_mode,
@@ -309,7 +372,9 @@ class RolloutGovernanceService:
         actor: str = "operator",
         gate_overrides: PromotionGateConfig | None = None,
     ) -> RolloutSimulationResult:
-        """Run a deterministic offline shadow or canary simulation and enforce safety gates."""
+        """Run a deterministic offline mock-only shadow or canary simulation."""
+        self._require_mock_only()
+
         raw = self.store.get_rollout(rollout_id)
         if raw is None:
             raise LookupError("Rollout not found.")
@@ -392,6 +457,23 @@ class RolloutGovernanceService:
                 b_summary, b_outcomes = await self.eval_service._run_policy_pass(
                     b_col, baseline_ver, rollout.routing_strategy, base_ns
                 )
+            elif rollout.rollout_pct == 100:
+                # At 100% candidate assignment, use pinned source evaluation baseline reference
+                src_ev = self.store.get_policy_evaluation(rollout.source_evaluation_id)
+                if (
+                    src_ev is not None
+                    and src_ev["collection_hash"] == collection.content_sha256
+                    and src_ev["baseline_hash"] == baseline_ver.content_sha256
+                    and src_ev["routing_strategy"] == rollout.routing_strategy
+                ):
+                    b_summary = ReplayCandidateSummary.model_validate(src_ev["baseline_summary"])
+                    b_outcomes = [
+                        ReplayItemOutcome.model_validate(o) for o in src_ev["baseline_outcomes"]
+                    ]
+                else:
+                    b_summary = aggregate_candidate_outcomes(
+                        rollout.routing_strategy, [], exec_kind
+                    )
             else:
                 b_summary = aggregate_candidate_outcomes(rollout.routing_strategy, [], exec_kind)
             if c_records:
@@ -472,6 +554,12 @@ class RolloutGovernanceService:
             updated_rollout.model_dump(mode="json"),
             ev.model_dump(mode="json"),
         )
+        # Sprint 4: Persist append-only telemetry snapshot & deterministic regression alerts
+        self.store.save_telemetry_snapshot(
+            build_telemetry_snapshot(updated_rollout, sim_result).model_dump(mode="json")
+        )
+        evaluate_and_record_alerts(self.store, updated_rollout, sim_result)
+
         if auto_paused:
             cur_pol = self.store.get_policy_version(rollout.policy_id, rollout.policy_version)
             if cur_pol and cur_pol["status"] in ("shadow_configured", "canary_configured"):
@@ -528,10 +616,32 @@ class RolloutGovernanceService:
             metadata={"previous_pct": rollout.rollout_pct, "target_pct": req.target_pct},
             created_at=now_iso,
         )
-        self.store.save_rollout_with_event(
-            updated.model_dump(mode="json"),
-            ev.model_dump(mode="json"),
+        pol_audit: dict[str, Any] | None = None
+        pol_new_status: str | None = None
+        cur_pol = self.store.get_policy_version(rollout.policy_id, rollout.policy_version)
+        if cur_pol and cur_pol["status"] == "shadow_configured":
+            pol_new_status = "canary_configured"
+            pol_audit = LifecycleAuditEvent(
+                event_id=f"paud_{uuid.uuid4().hex[:12]}",
+                policy_id=rollout.policy_id,
+                version=rollout.policy_version,
+                previous_state="shadow_configured",
+                new_state="canary_configured",
+                actor=req.actor,
+                reason=f"Advanced rollout {rollout_id} to {req.target_pct}% canary",
+                rollout_id=rollout_id,
+                created_at=now_iso,
+            ).model_dump(mode="json")
+
+        ok = self.store.execute_rollout_transition_atomic(
+            expected_rollout_status=rollout.status,
+            updated_rollout=updated.model_dump(mode="json"),
+            rollout_event=ev.model_dump(mode="json"),
+            policy_new_status=pol_new_status,
+            policy_audit_event=pol_audit,
         )
+        if not ok:
+            raise ValueError("Concurrent rollout state change detected; advance aborted.")
         return updated
 
     def pause_rollout(self, rollout_id: str, req: RolloutPauseRequest) -> RolloutRecord:
@@ -558,10 +668,31 @@ class RolloutGovernanceService:
             reason=req.reason,
             created_at=now_iso,
         )
-        self.store.save_rollout_with_event(
-            updated.model_dump(mode="json"),
-            ev.model_dump(mode="json"),
+        pol_audit: dict[str, Any] | None = None
+        pol_new_status: str | None = None
+        cur_pol = self.store.get_policy_version(rollout.policy_id, rollout.policy_version)
+        if cur_pol and cur_pol["status"] in ("shadow_configured", "canary_configured"):
+            pol_new_status = "paused"
+            pol_audit = LifecycleAuditEvent(
+                event_id=f"paud_{uuid.uuid4().hex[:12]}",
+                policy_id=rollout.policy_id,
+                version=rollout.policy_version,
+                previous_state=str(cur_pol["status"]),
+                new_state="paused",
+                actor=req.actor,
+                reason=req.reason,
+                rollout_id=rollout_id,
+                created_at=now_iso,
+            ).model_dump(mode="json")
+        ok = self.store.execute_rollout_transition_atomic(
+            expected_rollout_status=rollout.status,
+            updated_rollout=updated.model_dump(mode="json"),
+            rollout_event=ev.model_dump(mode="json"),
+            policy_new_status=pol_new_status,
+            policy_audit_event=pol_audit,
         )
+        if not ok:
+            raise ValueError("Concurrent rollout state change detected; pause aborted.")
         return updated
 
     def resume_rollout(self, rollout_id: str, req: RolloutResumeRequest) -> RolloutRecord:
@@ -571,7 +702,7 @@ class RolloutGovernanceService:
         rollout = RolloutRecord.model_validate(raw)
         if rollout.status != "paused":
             raise ValueError(f"Only paused rollouts can be resumed (current: {rollout.status}).")
-        if rollout.last_gate_status in ("FAIL", "BLOCKED"):
+        if rollout.last_gate_status in ("FAIL", "BLOCKED", "INSUFFICIENT_DATA"):
             raise ValueError(
                 f"Cannot resume rollout while last safety gate is '{rollout.last_gate_status}'. "
                 "Re-simulate or roll back."
@@ -594,10 +725,31 @@ class RolloutGovernanceService:
             reason=req.reason,
             created_at=now_iso,
         )
-        self.store.save_rollout_with_event(
-            updated.model_dump(mode="json"),
-            ev.model_dump(mode="json"),
+        pol_audit: dict[str, Any] | None = None
+        pol_new_status: str | None = None
+        cur_pol = self.store.get_policy_version(rollout.policy_id, rollout.policy_version)
+        if cur_pol and cur_pol["status"] == "paused":
+            pol_new_status = resumed_status
+            pol_audit = LifecycleAuditEvent(
+                event_id=f"paud_{uuid.uuid4().hex[:12]}",
+                policy_id=rollout.policy_id,
+                version=rollout.policy_version,
+                previous_state="paused",
+                new_state=resumed_status,
+                actor=req.actor,
+                reason=req.reason,
+                rollout_id=rollout_id,
+                created_at=now_iso,
+            ).model_dump(mode="json")
+        ok = self.store.execute_rollout_transition_atomic(
+            expected_rollout_status="paused",
+            updated_rollout=updated.model_dump(mode="json"),
+            rollout_event=ev.model_dump(mode="json"),
+            policy_new_status=pol_new_status,
+            policy_audit_event=pol_audit,
         )
+        if not ok:
+            raise ValueError("Concurrent rollout state change detected; resume aborted.")
         return updated
 
     def rollback_rollout(self, rollout_id: str, req: RolloutRollbackRequest) -> RolloutRecord:
@@ -642,23 +794,39 @@ class RolloutGovernanceService:
             },
             created_at=now_iso,
         )
-        self.store.save_rollout_with_event(
-            updated.model_dump(mode="json"),
-            ev.model_dump(mode="json"),
-        )
+        pol_audit: dict[str, Any] | None = None
+        pol_new_status: str | None = None
         cur_pol = self.store.get_policy_version(rollout.policy_id, rollout.policy_version)
         if cur_pol and cur_pol["status"] in ("shadow_configured", "canary_configured", "paused"):
-            self.transition_policy_state(
+            pol_new_status = "rolled_back"
+            pol_audit = LifecycleAuditEvent(
+                event_id=f"paud_{uuid.uuid4().hex[:12]}",
                 policy_id=rollout.policy_id,
                 version=rollout.policy_version,
-                target_state="rolled_back",
+                previous_state=str(cur_pol["status"]),
+                new_state="rolled_back",
                 actor=req.actor,
                 reason=(
                     f"Rolled back to {rollout.fallback_policy_id} "
                     f"v{rollout.fallback_policy_version}: {req.reason}"
                 ),
                 rollout_id=rollout_id,
-            )
+                created_at=now_iso,
+            ).model_dump(mode="json")
+
+        ok = self.store.execute_rollout_transition_atomic(
+            expected_rollout_status=rollout.status,
+            updated_rollout=updated.model_dump(mode="json"),
+            rollout_event=ev.model_dump(mode="json"),
+            policy_new_status=pol_new_status,
+            policy_audit_event=pol_audit,
+        )
+        if not ok:
+            # Check idempotency if another request already rolled back concurrently
+            latest = self.store.get_rollout(rollout_id)
+            if latest and latest["status"] == "rolled_back":
+                return RolloutRecord.model_validate(latest)
+            raise ValueError("Concurrent rollout state change detected; rollback aborted.")
         return updated
 
     def get_metrics_snapshot(self, rollout_id: str) -> RolloutMetricsSnapshot:
@@ -686,6 +854,8 @@ class RolloutGovernanceService:
             health = "rolled_back"
         elif rollout.status == "paused" or sim.overall_gate_status in ("FAIL", "BLOCKED"):
             health = "degraded_paused"
+        elif sim.overall_gate_status == "INSUFFICIENT_DATA":
+            health = "insufficient_evidence"
         else:
             health = "healthy_simulated"
         return RolloutMetricsSnapshot(

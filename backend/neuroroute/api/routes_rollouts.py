@@ -16,6 +16,12 @@ from neuroroute.policies.applicability import (
 )
 from neuroroute.policies.schemas import PromotionGateConfig
 from neuroroute.providers.registry import ProviderRegistry
+from neuroroute.rollouts.approvals import (
+    PolicyApprovalCreateRequest,
+    PolicyApprovalRecord,
+    PolicyApprovalRevokeRequest,
+    PolicyApprovalService,
+)
 from neuroroute.rollouts.schemas import (
     LifecycleAuditEvent,
     LifecycleTransitionRequest,
@@ -30,6 +36,7 @@ from neuroroute.rollouts.schemas import (
     RolloutSimulationResult,
 )
 from neuroroute.rollouts.service import ALLOWED_POLICY_TRANSITIONS, RolloutGovernanceService
+from neuroroute.rollouts.telemetry import AlertTransitionRequest, transition_alert_status
 from neuroroute.storage.db import RunStore
 
 
@@ -245,6 +252,112 @@ def build_rollouts_router(
                 }
                 for s in sims
             ],
+        }
+
+    # ---- Sprint 4: Operator Approvals ----
+
+    approval_service = PolicyApprovalService(store)
+
+    @router.post("/api/approvals", response_model=PolicyApprovalRecord)
+    async def create_approval(req: PolicyApprovalCreateRequest) -> PolicyApprovalRecord:
+        try:
+            return approval_service.create_approval(req)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.get("/api/approvals")
+    async def list_approvals(
+        policy_id: str | None = None,
+        decision: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        rows = approval_service.list_approvals(
+            policy_id=policy_id, decision=decision, limit=limit
+        )
+        return {"approvals": [r.model_dump(mode="json") for r in rows]}
+
+    @router.post("/api/approvals/{approval_id}/revoke", response_model=PolicyApprovalRecord)
+    async def revoke_approval(
+        approval_id: str, req: PolicyApprovalRevokeRequest
+    ) -> PolicyApprovalRecord:
+        try:
+            return approval_service.revoke_approval(approval_id, req)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.get("/api/approvals/{approval_id}/events")
+    async def list_approval_events(approval_id: str) -> dict[str, Any]:
+        if store.get_policy_approval(approval_id) is None:
+            raise HTTPException(status_code=404, detail="Approval not found.")
+        return {
+            "approval_id": approval_id,
+            "events": store.list_policy_approval_events(approval_id),
+        }
+
+    # ---- Sprint 4: Historical Telemetry & Regression Alerts ----
+
+    @router.get("/api/rollouts/{rollout_id}/telemetry")
+    async def get_rollout_telemetry(rollout_id: str, limit: int = 50) -> dict[str, Any]:
+        if store.get_rollout(rollout_id) is None:
+            raise HTTPException(status_code=404, detail="Rollout not found.")
+        return {
+            "rollout_id": rollout_id,
+            "snapshots": store.list_telemetry_snapshots(rollout_id, limit=limit),
+        }
+
+    @router.get("/api/alerts")
+    async def list_alerts(
+        rollout_id: str | None = None,
+        status: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        return {
+            "alerts": store.list_regression_alerts(
+                rollout_id=rollout_id, status=status, limit=limit
+            )
+        }
+
+    @router.post("/api/alerts/{alert_id}/acknowledge")
+    async def acknowledge_alert(
+        alert_id: str, req: AlertTransitionRequest | None = None
+    ) -> dict[str, Any]:
+        body = req or AlertTransitionRequest()
+        try:
+            alert = transition_alert_status(
+                store, alert_id, "acknowledged", actor=body.actor, note=body.note
+            )
+            return alert.model_dump(mode="json")
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.post("/api/alerts/{alert_id}/resolve")
+    async def resolve_alert(
+        alert_id: str, req: AlertTransitionRequest | None = None
+    ) -> dict[str, Any]:
+        body = req or AlertTransitionRequest()
+        try:
+            alert = transition_alert_status(
+                store, alert_id, "resolved", actor=body.actor, note=body.note
+            )
+            return alert.model_dump(mode="json")
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.get("/api/alerts/{alert_id}/events")
+    async def list_alert_events(alert_id: str) -> dict[str, Any]:
+        if store.get_regression_alert(alert_id) is None:
+            raise HTTPException(status_code=404, detail="Alert not found.")
+        return {
+            "alert_id": alert_id,
+            "events": store.list_regression_alert_events(alert_id),
         }
 
     return router

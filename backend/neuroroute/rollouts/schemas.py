@@ -85,6 +85,7 @@ class RolloutCreateRequest(BaseModel):
     rollout_pct: RolloutStagePct = Field(default=5)
     cohort_seed: str = Field(default="default-cohort-v1", min_length=1, max_length=120)
     gate_id: str | None = None
+    approval_id: str | None = None
     actor: str = Field(default="operator", min_length=1, max_length=80)
 
 
@@ -99,6 +100,7 @@ class RolloutRecord(BaseModel):
     fallback_policy_version: int
     fallback_policy_hash: str
     source_evaluation_id: str
+    approval_id: str | None = None
     collection_id: str
     routing_strategy: PublicMode
     rollout_mode: RolloutMode
@@ -218,7 +220,13 @@ class RolloutMetricsSnapshot(BaseModel):
     execution_kind: Literal["simulated_mock", "live_provider"]
     production_traffic_enabled: bool = False
     telemetry_available: bool
-    health_status: Literal["healthy_simulated", "degraded_paused", "rolled_back", "no_telemetry"]
+    health_status: Literal[
+        "healthy_simulated",
+        "degraded_paused",
+        "insufficient_evidence",
+        "rolled_back",
+        "no_telemetry",
+    ]
     baseline_request_count: int | None = None
     candidate_request_count: int | None = None
     baseline_summary: ReplayCandidateSummary | None = None

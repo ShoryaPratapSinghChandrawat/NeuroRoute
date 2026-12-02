@@ -299,7 +299,9 @@ def compute_category_comparisons(
         )
 
         status: Literal["improved", "regressed", "unchanged", "insufficient_evidence"]
-        if c_fr > b_fr or (b_pr is not None and c_pr is not None and c_pr < b_pr):
+        if len(b_items) == 0 or len(c_items) == 0:
+            status = "insufficient_evidence"
+        elif c_fr > b_fr or (b_pr is not None and c_pr is not None and c_pr < b_pr):
             status = "regressed"
         elif (
             c_fr < b_fr
@@ -338,8 +340,8 @@ def evaluate_promotion_gates(
     results: list[GateResult] = []
     n_workloads = min(baseline.total_workloads, candidate.total_workloads)
 
-    # Blocked check: if candidate or baseline completely failed with zero completed workloads
-    if n_workloads == 0 or (candidate.succeeded == 0 and candidate.failed > 0):
+    # Distinguish empty cohort (INSUFFICIENT_DATA) from actual execution failure (BLOCKED)
+    if candidate.total_workloads > 0 and candidate.succeeded == 0 and candidate.failed > 0:
         results.append(
             GateResult(
                 gate_name="execution_completeness",
@@ -352,6 +354,24 @@ def evaluate_promotion_gates(
             )
         )
         return "BLOCKED", results
+
+    if n_workloads == 0:
+        results.append(
+            GateResult(
+                gate_name="min_evaluated_workloads",
+                threshold=f">= {gate_cfg.min_evaluated_workloads}",
+                baseline_value=str(baseline.total_workloads),
+                candidate_value=str(candidate.total_workloads),
+                actual_delta=str(-gate_cfg.min_evaluated_workloads),
+                status="INSUFFICIENT_DATA",
+                reason=(
+                    "Empty cohort assigned (baseline="
+                    f"{baseline.total_workloads}, candidate={candidate.total_workloads}); "
+                    "cannot compare cohorts."
+                ),
+            )
+        )
+        return "INSUFFICIENT_DATA", results
 
     # 1. Minimum evaluated workload count
     if n_workloads < gate_cfg.min_evaluated_workloads:
@@ -439,18 +459,24 @@ def evaluate_promotion_gates(
             )
         )
 
-    # 4. Relative cost increase gate
-    cost_pct = _pct_change(
-        baseline.total_relative_cost_units,
-        candidate.total_relative_cost_units,
+    # 4. Relative cost increase gate (use per-workload mean RCU when cohort sizes differ)
+    use_mean_cost = baseline.total_workloads != candidate.total_workloads
+    b_cost_val = (
+        baseline.mean_relative_cost_units if use_mean_cost else baseline.total_relative_cost_units
     )
-    if cost_pct is None:
+    c_cost_val = (
+        candidate.mean_relative_cost_units
+        if use_mean_cost
+        else candidate.total_relative_cost_units
+    )
+    cost_pct = _pct_change(b_cost_val, c_cost_val)
+    if cost_pct is None or b_cost_val is None or c_cost_val is None:
         results.append(
             GateResult(
                 gate_name="max_relative_cost_increase_pct",
                 threshold=f"<= +{gate_cfg.max_relative_cost_increase_pct:.1f}%",
-                baseline_value=str(baseline.total_relative_cost_units),
-                candidate_value=str(candidate.total_relative_cost_units),
+                baseline_value=str(b_cost_val),
+                candidate_value=str(c_cost_val),
                 actual_delta="unavailable",
                 status="INSUFFICIENT_DATA",
                 reason="Relative cost units unavailable.",
@@ -460,18 +486,19 @@ def evaluate_promotion_gates(
         cost_status: GateOutcomeStatus = (
             "PASS" if cost_pct <= gate_cfg.max_relative_cost_increase_pct else "FAIL"
         )
+        unit_lbl = "RCU/workload" if use_mean_cost else "RCU"
         results.append(
             GateResult(
                 gate_name="max_relative_cost_increase_pct",
                 threshold=f"<= +{gate_cfg.max_relative_cost_increase_pct:.1f}%",
-                baseline_value=f"{baseline.total_relative_cost_units:.4f} RCU",
-                candidate_value=f"{candidate.total_relative_cost_units:.4f} RCU",
+                baseline_value=f"{b_cost_val:.4f} {unit_lbl}",
+                candidate_value=f"{c_cost_val:.4f} {unit_lbl}",
                 actual_delta=f"{cost_pct:+.1f}%",
                 status=cost_status,
                 reason=(
-                    "Relative cost units within allowed bound."
+                    f"Relative cost ({unit_lbl}) within allowed bound."
                     if cost_status == "PASS"
-                    else f"Relative cost units increased by {cost_pct:+.1f}%."
+                    else f"Relative cost ({unit_lbl}) increased by {cost_pct:+.1f}%."
                 ),
             )
         )

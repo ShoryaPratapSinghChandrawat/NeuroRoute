@@ -4,6 +4,7 @@ import { ComparePage } from "./pages/ComparePage";
 import { EvaluationPage } from "./pages/EvaluationPage";
 import { PlaygroundPage } from "./pages/PlaygroundPage";
 import { PolicyIntelligencePage } from "./pages/PolicyIntelligencePage";
+import { ReliabilityCenterPage } from "./pages/ReliabilityCenterPage";
 import { RolloutControlCenterPage } from "./pages/RolloutControlCenterPage";
 import { RouterLabPage } from "./pages/RouterLabPage";
 import { RunsPage } from "./pages/RunsPage";
@@ -16,6 +17,7 @@ type Tab =
   | "workload-lab"
   | "policy-intelligence"
   | "rollout-control"
+  | "reliability-center"
   | "evaluation"
   | "router-lab"
   | "runs";
@@ -77,6 +79,12 @@ export function App() {
             Rollout Control Center
           </button>
           <button
+            className={tab === "reliability-center" ? "active" : ""}
+            onClick={() => setTab("reliability-center")}
+          >
+            Reliability Center
+          </button>
+          <button
             className={tab === "evaluation" ? "active" : ""}
             onClick={() => setTab("evaluation")}
           >
@@ -105,6 +113,7 @@ export function App() {
       {tab === "workload-lab" && <WorkloadLabPage health={health} />}
       {tab === "policy-intelligence" && <PolicyIntelligencePage health={health} />}
       {tab === "rollout-control" && <RolloutControlCenterPage health={health} />}
+      {tab === "reliability-center" && <ReliabilityCenterPage />}
       {tab === "evaluation" && <EvaluationPage />}
       {tab === "router-lab" && <RouterLabPage health={health} />}
       {tab === "runs" && <RunsPage />}

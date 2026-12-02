@@ -2,8 +2,10 @@ import { parseSseStream } from "./sseParser";
 import type {
   CompareResponse,
   EvalResultsResponse,
+  EvaluationJobRecord,
   HealthResponse,
   LifecycleAuditEvent,
+  PolicyApprovalRecord,
   PolicyDetail,
   PolicyEvaluationDetail,
   PolicyEvaluationSummary,
@@ -12,6 +14,7 @@ import type {
   PolicyVersionRecord,
   PromotionGateConfig,
   QueryResponse,
+  RegressionAlert,
   ReplayRunDetail,
   ReplayRunSummary,
   RolloutEvent,
@@ -23,6 +26,7 @@ import type {
   RouteMode,
   RunSummary,
   StreamEvent,
+  TelemetrySnapshot,
   WorkloadCollectionDetail,
   WorkloadCollectionSummary,
   WorkloadImportPreviewResponse,
@@ -380,3 +384,107 @@ export async function fetchPolicyAuditEvents(
   const res = await fetch(`/api/policies/${encodeURIComponent(policyId)}/audit-events`);
   return parseJsonOrThrow<{ policy_id: string; audit_events: LifecycleAuditEvent[] }>(res);
 }
+
+// ---- Sprint 4: Operator Approvals, Async Jobs, Telemetry & Alerts ----
+
+export async function fetchApprovals(
+  policyId?: string,
+): Promise<{ approvals: PolicyApprovalRecord[] }> {
+  const qs = policyId ? `?policy_id=${encodeURIComponent(policyId)}` : "";
+  const res = await fetch(`/api/approvals${qs}`);
+  return parseJsonOrThrow<{ approvals: PolicyApprovalRecord[] }>(res);
+}
+
+export async function createApproval(payload: {
+  source_evaluation_id: string;
+  decision: "approved" | "rejected";
+  approver_label: string;
+  reason: string;
+}): Promise<PolicyApprovalRecord> {
+  const res = await fetch("/api/approvals", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<PolicyApprovalRecord>(res);
+}
+
+export async function revokeApproval(
+  approvalId: string,
+  reason: string,
+  actorLabel = "local-operator",
+): Promise<PolicyApprovalRecord> {
+  const res = await fetch(`/api/approvals/${encodeURIComponent(approvalId)}/revoke`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ reason, actor_label: actorLabel }),
+  });
+  return parseJsonOrThrow<PolicyApprovalRecord>(res);
+}
+
+export async function fetchEvaluationJobs(): Promise<{ jobs: EvaluationJobRecord[] }> {
+  const res = await fetch("/api/jobs");
+  return parseJsonOrThrow<{ jobs: EvaluationJobRecord[] }>(res);
+}
+
+export async function submitEvaluationJob(payload: {
+  job_type: "workload_replay" | "policy_evaluation" | "rollout_simulation";
+  payload: Record<string, unknown>;
+  idempotency_key?: string;
+}): Promise<EvaluationJobRecord> {
+  const res = await fetch("/api/jobs/evaluations", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<EvaluationJobRecord>(res);
+}
+
+export async function cancelEvaluationJob(jobId: string): Promise<EvaluationJobRecord> {
+  const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ actor: "local-operator", reason: "Cancelled from Reliability Center" }),
+  });
+  return parseJsonOrThrow<EvaluationJobRecord>(res);
+}
+
+export async function fetchRolloutTelemetry(
+  rolloutId: string,
+): Promise<{ rollout_id: string; snapshots: TelemetrySnapshot[] }> {
+  const res = await fetch(`/api/rollouts/${encodeURIComponent(rolloutId)}/telemetry`);
+  return parseJsonOrThrow<{ rollout_id: string; snapshots: TelemetrySnapshot[] }>(res);
+}
+
+export async function fetchRegressionAlerts(
+  rolloutId?: string,
+): Promise<{ alerts: RegressionAlert[] }> {
+  const qs = rolloutId ? `?rollout_id=${encodeURIComponent(rolloutId)}` : "";
+  const res = await fetch(`/api/alerts${qs}`);
+  return parseJsonOrThrow<{ alerts: RegressionAlert[] }>(res);
+}
+
+export async function acknowledgeRegressionAlert(
+  alertId: string,
+  note = "Acknowledged in Reliability Center",
+): Promise<RegressionAlert> {
+  const res = await fetch(`/api/alerts/${encodeURIComponent(alertId)}/acknowledge`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ actor: "local-operator", note }),
+  });
+  return parseJsonOrThrow<RegressionAlert>(res);
+}
+
+export async function resolveRegressionAlert(
+  alertId: string,
+  note = "Resolved in Reliability Center",
+): Promise<RegressionAlert> {
+  const res = await fetch(`/api/alerts/${encodeURIComponent(alertId)}/resolve`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ actor: "local-operator", note }),
+  });
+  return parseJsonOrThrow<RegressionAlert>(res);
+}
+
