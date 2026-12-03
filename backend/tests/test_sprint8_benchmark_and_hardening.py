@@ -239,7 +239,7 @@ def test_benchmark_compatibility_and_validation_rules(tmp_path: Path) -> None:
         assert r_ok.status_code == 201, r_ok.text
         rep = r_ok.json()
         assert rep["execution_kind"] == "simulated_mock"
-        assert rep["calculation_version"] == "sprint8_5_benchmark_v6"
+        assert rep["calculation_version"] == "sprint8_6_benchmark_v7"
 
         for bad_id in [
             "ev_bad_col",
@@ -949,7 +949,7 @@ def test_sprint8_3_partial_observations_with_failed_workloads_and_observation_co
         )
         assert r.status_code == 201, r.text
         rep = r.json()
-        assert rep["calculation_version"] == "sprint8_5_benchmark_v6"
+        assert rep["calculation_version"] == "sprint8_6_benchmark_v7"
         by_id = {c["evaluation_id"]: c for c in rep["candidates"]}
 
         cp = by_id["ev_s83_partial"]
@@ -1415,6 +1415,156 @@ def test_sprint8_5_missing_summary_keys_and_type_integrity_rejections(
                 "SELECT COUNT(*) FROM policy_benchmark_report_events"
             ).fetchone()[0]
         assert event_cnt == 0
+
+
+# ---------------------------------------------------------------------------
+# 9. Sprint 8.6: Summary-Only Fallback Schema & Scalar Integrity Tests
+# ---------------------------------------------------------------------------
+
+
+def test_sprint8_6_summary_only_schema_and_scalar_integrity_rejections(
+    tmp_path: Path,
+) -> None:
+    """Reject malformed summary-only records (types, missing totals, NaN/inf, bounds) with 409."""
+    app, store, db_path = _make_app(tmp_path)
+
+    def _sum_eval(ev_id: str, cand_sum, base_sum, wl_count: int = 4) -> dict:
+        ev = _make_real_shaped_eval(
+            eval_id=ev_id,
+            candidate_id=f"cand_{ev_id}",
+            baseline_outcomes=[],
+            candidate_outcomes=[],
+        )
+        ev["workload_count"] = wl_count
+        ev["candidate_summary"] = cand_sum
+        ev["baseline_summary"] = base_sum
+        return ev
+
+    store.save_policy_evaluation(
+        _sum_eval("ev_s86_anchor", {"total_workloads": 4}, {"total_workloads": 4})
+    )
+
+    bad_cases = [
+        ("ev_s86_cand_no_total", {}, {"total_workloads": 4}, "candidate_total_workloads"),
+        ("ev_s86_base_no_total", {"total_workloads": 4}, {}, "baseline_total_workloads"),
+        ("ev_s86_cand_none", None, {"total_workloads": 4}, "candidate_summary_type"),
+        ("ev_s86_base_none", {"total_workloads": 4}, None, "baseline_summary_type"),
+        ("ev_s86_cand_list", [], {"total_workloads": 4}, "candidate_summary_type"),
+        ("ev_s86_base_list", {"total_workloads": 4}, [], "baseline_summary_type"),
+        (
+            "ev_s86_cand_bool_total",
+            {"total_workloads": True},
+            {"total_workloads": 4},
+            "candidate_total_workloads",
+        ),
+        (
+            "ev_s86_base_str_total",
+            {"total_workloads": 4},
+            {"total_workloads": "4"},
+            "baseline_total_workloads",
+        ),
+        (
+            "ev_s86_float_succ",
+            {"total_workloads": 4, "succeeded": 4.0},
+            {"total_workloads": 4},
+            "candidate_succeeded",
+        ),
+        (
+            "ev_s86_bool_fail",
+            {"total_workloads": 4, "failed": False},
+            {"total_workloads": 4},
+            "candidate_failed",
+        ),
+        (
+            "ev_s86_neg_abst",
+            {"total_workloads": 4, "abstention_count": -1},
+            {"total_workloads": 4},
+            "candidate_abstention_count",
+        ),
+        (
+            "ev_s86_passed_gt_graded",
+            {"total_workloads": 4, "graded_count": 2, "passed_count": 3},
+            {"total_workloads": 4},
+            "candidate_passed_count",
+        ),
+        (
+            "ev_s86_str_lat",
+            {"total_workloads": 4, "mean_latency_ms": "10.0"},
+            {"total_workloads": 4},
+            "candidate_mean_latency_ms",
+        ),
+        (
+            "ev_s86_nan_cost",
+            {"total_workloads": 4, "mean_relative_cost_units": float("nan")},
+            {"total_workloads": 4},
+            "candidate_mean_relative_cost_units",
+        ),
+        (
+            "ev_s86_inf_cost",
+            {"total_workloads": 4, "mean_relative_cost_units": float("inf")},
+            {"total_workloads": 4},
+            "candidate_mean_relative_cost_units",
+        ),
+        (
+            "ev_s86_pass_rate_oob",
+            {"total_workloads": 4, "pass_rate": 1.25},
+            {"total_workloads": 4},
+            "candidate_pass_rate",
+        ),
+    ]
+
+    for ev_id, c_sum, b_sum, _ in bad_cases:
+        store.save_policy_evaluation(_sum_eval(ev_id, c_sum, b_sum))
+
+    with TestClient(app) as client:
+        for bad_id, _, _, expected_dim in bad_cases:
+            r = client.post(
+                "/api/policy-benchmarks",
+                json={"evaluation_ids": ["ev_s86_anchor", bad_id]},
+            )
+            assert r.status_code == 409, f"{bad_id}: expected 409, got {r.status_code}: {r.text}"
+            detail = r.json()["detail"]
+            assert bad_id in detail
+            assert expected_dim in detail
+
+        assert store.list_policy_benchmark_reports() == []
+        with sqlite3.connect(db_path) as conn:
+            event_cnt = conn.execute(
+                "SELECT COUNT(*) FROM policy_benchmark_report_events"
+            ).fetchone()[0]
+        assert event_cnt == 0
+
+
+def test_sprint8_6_valid_summary_only_with_optional_fields_omitted(tmp_path: Path) -> None:
+    """Valid summary-only records with both totals present and optional fields omitted succeed."""
+    app, store, _ = _make_app(tmp_path)
+    for ev_id, cand_id in [("ev_s86_min_1", "cand_m1"), ("ev_s86_min_2", "cand_m2")]:
+        ev = _make_real_shaped_eval(
+            eval_id=ev_id,
+            candidate_id=cand_id,
+            baseline_outcomes=[],
+            candidate_outcomes=[],
+        )
+        ev["workload_count"] = 3
+        ev["candidate_summary"] = {"total_workloads": 3}
+        ev["baseline_summary"] = {"total_workloads": 3}
+        store.save_policy_evaluation(ev)
+
+    with TestClient(app) as client:
+        r = client.post(
+            "/api/policy-benchmarks",
+            json={"evaluation_ids": ["ev_s86_min_1", "ev_s86_min_2"]},
+        )
+        assert r.status_code == 201, r.text
+        rep = r.json()
+        assert rep["calculation_version"] == "sprint8_6_benchmark_v7"
+        for cand in rep["candidates"]:
+            assert cand["sample_count"] == 3
+            assert cand["mean_latency_ms"] is None
+            assert cand["mean_relative_cost_units"] is None
+            assert cand["pareto_status"] == "non_comparable"
+            assert "missing_mean_latency_ms" in cand["missing_evidence_reasons"]
+
 
 
 

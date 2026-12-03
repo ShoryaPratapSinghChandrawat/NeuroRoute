@@ -15,6 +15,7 @@ IMPORTANT:
 
 from __future__ import annotations
 
+import math
 import statistics
 import uuid
 from datetime import UTC, datetime
@@ -156,7 +157,7 @@ class PolicyBenchmarkReportRecord(BaseModel):
     baseline_hash: str
     routing_strategy: str
     min_category_samples: int
-    calculation_version: str = "sprint8_5_benchmark_v6"
+    calculation_version: str = "sprint8_6_benchmark_v7"
     candidates: list[CandidateBenchmarkMetrics]
     categories: list[CategoryBenchmarkSummary]
     pareto: ParetoAnalysisSummary
@@ -263,7 +264,13 @@ def _parse_strict_float(val: Any, *, ev_id: str, dim: str, label: str) -> float:
             f"Evidence integrity error (evaluation '{ev_id}', dimension '{dim}'): "
             f"{label} must be numeric, got {type(val).__name__} ({val!r})."
         )
-    return float(val)
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(
+            f"Evidence integrity error (evaluation '{ev_id}', dimension '{dim}'): "
+            f"{label} must be a finite number, got {val!r}."
+        )
+    return fval
 
 
 def _validate_single_summary(
@@ -310,6 +317,60 @@ def _validate_single_summary(
                 dim=f"{side}_{int_field}",
                 label=f"{prefix}.{int_field}",
             )
+
+    # Strictly validate optional integer count fields when present (both outcome-backed
+    # and summary-only records).
+    for int_field in (
+        "succeeded",
+        "failed",
+        "graded_count",
+        "passed_count",
+        "abstention_count",
+        "escalation_count",
+        "fallback_count",
+    ):
+        if int_field in summary and summary[int_field] is not None:
+            parsed = _parse_strict_int(
+                summary[int_field],
+                ev_id=ev_id,
+                dim=f"{side}_{int_field}",
+                label=f"{prefix}.{int_field}",
+            )
+            if parsed < 0:
+                raise ValueError(
+                    f"Evidence integrity error (evaluation '{ev_id}', "
+                    f"dimension '{side}_{int_field}'): "
+                    f"{prefix}.{int_field} ({parsed}) must be non-negative."
+                )
+            if int_field != "escalation_count" and parsed > total_workloads:
+                raise ValueError(
+                    f"Evidence integrity error (evaluation '{ev_id}', "
+                    f"dimension '{side}_{int_field}'): "
+                    f"{prefix}.{int_field} ({parsed}) exceeds total_workloads ({total_workloads})."
+                )
+
+    # Strictly validate optional numeric measurement fields when present (both
+    # outcome-backed and summary-only records).
+    for num_field in (
+        "mean_latency_ms",
+        "median_latency_ms",
+        "mean_relative_cost_units",
+        "total_relative_cost_units",
+        "pass_rate",
+    ):
+        if num_field in summary and summary[num_field] is not None:
+            fnum = _parse_strict_float(
+                summary[num_field],
+                ev_id=ev_id,
+                dim=f"{side}_{num_field}",
+                label=f"{prefix}.{num_field}",
+            )
+            if num_field == "pass_rate" and (fnum < 0.0 or fnum > 1.0):
+                raise ValueError(
+                    f"Evidence integrity error (evaluation '{ev_id}', "
+                    f"dimension '{side}_pass_rate'): "
+                    f"{prefix}.pass_rate ({fnum}) must be within [0, 1]."
+                )
 
     raw_succ = summary.get("succeeded")
     raw_fail = summary.get("failed")
@@ -497,42 +558,74 @@ def _validate_evaluation_evidence_integrity(ev: dict[str, Any]) -> int:
     Returns the validated authoritative workload count (`total_workloads`).
     """
     ev_id = str(ev.get("evaluation_id", "<unknown>"))
-    cand_summary = ev.get("candidate_summary") or {}
-    base_summary = ev.get("baseline_summary") or {}
+    if "candidate_summary" not in ev or not isinstance(ev["candidate_summary"], dict):
+        raise ValueError(
+            f"Evidence integrity error (evaluation '{ev_id}', dimension 'candidate_summary_type'): "
+            "candidate_summary must be a JSON object."
+        )
+    if "baseline_summary" not in ev or not isinstance(ev["baseline_summary"], dict):
+        raise ValueError(
+            f"Evidence integrity error (evaluation '{ev_id}', dimension 'baseline_summary_type'): "
+            "baseline_summary must be a JSON object."
+        )
+    cand_summary: dict[str, Any] = ev["candidate_summary"]
+    base_summary: dict[str, Any] = ev["baseline_summary"]
     c_outcomes = ev.get("candidate_outcomes") or []
     b_outcomes = ev.get("baseline_outcomes") or []
 
-    raw_total = cand_summary.get("total_workloads")
-    raw_wl_count = ev.get("workload_count")
-    if raw_total is None and raw_wl_count is None:
+    if "total_workloads" not in cand_summary:
         raise ValueError(
-            f"Evidence integrity error (evaluation '{ev_id}', dimension 'total_workloads'): "
-            "missing candidate_summary.total_workloads and evaluation workload_count."
+            f"Evidence integrity error (evaluation '{ev_id}', "
+            "dimension 'candidate_total_workloads'): "
+            "candidate_summary is missing required 'total_workloads'."
         )
-    total_workloads = int(raw_total if raw_total is not None else raw_wl_count)
+    total_workloads = _parse_strict_int(
+        cand_summary["total_workloads"],
+        ev_id=ev_id,
+        dim="candidate_total_workloads",
+        label="candidate_summary.total_workloads",
+    )
     if total_workloads < 0:
         raise ValueError(
-            f"Evidence integrity error (evaluation '{ev_id}', dimension 'total_workloads'): "
+            f"Evidence integrity error (evaluation '{ev_id}', "
+            "dimension 'candidate_total_workloads'): "
             f"negative total_workloads ({total_workloads})."
         )
 
-    if raw_wl_count is not None and int(raw_wl_count) != total_workloads:
-        raise ValueError(
-            f"Evidence integrity error (evaluation '{ev_id}', dimension 'workload_count'): "
-            f"candidate_summary.total_workloads ({total_workloads}) != "
-            f"evaluation workload_count ({int(raw_wl_count)})."
-        )
-
-    if (
-        base_summary.get("total_workloads") is not None
-        and int(base_summary["total_workloads"]) != total_workloads
-    ):
+    if "total_workloads" not in base_summary:
         raise ValueError(
             f"Evidence integrity error (evaluation '{ev_id}', "
             "dimension 'baseline_total_workloads'): "
-            f"baseline_summary.total_workloads ({int(base_summary['total_workloads'])}) != "
+            "baseline_summary is missing required 'total_workloads'."
+        )
+    base_total_workloads = _parse_strict_int(
+        base_summary["total_workloads"],
+        ev_id=ev_id,
+        dim="baseline_total_workloads",
+        label="baseline_summary.total_workloads",
+    )
+    if base_total_workloads < 0 or base_total_workloads != total_workloads:
+        raise ValueError(
+            f"Evidence integrity error (evaluation '{ev_id}', "
+            "dimension 'baseline_total_workloads'): "
+            f"baseline_summary.total_workloads ({base_total_workloads}) != "
             f"candidate_summary.total_workloads ({total_workloads})."
         )
+
+    raw_wl_count = ev.get("workload_count")
+    if raw_wl_count is not None:
+        wl_count = _parse_strict_int(
+            raw_wl_count,
+            ev_id=ev_id,
+            dim="workload_count",
+            label="evaluation.workload_count",
+        )
+        if wl_count != total_workloads:
+            raise ValueError(
+                f"Evidence integrity error (evaluation '{ev_id}', dimension 'workload_count'): "
+                f"candidate_summary.total_workloads ({total_workloads}) != "
+                f"evaluation workload_count ({wl_count})."
+            )
 
     if total_workloads > 0:
         has_c = len(c_outcomes) > 0
