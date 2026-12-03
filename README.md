@@ -19,8 +19,10 @@ Additionally, the current risk/category classifier is a **deterministic keyword 
 
 ## Project Walkthrough Video & Presentation
 
-- **Narrated Walkthrough Video (1080p MP4)**: [Watch / Download `NeuroRoute_Project_Walkthrough.mp4`](deliverables/NeuroRoute_Project_Walkthrough.mp4)
-- **Presentation Deck (16:9 PPTX)**: [Download `NeuroRoute_Project_Walkthrough.pptx`](deliverables/NeuroRoute_Project_Walkthrough.pptx)
+<video src="https://github.com/ShoryaPratapSinghChandrawat/NeuroRoute/raw/main/deliverables/NeuroRoute_Project_Walkthrough.mp4" controls="controls" muted="false" width="100%"></video>
+
+- **Download Video (1080p MP4)**: [`NeuroRoute_Project_Walkthrough.mp4`](deliverables/NeuroRoute_Project_Walkthrough.mp4)
+- **Presentation Deck (16:9 PPTX)**: [`NeuroRoute_Project_Walkthrough.pptx`](deliverables/NeuroRoute_Project_Walkthrough.pptx)
 
 Both cover what NeuroRoute is, every current website feature (Playground, Router Lab, Compare, Workload Lab, Runs, Policy Intelligence, Reliability Center & Evidence Explorer, Approvals & Rollout Control Center), step-by-step usage, and the future production roadmap.
 
