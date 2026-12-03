@@ -760,3 +760,82 @@ export interface SpendScenarioReportRecord {
   created_at: string;
 }
 
+export type ParetoStatus = "pareto_frontier" | "dominated" | "non_comparable";
+export type CategoryBenchmarkStatus =
+  | "improved"
+  | "regressed"
+  | "neutral"
+  | "insufficient_evidence"
+  | "absent_on_one_side";
+
+export interface CandidateBenchmarkMetrics {
+  evaluation_id: string;
+  candidate_policy_id: string;
+  candidate_version: number;
+  candidate_hash: string;
+  sample_count: number;
+  graded_workload_count: number;
+  success_rate: number | null;
+  failure_rate: number | null;
+  mean_latency_ms: number | null;
+  median_latency_ms: number | null;
+  mean_relative_cost_units: number | null;
+  total_relative_cost_units: number | null;
+  abstention_rate: number | null;
+  escalation_rate: number | null;
+  fallback_rate: number | null;
+  grader_pass_rate: number | null;
+  source_gate_status: string;
+  promotion_eligible: boolean;
+  pareto_status: ParetoStatus;
+  dominated_by: string[];
+  missing_evidence_reasons: string[];
+}
+
+export interface CategoryCandidateComparison {
+  evaluation_id: string;
+  candidate_policy_id: string;
+  candidate_version: number;
+  workload_count: number;
+  baseline_success_rate: number | null;
+  baseline_failure_rate: number | null;
+  candidate_success_rate: number | null;
+  candidate_failure_rate: number | null;
+  candidate_mean_cost_units: number | null;
+  candidate_grader_pass_rate: number | null;
+  status: CategoryBenchmarkStatus;
+  reason: string;
+}
+
+export interface CategoryBenchmarkSummary {
+  category: string;
+  min_category_samples: number;
+  comparisons: CategoryCandidateComparison[];
+  has_regression: boolean;
+  has_insufficient_evidence: boolean;
+}
+
+export interface PolicyBenchmarkReportRecord {
+  report_id: string;
+  source_evaluation_ids: string[];
+  collection_id: string;
+  collection_hash: string;
+  baseline_policy_id: string;
+  baseline_version: number;
+  baseline_hash: string;
+  routing_strategy: string;
+  min_category_samples: number;
+  calculation_version: string;
+  candidates: CandidateBenchmarkMetrics[];
+  categories: CategoryBenchmarkSummary[];
+  pareto: {
+    metric_directions: Record<string, string>;
+    frontier_evaluation_ids: string[];
+    dominated_evaluation_ids: string[];
+    non_comparable_evaluation_ids: string[];
+    note: string;
+  };
+  execution_kind: "simulated_mock";
+  created_at: string;
+}
+

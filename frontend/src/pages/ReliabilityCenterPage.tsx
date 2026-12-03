@@ -3,6 +3,7 @@ import {
   acknowledgeRegressionAlert,
   cancelEvaluationJob,
   createApproval,
+  createPolicyBenchmark,
   createSpendCapPlan,
   createSpendScenarioReport,
   fetchApprovals,
@@ -13,6 +14,7 @@ import {
   fetchRollouts,
   fetchRolloutTelemetry,
   fetchWorkloadCollections,
+  listPolicyBenchmarks,
   listSpendCapPlans,
   listSpendScenarioReports,
   resolveRegressionAlert,
@@ -23,6 +25,7 @@ import {
 import type {
   EvaluationJobRecord,
   PolicyApprovalRecord,
+  PolicyBenchmarkReportRecord,
   PolicyEvaluationSummary,
   PolicySummary,
   RegressionAlert,
@@ -33,6 +36,13 @@ import type {
   TelemetrySnapshot,
   WorkloadCollectionSummary,
 } from "../types";
+import {
+  checkEvaluationCompatibility,
+  formatBenchmarkMetric,
+  paretoBadgeLabel,
+  selectActiveBenchmarkReport,
+  summarizeCategoryRegressions,
+} from "../benchmarkHelpers";
 import {
   alertStatusBadgeClass,
   approvalBadgeClass,
@@ -57,6 +67,9 @@ export function ReliabilityCenterPage() {
   const [spendCapPlans, setSpendCapPlans] = useState<SpendCapPlanRecord[]>([]);
   const [scenarioReports, setScenarioReports] = useState<SpendScenarioReportRecord[]>([]);
   const [selectedScenarioReportId, setSelectedScenarioReportId] = useState<string>("");
+  const [benchmarkReports, setBenchmarkReports] = useState<PolicyBenchmarkReportRecord[]>([]);
+  const [selectedBenchmarkReportId, setSelectedBenchmarkReportId] = useState<string>("");
+  const [selectedBenchmarkEvalIds, setSelectedBenchmarkEvalIds] = useState<string[]>([]);
   const [scapMode, setScapMode] = useState<"shadow" | "canary">("shadow");
   const [scapPct, setScapPct] = useState<5 | 25 | 50 | 100>(5);
   const [scapMaxUnits, setScapMaxUnits] = useState<string>("25.0");
@@ -85,7 +98,7 @@ export function ReliabilityCenterPage() {
   const loadAll = useCallback(async () => {
     try {
       setError(null);
-      const [apprRes, evalRes, jobRes, rollRes, alertRes, colRes, polRes, scapRes, scenRes] =
+      const [apprRes, evalRes, jobRes, rollRes, alertRes, colRes, polRes, scapRes, scenRes, bmkRes] =
         await Promise.all([
           fetchApprovals(),
           fetchPolicyEvaluations(),
@@ -96,6 +109,7 @@ export function ReliabilityCenterPage() {
           fetchPolicies(),
           listSpendCapPlans(),
           listSpendScenarioReports(),
+          listPolicyBenchmarks(),
         ]);
       setApprovals(apprRes.approvals);
       setEvaluations(evalRes.evaluations);
@@ -106,8 +120,12 @@ export function ReliabilityCenterPage() {
       setPolicies(polRes.policies);
       setSpendCapPlans(scapRes.plans);
       setScenarioReports(scenRes.reports);
+      setBenchmarkReports(bmkRes.reports);
       if (!selectedScenarioReportId && scenRes.reports.length > 0) {
         setSelectedScenarioReportId(scenRes.reports[0].report_id);
+      }
+      if (!selectedBenchmarkReportId && bmkRes.reports.length > 0) {
+        setSelectedBenchmarkReportId(bmkRes.reports[0].report_id);
       }
 
       if (!sourceEvalId && evalRes.evaluations.length > 0) {
@@ -302,6 +320,41 @@ export function ReliabilityCenterPage() {
     scenarioReports[0] ??
     null;
 
+  const selectedBenchmarkEvals = evaluations.filter((e) =>
+    selectedBenchmarkEvalIds.includes(e.evaluation_id),
+  );
+  const benchmarkCompat = checkEvaluationCompatibility(selectedBenchmarkEvals);
+  const activeBenchmarkReport = selectActiveBenchmarkReport(
+    benchmarkReports,
+    selectedBenchmarkReportId,
+  );
+
+  function toggleBenchmarkEval(evalId: string) {
+    setSelectedBenchmarkEvalIds((prev) =>
+      prev.includes(evalId) ? prev.filter((id) => id !== evalId) : [...prev, evalId],
+    );
+  }
+
+  async function handleCreateBenchmarkReport() {
+    if (!benchmarkCompat.compatible) {
+      setError(benchmarkCompat.reasons.join(" "));
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const created = await createPolicyBenchmark({
+        evaluation_ids: selectedBenchmarkEvalIds,
+      });
+      setSelectedBenchmarkReportId(created.report_id);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create benchmark report.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <div className="space-y-6">
       <div className="rounded-xl border border-amber-700/50 bg-amber-950/30 p-4 text-sm text-amber-200">
@@ -310,7 +363,7 @@ export function ReliabilityCenterPage() {
             <span className="mr-2 rounded bg-amber-500/20 px-2 py-0.5 font-mono text-xs font-semibold text-amber-300">
               SIMULATED / OFFLINE
             </span>
-            <strong>Reliability & Governance Center (Sprint 5)</strong> — Mock-only offline
+            <strong>Reliability &amp; Governance Center</strong> — Mock-only offline
             governance with live single-process SQLite worker. Paid dispatch remains blocked.
             Approvals use <code className="text-amber-300">local_operator_self_assertion</code>{" "}
             (not SSO/RBAC).
@@ -967,6 +1020,166 @@ export function ReliabilityCenterPage() {
           <p className="text-xs text-slate-500">
             Click &ldquo;Compare All Stages&rdquo; to generate an immutable shadow + 6-stage canary
             cost projection report.
+          </p>
+        )}
+      </section>
+
+      {/* Policy Benchmark & Evidence Explorer */}
+      <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-100">
+              Policy Benchmark &amp; Evidence Explorer
+            </h3>
+            <p className="text-xs text-slate-400">
+              Compare multiple candidates pinned to the exact same collection, baseline, and
+              routing strategy. Pareto analysis is analytical only and never authorizes rollout
+              creation or enables live/paid provider dispatch.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            {benchmarkReports.length > 0 && (
+              <select
+                aria-label="Saved policy benchmark reports"
+                value={activeBenchmarkReport?.report_id ?? ""}
+                onChange={(e) => setSelectedBenchmarkReportId(e.target.value)}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
+              >
+                {benchmarkReports.map((r) => (
+                  <option key={r.report_id} value={r.report_id}>
+                    {r.report_id} · {r.source_evaluation_ids.length} candidates
+                  </option>
+                ))}
+              </select>
+            )}
+            <button
+              type="button"
+              disabled={busy || !benchmarkCompat.compatible}
+              onClick={() => void handleCreateBenchmarkReport()}
+              className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+            >
+              Run &amp; Save Benchmark
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          {evaluations.slice(0, 12).map((ev) => {
+            const checked = selectedBenchmarkEvalIds.includes(ev.evaluation_id);
+            return (
+              <button
+                key={ev.evaluation_id}
+                type="button"
+                onClick={() => toggleBenchmarkEval(ev.evaluation_id)}
+                className={`rounded-lg border px-2.5 py-1 text-xs font-mono ${
+                  checked
+                    ? "border-indigo-500 bg-indigo-950/60 text-indigo-200"
+                    : "border-slate-700 bg-slate-950/60 text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                {ev.candidate_policy_id}@v{ev.candidate_version} ({ev.evaluation_id.slice(0, 10)}) ·{" "}
+                {ev.overall_gate_status}
+              </button>
+            );
+          })}
+        </div>
+
+        {selectedBenchmarkEvalIds.length > 0 && !benchmarkCompat.compatible && (
+          <div className="rounded-lg border border-amber-700/60 bg-amber-950/30 p-2 text-xs text-amber-200">
+            {benchmarkCompat.reasons.join(" ")}
+          </div>
+        )}
+
+        {activeBenchmarkReport ? (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-3 text-xs text-slate-300">
+              <span>
+                Report: <strong className="font-mono">{activeBenchmarkReport.report_id}</strong>
+              </span>
+              <span>
+                Collection:{" "}
+                <strong className="font-mono">{activeBenchmarkReport.collection_id}</strong>
+              </span>
+              <span>
+                Baseline:{" "}
+                <strong className="font-mono">
+                  {activeBenchmarkReport.baseline_policy_id}@v
+                  {activeBenchmarkReport.baseline_version}
+                </strong>
+              </span>
+              <span>
+                Strategy:{" "}
+                <strong className="font-mono">{activeBenchmarkReport.routing_strategy}</strong>
+              </span>
+              {(() => {
+                const reg = summarizeCategoryRegressions(activeBenchmarkReport.categories);
+                return reg.regressedCategories.length > 0 ? (
+                  <span className="text-rose-300">
+                    Category regressions: {reg.regressedCategories.join(", ")}
+                  </span>
+                ) : null;
+              })()}
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-800 text-slate-400">
+                  <tr>
+                    <th className="py-1.5 pr-3">Candidate (Eval ID)</th>
+                    <th className="py-1.5 pr-3 text-right">Success</th>
+                    <th className="py-1.5 pr-3 text-right">Grader</th>
+                    <th className="py-1.5 pr-3 text-right">Mean Latency</th>
+                    <th className="py-1.5 pr-3 text-right">Mean Cost</th>
+                    <th className="py-1.5 pr-3">Source Gate</th>
+                    <th className="py-1.5 pr-3">Pareto</th>
+                    <th className="py-1.5">Promotion Eligible</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {activeBenchmarkReport.candidates.map((c) => (
+                    <tr key={c.evaluation_id}>
+                      <td className="py-1.5 pr-3 font-mono text-slate-200">
+                        {c.candidate_policy_id}@v{c.candidate_version}{" "}
+                        <span className="text-slate-500">({c.evaluation_id.slice(0, 10)})</span>
+                      </td>
+                      <td className="py-1.5 pr-3 text-right font-mono">
+                        {formatBenchmarkMetric(c.success_rate, "pct")}
+                      </td>
+                      <td className="py-1.5 pr-3 text-right font-mono">
+                        {formatBenchmarkMetric(c.grader_pass_rate, "pct")}
+                      </td>
+                      <td className="py-1.5 pr-3 text-right font-mono">
+                        {formatBenchmarkMetric(c.mean_latency_ms, "ms")}
+                      </td>
+                      <td className="py-1.5 pr-3 text-right font-mono">
+                        {formatBenchmarkMetric(c.mean_relative_cost_units, "rcu")}
+                      </td>
+                      <td className="py-1.5 pr-3 font-mono">{c.source_gate_status}</td>
+                      <td className="py-1.5 pr-3">
+                        <span
+                          className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                            c.pareto_status === "pareto_frontier"
+                              ? "border-emerald-700 bg-emerald-950/50 text-emerald-300"
+                              : c.pareto_status === "dominated"
+                                ? "border-rose-700 bg-rose-950/50 text-rose-300"
+                                : "border-amber-700 bg-amber-950/50 text-amber-300"
+                          }`}
+                        >
+                          {paretoBadgeLabel(c)}
+                        </span>
+                      </td>
+                      <td className="py-1.5 font-mono">
+                        {c.promotion_eligible ? "Yes (approval required)" : "No (gate blocked)"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ) : (
+          <p className="text-xs text-slate-500">
+            Select at least two compatible evaluations above to create a persisted benchmark report.
           </p>
         )}
       </section>

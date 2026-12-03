@@ -6,10 +6,15 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 
 from neuroroute.components.retriever import HybridRetriever
 from neuroroute.core.config import AppConfig
+from neuroroute.policies.benchmark import (
+    PolicyBenchmarkCreateRequest,
+    PolicyBenchmarkReportRecord,
+    PolicyBenchmarkService,
+)
 from neuroroute.policies.engine import (
     PolicyEvaluationService,
     compute_policy_hash,
@@ -315,5 +320,40 @@ def build_policies_router(
         if raw is None:
             raise HTTPException(status_code=404, detail="Policy evaluation not found.")
         return PolicyEvaluationDetail.model_validate(raw)
+
+    # ---- Sprint 8: Cross-Evaluation Policy Benchmark & Evidence Explorer ----
+
+    benchmark_service = PolicyBenchmarkService(store)
+
+    @router.post(
+        "/api/policy-benchmarks",
+        response_model=PolicyBenchmarkReportRecord,
+        status_code=201,
+    )
+    async def create_policy_benchmark(
+        req: PolicyBenchmarkCreateRequest,
+    ) -> PolicyBenchmarkReportRecord:
+        try:
+            return benchmark_service.create_benchmark_report(req)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.get("/api/policy-benchmarks")
+    async def list_policy_benchmarks(
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        return {"reports": store.list_policy_benchmark_reports(limit=limit)}
+
+    @router.get(
+        "/api/policy-benchmarks/{report_id}",
+        response_model=PolicyBenchmarkReportRecord,
+    )
+    async def get_policy_benchmark(report_id: str) -> PolicyBenchmarkReportRecord:
+        raw = store.get_policy_benchmark_report(report_id)
+        if raw is None:
+            raise HTTPException(status_code=404, detail="Policy benchmark report not found.")
+        return PolicyBenchmarkReportRecord.model_validate(raw)
 
     return router

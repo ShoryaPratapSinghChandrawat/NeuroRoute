@@ -6,6 +6,7 @@ import type {
   HealthResponse,
   LifecycleAuditEvent,
   PolicyApprovalRecord,
+  PolicyBenchmarkReportRecord,
   PolicyDetail,
   PolicyEvaluationDetail,
   PolicyEvaluationSummary,
@@ -544,5 +545,27 @@ export async function listSpendScenarioReports(
 ): Promise<{ reports: SpendScenarioReportRecord[] }> {
   const res = await fetch(`/api/spend-scenario-reports?limit=${limit}`);
   return parseJsonOrThrow<{ reports: SpendScenarioReportRecord[] }>(res);
+}
+
+// ---- Sprint 8: Cross-Evaluation Policy Benchmark & Evidence Explorer ----
+
+export async function createPolicyBenchmark(payload: {
+  evaluation_ids: string[];
+  min_category_samples?: number;
+  actor?: string;
+}): Promise<PolicyBenchmarkReportRecord> {
+  const res = await fetch("/api/policy-benchmarks", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<PolicyBenchmarkReportRecord>(res);
+}
+
+export async function listPolicyBenchmarks(
+  limit = 50,
+): Promise<{ reports: PolicyBenchmarkReportRecord[] }> {
+  const res = await fetch(`/api/policy-benchmarks?limit=${limit}`);
+  return parseJsonOrThrow<{ reports: PolicyBenchmarkReportRecord[] }>(res);
 }
 

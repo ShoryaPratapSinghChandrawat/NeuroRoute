@@ -382,6 +382,30 @@ class RunStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS policy_benchmark_reports (
+                    report_id TEXT PRIMARY KEY,
+                    collection_id TEXT NOT NULL,
+                    baseline_policy_id TEXT NOT NULL,
+                    routing_strategy TEXT NOT NULL,
+                    record_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS policy_benchmark_report_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    report_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
             conn.commit()
 
     def save_run(self, query: str, response: QueryResponse) -> None:
@@ -1194,14 +1218,22 @@ class RunStore:
                 f"(decision='{appr_row['decision']}').",
             )
         appr = json.loads(appr_row["record_json"])
-        col_hash = expected_collection_hash
-        if col_hash is None:
-            col_row = conn.execute(
-                "SELECT content_sha256 FROM workload_collections WHERE collection_id = ?",
-                (rollout["collection_id"],),
-            ).fetchone()
-            if col_row is not None:
-                col_hash = col_row["content_sha256"]
+        # Sprint 8: Always read authoritative collection hash inside BEGIN IMMEDIATE
+        col_row = conn.execute(
+            "SELECT content_sha256 FROM workload_collections WHERE collection_id = ?",
+            (rollout["collection_id"],),
+        ).fetchone()
+        if col_row is None:
+            return (
+                "evidence_mismatch",
+                f"Workload collection '{rollout['collection_id']}' not found inside transaction.",
+            )
+        db_col_hash = col_row["content_sha256"]
+        if expected_collection_hash is not None and expected_collection_hash != db_col_hash:
+            return (
+                "evidence_mismatch",
+                "Workload collection hash changed between service read and transaction entry.",
+            )
         if (
             appr.get("source_evaluation_id") != rollout["source_evaluation_id"]
             or appr.get("policy_id") != rollout["policy_id"]
@@ -1211,7 +1243,7 @@ class RunStore:
             or int(appr.get("baseline_version", -1)) != int(rollout["fallback_policy_version"])
             or appr.get("baseline_hash") != rollout["fallback_policy_hash"]
             or appr.get("collection_id") != rollout["collection_id"]
-            or (col_hash is not None and appr.get("collection_hash") != col_hash)
+            or appr.get("collection_hash") != db_col_hash
             or appr.get("routing_strategy") != rollout["routing_strategy"]
             or appr.get("execution_kind") != "simulated_mock"
             or appr.get("gate_status") != "PASS"
@@ -2634,4 +2666,79 @@ class RunStore:
                 (limit,),
             ).fetchall()
         return [json.loads(r["record_json"]) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Sprint 8: Cross-Evaluation Policy Benchmark Reports
+    # ------------------------------------------------------------------
+
+    def save_policy_benchmark_report(
+        self,
+        report: dict[str, Any],
+        *,
+        actor: str = "operator",
+    ) -> None:
+        """Atomically persist an immutable cross-evaluation benchmark report + audit event."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                INSERT INTO policy_benchmark_reports (
+                    report_id, collection_id, baseline_policy_id, routing_strategy,
+                    record_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    report["report_id"],
+                    report["collection_id"],
+                    report["baseline_policy_id"],
+                    report["routing_strategy"],
+                    json.dumps(report),
+                    report["created_at"],
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO policy_benchmark_report_events (
+                    report_id, event_type, actor, detail, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    report["report_id"],
+                    "policy_benchmark_report_created",
+                    actor,
+                    f"evaluations={len(report['source_evaluation_ids'])} "
+                    f"collection={report['collection_id']}",
+                    report["created_at"],
+                ),
+            )
+            conn.commit()
+
+    def get_policy_benchmark_report(self, report_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT record_json FROM policy_benchmark_reports WHERE report_id = ?",
+                (report_id,),
+            ).fetchone()
+        return json.loads(row["record_json"]) if row is not None else None
+
+    def list_policy_benchmark_reports(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT record_json FROM policy_benchmark_reports ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [json.loads(r["record_json"]) for r in rows]
+
+    def list_policy_benchmark_report_events(self, report_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, report_id, event_type, actor, detail, created_at
+                FROM policy_benchmark_report_events
+                WHERE report_id = ?
+                ORDER BY id ASC
+                """,
+                (report_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
 

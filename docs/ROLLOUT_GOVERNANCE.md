@@ -83,6 +83,15 @@ Every transition atomically updates `routing_policy_versions.status` and appends
   - *Simulation vs Revoke*: If revocation occurs before simulation commit, the commit is rejected with zero partial simulation/telemetry/timeline rows; if simulation commits first, it remains valid historical evidence while revocation pauses the rollout.
 - **Spend Scenario Explorer (`POST/GET /api/spend-scenario-reports`)**: Compares `shadow` and all six canary stages (`1%, 5%, 10%, 25%, 50%, 100%`) using decimal-safe arithmetic rounded consistently to 6 decimal places (`sprint7_rcu_decimal_v1`). Percentages represent **expected exposure weights** (`N*(1-p)*B + N*p*C`), not deterministic cohort counts. **Cost-cap result** (`PASS`/`BLOCKED`/`INSUFFICIENT_EVIDENCE`) is always displayed independently from the **source evaluation gate**; a scenario `PASS` is never rollout authorization and never enables live/paid provider dispatch.
 
+## 10. Sprint 8: Cross-Evaluation Policy Benchmark & Evidence Explorer
+
+- **Strict Benchmark Compatibility (`POST/GET /api/policy-benchmarks`)**: All evaluations in a benchmark suite must share the exact `collection_id`, `collection_hash`, `baseline_policy_id`, `baseline_version`, `baseline_hash`, `routing_strategy`, `execution_kind == "simulated_mock"`, and `provider_mode == "mock"`. Incompatible selections return HTTP `409` with the exact mismatching field; duplicate or malformed selections return HTTP `422`; unknown evaluation/report IDs return HTTP `404`.
+- **Sample-Count-Aware Aggregation & Missing Evidence**: Candidate metrics are computed from persisted per-workload outcomes (retaining `sample_count` and `graded_workload_count`). Unavailable measurements remain `null` / `INSUFFICIENT_EVIDENCE` and are never coerced to `0`.
+- **Deterministic Pareto-Dominance Analysis**: Evaluates candidates across 5 fixed directions (`success_rate` max, `grader_pass_rate` max, `mean_latency_ms` min, `mean_relative_cost_units` min, `failure_rate` min) with no weighted composite scores. Candidates are classified as `pareto_frontier`, `dominated`, or `non_comparable`. Source evaluation gate status and `promotion_eligible` remain independent of Pareto position; analytical benchmarking never authorizes rollout creation.
+- **Category-Level Intelligence**: Compares every category against an explicit `min_category_samples` threshold (default `2`), surfacing `improved`, `regressed`, `neutral`, `insufficient_evidence`, and `absent_on_one_side` statuses so category regressions are never hidden behind aggregate metrics.
+- **Immutable Reports & Collection-Hash Transaction Hardening**: Benchmark reports and their creation audit events are persisted atomically in SQLite (`policy_benchmark_reports`, `policy_benchmark_report_events`). Inside `RunStore._verify_approval_binding_tx()`, the authoritative `workload_collections.content_sha256` is always queried inside `BEGIN IMMEDIATE`, blocking stale collection evidence on rollout creation, simulation, and resume while preserving safety `pause` and `rollback`.
+
+
 
 
 
