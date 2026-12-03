@@ -1,0 +1,436 @@
+[
+  {
+    "doc": "01_product_plans.md",
+    "fact_text": "Zentara Lite costs $29/month.",
+    "question": "What is the monthly price of Zentara Lite?",
+    "gold_answer": "$29/month",
+    "group_id": "plan_lite_price"
+  },
+  {
+    "doc": "01_product_plans.md",
+    "fact_text": "Zentara Lite costs $290/year billed annually.",
+    "question": "What is the annual price of Zentara Lite?",
+    "gold_answer": "$290/year",
+    "group_id": "plan_lite_price"
+  },
+  {
+    "doc": "01_product_plans.md",
+    "fact_text": "Zentara Lite includes up to 3 team members.",
+    "question": "How many team members are included in Zentara Lite?",
+    "gold_answer": "3 team members",
+    "group_id": "plan_lite_seats"
+  },
+  {
+    "doc": "01_product_plans.md",
+    "fact_text": "Zentara Lite includes 5 million tokens/month.",
+    "question": "What is the monthly token allowance for Zentara Lite?",
+    "gold_answer": "5 million tokens/month",
+    "group_id": "plan_lite_tokens"
+  },
+  {
+    "doc": "01_product_plans.md",
+    "fact_text": "Zentara Lite supports up to a 32K token context window.",
+    "question": "What is the context window limit for Zentara Lite?",
+    "gold_answer": "32K tokens",
+    "group_id": "plan_lite_context"
+  },
+  {
+    "doc": "01_product_plans.md",
+    "fact_text": "Zentara Pro costs $149/month.",
+    "question": "What is the monthly price of Zentara Pro?",
+    "gold_answer": "$149/month",
+    "group_id": "plan_pro_price"
+  },
+  {
+    "doc": "01_product_plans.md",
+    "fact_text": "Zentara Pro includes up to 15 team members.",
+    "question": "How many seats are included in Zentara Pro?",
+    "gold_answer": "15 team members",
+    "group_id": "plan_pro_seats"
+  },
+  {
+    "doc": "01_product_plans.md",
+    "fact_text": "Zentara Pro includes 40 million tokens/month.",
+    "question": "What is the monthly token allowance for Zentara Pro?",
+    "gold_answer": "40 million tokens/month",
+    "group_id": "plan_pro_tokens"
+  },
+  {
+    "doc": "01_product_plans.md",
+    "fact_text": "Zentara Pro supports a 128K token context window.",
+    "question": "What is the context window for Zentara Pro?",
+    "gold_answer": "128K tokens",
+    "group_id": "plan_pro_context"
+  },
+  {
+    "doc": "01_product_plans.md",
+    "fact_text": "Zentara Pro includes SSO via SAML 2.0.",
+    "question": "Does Zentara Pro include SAML 2.0 SSO?",
+    "gold_answer": "Yes, Zentara Pro includes SSO via SAML 2.0",
+    "group_id": "plan_pro_sso"
+  },
+  {
+    "doc": "01_product_plans.md",
+    "fact_text": "Zentara Edge costs $599/month.",
+    "question": "What is the monthly price of Zentara Edge?",
+    "gold_answer": "$599/month",
+    "group_id": "plan_edge_price"
+  },
+  {
+    "doc": "01_product_plans.md",
+    "fact_text": "Zentara Edge includes unlimited team members.",
+    "question": "How many team members are included in Zentara Edge?",
+    "gold_answer": "Unlimited team members",
+    "group_id": "plan_edge_seats"
+  },
+  {
+    "doc": "01_product_plans.md",
+    "fact_text": "Zentara Edge includes 250 million tokens/month.",
+    "question": "What is the monthly token allowance for Zentara Edge?",
+    "gold_answer": "250 million tokens/month",
+    "group_id": "plan_edge_tokens"
+  },
+  {
+    "doc": "02_refund_policy.md",
+    "fact_text": "Zentara Lite has a 7-day full refund window if fewer than 500,000 tokens were used.",
+    "question": "What is the refund window for Zentara Lite?",
+    "gold_answer": "7 days (if fewer than 500,000 tokens used)",
+    "group_id": "refund_lite"
+  },
+  {
+    "doc": "02_refund_policy.md",
+    "fact_text": "Zentara Pro has a 14-day full refund window.",
+    "question": "What is the refund window for the Zentara Pro plan?",
+    "gold_answer": "14 days",
+    "group_id": "refund_pro"
+  },
+  {
+    "doc": "02_refund_policy.md",
+    "fact_text": "Zentara Edge annual contracts have a 30-day pro-rated refund window.",
+    "question": "What is the refund window for Zentara Edge annual contracts?",
+    "gold_answer": "30-day pro-rated refund window",
+    "group_id": "refund_edge"
+  },
+  {
+    "doc": "02_refund_policy.md",
+    "fact_text": "Token overage charges are $4.50 per additional 1M tokens.",
+    "question": "What is the token overage charge at Zentara Labs?",
+    "gold_answer": "$4.50 per 1M tokens",
+    "group_id": "overage_rate"
+  },
+  {
+    "doc": "02_refund_policy.md",
+    "fact_text": "Approved refunds are processed within 5 to 7 business days.",
+    "question": "How long do approved Zentara refunds take to process?",
+    "gold_answer": "5 to 7 business days",
+    "group_id": "refund_processing"
+  },
+  {
+    "doc": "02_refund_policy.md",
+    "fact_text": "Refund requests are sent to billing@zentaralabs.example.",
+    "question": "What email address handles Zentara refund requests?",
+    "gold_answer": "billing@zentaralabs.example",
+    "group_id": "refund_email"
+  },
+  {
+    "doc": "03_sla_and_uptime_credits.md",
+    "fact_text": "Zentara Pro has a 99.9% monthly uptime SLA.",
+    "question": "What is the monthly uptime SLA for Zentara Pro?",
+    "gold_answer": "99.9%",
+    "group_id": "sla_pro"
+  },
+  {
+    "doc": "03_sla_and_uptime_credits.md",
+    "fact_text": "Zentara Edge has a 99.99% monthly uptime SLA.",
+    "question": "What is the monthly uptime SLA for Zentara Edge?",
+    "gold_answer": "99.99%",
+    "group_id": "sla_edge"
+  },
+  {
+    "doc": "03_sla_and_uptime_credits.md",
+    "fact_text": "Uptime between 99.0% and 99.89% earns a 10% credit.",
+    "question": "What service credit applies if monthly uptime is between 99.0% and 99.89%?",
+    "gold_answer": "10% credit",
+    "group_id": "sla_credit_10"
+  },
+  {
+    "doc": "03_sla_and_uptime_credits.md",
+    "fact_text": "Uptime between 95.0% and 98.99% earns a 25% credit.",
+    "question": "What service credit applies if monthly uptime is between 95.0% and 98.99%?",
+    "gold_answer": "25% credit",
+    "group_id": "sla_credit_25"
+  },
+  {
+    "doc": "03_sla_and_uptime_credits.md",
+    "fact_text": "Uptime below 95.0% earns a 50% credit.",
+    "question": "What service credit applies if monthly uptime falls below 95.0%?",
+    "gold_answer": "50% credit",
+    "group_id": "sla_credit_50"
+  },
+  {
+    "doc": "03_sla_and_uptime_credits.md",
+    "fact_text": "SLA credit claims must be filed within 30 calendar days.",
+    "question": "Within how many days must an SLA credit claim be filed?",
+    "gold_answer": "30 calendar days",
+    "group_id": "sla_claim_window"
+  },
+  {
+    "doc": "03_sla_and_uptime_credits.md",
+    "fact_text": "Scheduled maintenance occurs on the first Sunday of each month from 02:00 to 04:00 UTC.",
+    "question": "When is Zentara Labs' scheduled maintenance window?",
+    "gold_answer": "First Sunday of each month, 02:00 to 04:00 UTC",
+    "group_id": "sla_maintenance"
+  },
+  {
+    "doc": "04_onboarding_steps.md",
+    "fact_text": "Production API keys use the prefix znt_live_.",
+    "question": "What prefix do Zentara production API keys use?",
+    "gold_answer": "znt_live_",
+    "group_id": "onboarding_key_prefix"
+  },
+  {
+    "doc": "04_onboarding_steps.md",
+    "fact_text": "Sandbox API keys use the prefix znt_test_.",
+    "question": "What prefix do Zentara sandbox API keys use?",
+    "gold_answer": "znt_test_",
+    "group_id": "onboarding_sandbox_prefix"
+  },
+  {
+    "doc": "04_onboarding_steps.md",
+    "fact_text": "The official Python client requires zentara-sdk>=2.4.0.",
+    "question": "What minimum version of zentara-sdk is specified in onboarding?",
+    "gold_answer": "zentara-sdk>=2.4.0",
+    "group_id": "onboarding_sdk"
+  },
+  {
+    "doc": "04_onboarding_steps.md",
+    "fact_text": "Edge onboarding includes a 45-minute architecture review with a TAM.",
+    "question": "How long is the Zentara Edge architecture review?",
+    "gold_answer": "45 minutes",
+    "group_id": "onboarding_edge_review"
+  },
+  {
+    "doc": "05_security_and_data_retention.md",
+    "fact_text": "All endpoints require TLS 1.3 in transit.",
+    "question": "What TLS version does Zentara Labs require for encryption in transit?",
+    "gold_answer": "TLS 1.3",
+    "group_id": "sec_tls"
+  },
+  {
+    "doc": "05_security_and_data_retention.md",
+    "fact_text": "Data at rest is encrypted using AES-256-GCM.",
+    "question": "What encryption algorithm does Zentara Labs use at rest?",
+    "gold_answer": "AES-256-GCM",
+    "group_id": "sec_aes"
+  },
+  {
+    "doc": "05_security_and_data_retention.md",
+    "fact_text": "Zentara Lite retains prompts for 30 days.",
+    "question": "How long does Zentara Lite retain prompts?",
+    "gold_answer": "30 days",
+    "group_id": "retention_lite"
+  },
+  {
+    "doc": "05_security_and_data_retention.md",
+    "fact_text": "Zentara Pro retains prompts for 7 days by default.",
+    "question": "What is the default prompt retention period for Zentara Pro?",
+    "gold_answer": "7 days",
+    "group_id": "retention_pro"
+  },
+  {
+    "doc": "05_security_and_data_retention.md",
+    "fact_text": "Zentara Edge has zero data retention (0 days) by default.",
+    "question": "What is the default data retention period for Zentara Edge?",
+    "gold_answer": "Zero data retention (0 days)",
+    "group_id": "retention_edge"
+  },
+  {
+    "doc": "05_security_and_data_retention.md",
+    "fact_text": "Zentara Labs holds SOC 2 Type II and ISO/IEC 27001:2022 certifications.",
+    "question": "What security compliance certifications does Zentara Labs hold?",
+    "gold_answer": "SOC 2 Type II and ISO/IEC 27001:2022",
+    "group_id": "sec_certs"
+  },
+  {
+    "doc": "05_security_and_data_retention.md",
+    "fact_text": "Critical P0 security patches are deployed within 24 hours.",
+    "question": "Within how many hours does Zentara Labs deploy critical P0 security patches?",
+    "gold_answer": "24 hours",
+    "group_id": "sec_p0_patch"
+  },
+  {
+    "doc": "06_api_rate_limits.md",
+    "fact_text": "Zentara Lite has a limit of 60 RPM and 120,000 TPM.",
+    "question": "What are the RPM and TPM limits for Zentara Lite?",
+    "gold_answer": "60 RPM and 120,000 TPM",
+    "group_id": "rate_lite"
+  },
+  {
+    "doc": "06_api_rate_limits.md",
+    "fact_text": "Zentara Pro has a limit of 600 RPM and 1,200,000 TPM.",
+    "question": "What are the RPM and TPM limits for Zentara Pro?",
+    "gold_answer": "600 RPM and 1,200,000 TPM",
+    "group_id": "rate_pro"
+  },
+  {
+    "doc": "06_api_rate_limits.md",
+    "fact_text": "Zentara Edge has a limit of 5,000 RPM and 10,000,000 TPM.",
+    "question": "What are the RPM and TPM limits for Zentara Edge?",
+    "gold_answer": "5,000 RPM and 10,000,000 TPM",
+    "group_id": "rate_edge"
+  },
+  {
+    "doc": "06_api_rate_limits.md",
+    "fact_text": "Pro and Edge plans allow a 20% short-term burst for up to 10 seconds.",
+    "question": "What burst allowance is provided on Pro and Edge plans?",
+    "gold_answer": "20% for up to 10 seconds",
+    "group_id": "rate_burst"
+  },
+  {
+    "doc": "06_api_rate_limits.md",
+    "fact_text": "Maximum request payload size is 10 MB across all tiers.",
+    "question": "What is the maximum API request payload size at Zentara Labs?",
+    "gold_answer": "10 MB",
+    "group_id": "rate_payload"
+  },
+  {
+    "doc": "07_support_tiers_and_hours.md",
+    "fact_text": "Zentara Lite support targets a 48 business hour first response.",
+    "question": "What is the target first response time for Zentara Lite support?",
+    "gold_answer": "48 business hours",
+    "group_id": "support_lite_sla"
+  },
+  {
+    "doc": "07_support_tiers_and_hours.md",
+    "fact_text": "Zentara Pro support targets 4 business hours for P1 issues.",
+    "question": "What is the P1 target first response time for Zentara Pro?",
+    "gold_answer": "4 business hours",
+    "group_id": "support_pro_p1"
+  },
+  {
+    "doc": "07_support_tiers_and_hours.md",
+    "fact_text": "Zentara Edge offers 24/7/365 support with 15-minute P0/P1 response.",
+    "question": "What is the P0/P1 response time for Zentara Edge support?",
+    "gold_answer": "15 minutes",
+    "group_id": "support_edge_p1"
+  },
+  {
+    "doc": "07_support_tiers_and_hours.md",
+    "fact_text": "Unresolved P1 tickets escalate to the VP of Customer Engineering.",
+    "question": "Who do unresolved P1 support tickets escalate to?",
+    "gold_answer": "VP of Customer Engineering",
+    "group_id": "support_escalation"
+  },
+  {
+    "doc": "08_holiday_calendar.md",
+    "fact_text": "Zentara Labs Founders' Day is March 18, 2026.",
+    "question": "When is Zentara Labs Founders' Day in 2026?",
+    "gold_answer": "March 18, 2026",
+    "group_id": "holiday_founders"
+  },
+  {
+    "doc": "08_holiday_calendar.md",
+    "fact_text": "Zentara Labs Winter Shutdown runs from December 24, 2026 through January 1, 2027.",
+    "question": "What are the dates of Zentara Labs' 2026 Winter Shutdown?",
+    "gold_answer": "December 24, 2026 through January 1, 2027",
+    "group_id": "holiday_winter"
+  },
+  {
+    "doc": "09_org_chart.md",
+    "fact_text": "Zentara Labs was founded in 2023 and is headquartered in Austin, Texas.",
+    "question": "Where is Zentara Labs headquartered?",
+    "gold_answer": "Austin, Texas",
+    "group_id": "org_hq"
+  },
+  {
+    "doc": "09_org_chart.md",
+    "fact_text": "Zentara Labs has an engineering hub in Bengaluru, India.",
+    "question": "Where is Zentara Labs' international engineering hub located?",
+    "gold_answer": "Bengaluru, India",
+    "group_id": "org_hub"
+  },
+  {
+    "doc": "09_org_chart.md",
+    "fact_text": "Zentara Labs has 142 full-time employees as of Q3 2026.",
+    "question": "How many full-time employees does Zentara Labs have as of Q3 2026?",
+    "gold_answer": "142",
+    "group_id": "org_headcount"
+  },
+  {
+    "doc": "09_org_chart.md",
+    "fact_text": "Dr. Maya Lindqvist is the CEO of Zentara Labs.",
+    "question": "Who is the CEO of Zentara Labs?",
+    "gold_answer": "Dr. Maya Lindqvist",
+    "group_id": "org_ceo"
+  },
+  {
+    "doc": "09_org_chart.md",
+    "fact_text": "Arjun Deshmukh is the CTO of Zentara Labs.",
+    "question": "Who is the CTO of Zentara Labs?",
+    "gold_answer": "Arjun Deshmukh",
+    "group_id": "org_cto"
+  },
+  {
+    "doc": "09_org_chart.md",
+    "fact_text": "Priya Nair is the CISO of Zentara Labs.",
+    "question": "Who is the CISO of Zentara Labs?",
+    "gold_answer": "Priya Nair",
+    "group_id": "org_ciso"
+  },
+  {
+    "doc": "10_release_notes.md",
+    "fact_text": "Release v2.4.0 shipped on October 14, 2026 and added ap-south-1.",
+    "question": "When was Zentara Labs Release v2.4.0 launched?",
+    "gold_answer": "October 14, 2026",
+    "group_id": "rel_240_date"
+  },
+  {
+    "doc": "10_release_notes.md",
+    "fact_text": "Legacy /v1/complete endpoint is scheduled for sunset on March 31, 2027.",
+    "question": "When is the legacy /v1/complete endpoint scheduled to sunset?",
+    "gold_answer": "March 31, 2027",
+    "group_id": "rel_v1_sunset"
+  },
+  {
+    "doc": "10_release_notes.md",
+    "fact_text": "Release v2.3.0 reduced median routing overhead from 18 ms to 9 ms.",
+    "question": "What did Release v2.3.0 reduce median routing overhead to?",
+    "gold_answer": "9 ms",
+    "group_id": "rel_230_overhead"
+  },
+  {
+    "doc": "11_pricing_history.md",
+    "fact_text": "Initial January 15, 2024 launch pricing was Lite $19, Pro $99, Edge $499.",
+    "question": "What was the original launch price of Zentara Pro on January 15, 2024?",
+    "gold_answer": "$99/month",
+    "group_id": "price_hist_2024"
+  },
+  {
+    "doc": "11_pricing_history.md",
+    "fact_text": "Current pricing took effect on June 1, 2026.",
+    "question": "When did Zentara Labs' current pricing take effect?",
+    "gold_answer": "June 1, 2026",
+    "group_id": "price_hist_2026"
+  },
+  {
+    "doc": "12_compliance_and_regions.md",
+    "fact_text": "Supported data residency regions are us-east-1, eu-central-1, and ap-south-1.",
+    "question": "Which data residency regions does Zentara Labs support?",
+    "gold_answer": "us-east-1, eu-central-1, and ap-south-1",
+    "group_id": "comp_regions"
+  },
+  {
+    "doc": "12_compliance_and_regions.md",
+    "fact_text": "HIPAA BAA is available exclusively on Zentara Edge with Zero Data Retention.",
+    "question": "Which Zentara plan includes a HIPAA BAA?",
+    "gold_answer": "Zentara Edge (with Zero Data Retention)",
+    "group_id": "comp_hipaa"
+  },
+  {
+    "doc": "12_compliance_and_regions.md",
+    "fact_text": "Subprocessor updates provide 30 days advance email notice.",
+    "question": "How much advance notice does Zentara Labs give before adding a new subprocessor?",
+    "gold_answer": "30 days",
+    "group_id": "comp_subprocessors"
+  }
+]

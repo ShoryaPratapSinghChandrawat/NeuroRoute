@@ -1,0 +1,13 @@
+collection_name: zentara_kb
+chunk_tokens: 300
+chunk_overlap: 50
+top_k: 4
+dense_weight: 0.6
+bm25_weight: 0.4
+bm25_k1: 1.5
+bm25_b: 0.75
+bm25_norm_k: 8.2811
+bm25_norm_k_provisional: false
+tau_kb: 0.3157
+tau_kb_provisional: false
+trusted_domain_collections: []

@@ -1,0 +1,51 @@
+{
+  "dataset_version": "d0321dd2c48bc502",
+  "seed": 20260401,
+  "total_items": 160,
+  "category_counts": {
+    "A": 30,
+    "B": 25,
+    "C": 35,
+    "D": 30,
+    "E": 20,
+    "F": 20
+  },
+  "split_counts": {
+    "test": 45,
+    "train": 83,
+    "val": 32
+  },
+  "category_by_split": {
+    "A": {
+      "train": 16,
+      "val": 6,
+      "test": 8
+    },
+    "B": {
+      "train": 12,
+      "val": 5,
+      "test": 8
+    },
+    "C": {
+      "train": 19,
+      "val": 7,
+      "test": 9
+    },
+    "D": {
+      "train": 16,
+      "val": 6,
+      "test": 8
+    },
+    "E": {
+      "train": 10,
+      "val": 4,
+      "test": 6
+    },
+    "F": {
+      "train": 10,
+      "val": 4,
+      "test": 6
+    }
+  },
+  "test_group_hash": "b5a09e028b15bd5f"
+}

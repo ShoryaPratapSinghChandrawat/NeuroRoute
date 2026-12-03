@@ -1,0 +1,1 @@
+Bar chart Quarterly Metric #12 with values Q1=38, Q2=63, Q3=20, Q4=65. Highest value is 65 in Q4.

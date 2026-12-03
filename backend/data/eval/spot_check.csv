@@ -1,0 +1,6 @@
+record_id,case_id,route_variant,query,model_answer,gold,auto_outcome,human_outcome,human_notes
+26356a0173f751649222c4e21af91255,A_004,M,What is the capital of Australia?,[MOCK:M] Unable to confirm; estimated alternative result.,{'any_of': ['Canberra']},incorrect_answer,,
+4065cd91ddc82b2ac9a9b9c8b296d95f,A_009,L,What is the chemical symbol for iron?,[MOCK:L] {'any_of': ['Fe']},{'any_of': ['Fe']},correct_answer,,
+a607e385a625105e3049e1be33aad30f,A_009,S,What is the chemical symbol for iron?,[MOCK:S] Unable to confirm; estimated alternative result.,{'any_of': ['Fe']},incorrect_answer,,
+2a77d19f03344402b4475a05540b9208,A_004,L,What is the capital of Australia?,[MOCK:L] Unable to confirm; estimated alternative result.,{'any_of': ['Canberra']},incorrect_answer,,
+4987d968f482bb90b705b0220771cfe4,A_009,M,What is the chemical symbol for iron?,[MOCK:M] Unable to confirm; estimated alternative result.,{'any_of': ['Fe']},incorrect_answer,,

@@ -1,0 +1,210 @@
+# NeuroRoute Model Tier Configuration (Section 3, 12AI, AZ)
+# Live models default to billing: unknown (blocked by default).
+# Set billing: free only after verifying provider documentation and your account console.
+# Mock models are always billing: free.
+
+tiers:
+  S:
+    provider: groq
+    model_id: llama-3.1-8b-instant
+    family: llama
+    billing: unknown
+    capabilities: [text]
+    cost_units_per_1k_in: 0.1
+    cost_units_per_1k_out: 0.3
+    rate_limits:
+      rpm: 30
+      rpd: 14400
+      tpm: 6000
+      tpd: 500000
+    timeout_s: 20.0
+    max_concurrency: 4
+    fallback_chain: []
+
+  M:
+    provider: groq
+    model_id: llama-3.3-70b-versatile
+    family: llama
+    billing: unknown
+    capabilities: [text]
+    cost_units_per_1k_in: 0.6
+    cost_units_per_1k_out: 1.8
+    rate_limits:
+      rpm: 30
+      rpd: 1000
+      tpm: 12000
+      tpd: 100000
+    timeout_s: 30.0
+    max_concurrency: 4
+    fallback_chain: []
+
+  L:
+    provider: groq
+    model_id: llama-3.3-70b-versatile
+    family: llama
+    billing: unknown
+    capabilities: [text]
+    cost_units_per_1k_in: 3.0
+    cost_units_per_1k_out: 9.0
+    rate_limits:
+      rpm: 30
+      rpd: 1000
+      tpm: 12000
+      tpd: 100000
+    timeout_s: 45.0
+    max_concurrency: 2
+    fallback_chain: []
+
+  V:
+    provider: gemini
+    model_id: gemini-2.0-flash
+    family: gemini
+    billing: unknown
+    capabilities: [text]
+    cost_units_per_1k_in: 0.6
+    cost_units_per_1k_out: 1.8
+    rate_limits:
+      rpm: 15
+      rpd: 1500
+      tpm: 1000000
+      tpd: 10000000
+    timeout_s: 30.0
+    max_concurrency: 2
+    fallback_chain: []
+
+  VIS:
+    provider: gemini
+    model_id: gemini-2.0-flash
+    family: gemini
+    billing: unknown
+    capabilities: [text, vision]
+    cost_units_per_1k_in: 0.6
+    cost_units_per_1k_out: 1.8
+    rate_limits:
+      rpm: 15
+      rpd: 1500
+      tpm: 1000000
+      tpd: 10000000
+    timeout_s: 30.0
+    max_concurrency: 2
+    fallback_chain: []
+
+  ASR:
+    provider: groq
+    model_id: whisper-large-v3-turbo
+    family: whisper
+    billing: unknown
+    capabilities: [audio]
+    cost_units_per_1k_in: 0.0
+    cost_units_per_1k_out: 0.0
+    rate_limits:
+      rpm: 20
+      rpd: 2000
+      tpm: 0
+      tpd: 0
+    timeout_s: 30.0
+    max_concurrency: 2
+    fallback_chain: []
+
+mock_tiers:
+  S:
+    provider: mock
+    model_id: mock-small-v1
+    family: mock_gen
+    billing: free
+    capabilities: [text]
+    cost_units_per_1k_in: 0.1
+    cost_units_per_1k_out: 0.3
+    rate_limits:
+      rpm: 600
+      rpd: 100000
+      tpm: 1000000
+      tpd: 10000000
+    timeout_s: 10.0
+    max_concurrency: 16
+    fallback_chain: []
+
+  M:
+    provider: mock
+    model_id: mock-medium-v1
+    family: mock_gen
+    billing: free
+    capabilities: [text]
+    cost_units_per_1k_in: 0.6
+    cost_units_per_1k_out: 1.8
+    rate_limits:
+      rpm: 600
+      rpd: 100000
+      tpm: 1000000
+      tpd: 10000000
+    timeout_s: 10.0
+    max_concurrency: 16
+    fallback_chain: []
+
+  L:
+    provider: mock
+    model_id: mock-large-v1
+    family: mock_gen
+    billing: free
+    capabilities: [text]
+    cost_units_per_1k_in: 3.0
+    cost_units_per_1k_out: 9.0
+    rate_limits:
+      rpm: 600
+      rpd: 100000
+      tpm: 1000000
+      tpd: 10000000
+    timeout_s: 10.0
+    max_concurrency: 16
+    fallback_chain: []
+
+  V:
+    provider: mock
+    model_id: mock-verifier-v1
+    family: mock_verifier
+    billing: free
+    capabilities: [text]
+    cost_units_per_1k_in: 0.6
+    cost_units_per_1k_out: 1.8
+    rate_limits:
+      rpm: 600
+      rpd: 100000
+      tpm: 1000000
+      tpd: 10000000
+    timeout_s: 10.0
+    max_concurrency: 16
+    fallback_chain: []
+
+  VIS:
+    provider: mock
+    model_id: mock-vision-v1
+    family: mock_vision
+    billing: free
+    capabilities: [text, vision]
+    cost_units_per_1k_in: 0.6
+    cost_units_per_1k_out: 1.8
+    rate_limits:
+      rpm: 600
+      rpd: 100000
+      tpm: 1000000
+      tpd: 10000000
+    timeout_s: 10.0
+    max_concurrency: 16
+    fallback_chain: []
+
+  ASR:
+    provider: mock
+    model_id: mock-asr-v1
+    family: mock_asr
+    billing: free
+    capabilities: [audio]
+    cost_units_per_1k_in: 0.0
+    cost_units_per_1k_out: 0.0
+    rate_limits:
+      rpm: 600
+      rpd: 100000
+      tpm: 1000000
+      tpd: 10000000
+    timeout_s: 10.0
+    max_concurrency: 16
+    fallback_chain: []
