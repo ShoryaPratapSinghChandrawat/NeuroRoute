@@ -156,12 +156,68 @@ class PolicyBenchmarkReportRecord(BaseModel):
     baseline_hash: str
     routing_strategy: str
     min_category_samples: int
-    calculation_version: str = "sprint8_3_benchmark_v4"
+    calculation_version: str = "sprint8_4_benchmark_v5"
     candidates: list[CandidateBenchmarkMetrics]
     categories: list[CategoryBenchmarkSummary]
     pareto: ParetoAnalysisSummary
     execution_kind: Literal["simulated_mock"] = "simulated_mock"
     created_at: str
+
+
+def _validate_failed_outcomes(
+    *,
+    ev_id: str,
+    side: Literal["baseline", "candidate"],
+    outcomes: list[dict[str, Any]],
+) -> None:
+    """Reject failed outcomes carrying unexpected measurement or routing-signal fields.
+
+    Matches `WorkloadReplayService` / `aggregate_candidate_outcomes()` invariants:
+    failed outcomes must not carry latency, cost, grade, abstention, escalation, or
+    fallback measurements.
+    """
+    for o in outcomes:
+        if o.get("status") != "failed":
+            continue
+        wid = str(o.get("workload_id", "<unknown>"))
+        if o.get("latency_ms") is not None:
+            raise ValueError(
+                f"Evidence integrity error (evaluation '{ev_id}', "
+                f"dimension '{side}_failed_outcome_latency'): "
+                f"failed outcome '{wid}' has unexpected latency_ms={o.get('latency_ms')}."
+            )
+        if o.get("relative_cost_units") is not None:
+            raise ValueError(
+                f"Evidence integrity error (evaluation '{ev_id}', "
+                f"dimension '{side}_failed_outcome_cost'): "
+                f"failed outcome '{wid}' has unexpected "
+                f"relative_cost_units={o.get('relative_cost_units')}."
+            )
+        if o.get("grade") is not None:
+            raise ValueError(
+                f"Evidence integrity error (evaluation '{ev_id}', "
+                f"dimension '{side}_failed_outcome_grade'): "
+                f"failed outcome '{wid}' has unexpected grade."
+            )
+        if o.get("abstained") is True:
+            raise ValueError(
+                f"Evidence integrity error (evaluation '{ev_id}', "
+                f"dimension '{side}_failed_outcome_abstention'): "
+                f"failed outcome '{wid}' has unexpected abstained=True."
+            )
+        if int(o.get("escalation_count") or 0) > 0:
+            raise ValueError(
+                f"Evidence integrity error (evaluation '{ev_id}', "
+                f"dimension '{side}_failed_outcome_escalation'): "
+                f"failed outcome '{wid}' has unexpected "
+                f"escalation_count={o.get('escalation_count')}."
+            )
+        if o.get("fallback_occurred") is True:
+            raise ValueError(
+                f"Evidence integrity error (evaluation '{ev_id}', "
+                f"dimension '{side}_failed_outcome_fallback'): "
+                f"failed outcome '{wid}' has unexpected fallback_occurred=True."
+            )
 
 
 def _validate_single_summary(
@@ -172,8 +228,16 @@ def _validate_single_summary(
     outcomes: list[dict[str, Any]],
     total_workloads: int,
 ) -> None:
-    """Validate count consistency for one side (baseline or candidate) summary."""
+    """Validate count and metric consistency for one side (baseline or candidate) summary.
+
+    When outcomes are present, enforces `aggregate_candidate_outcomes()` semantics:
+    all latency, cost, grader, abstention, escalation, and fallback summary fields are
+    derived strictly from completed outcomes.
+    """
     prefix = f"{side}_summary"
+    if outcomes:
+        _validate_failed_outcomes(ev_id=ev_id, side=side, outcomes=outcomes)
+
     raw_succ = summary.get("succeeded")
     raw_fail = summary.get("failed")
     if raw_succ is not None and (int(raw_succ) < 0 or int(raw_succ) > total_workloads):
@@ -197,9 +261,12 @@ def _validate_single_summary(
                 f"total_workloads ({total_workloads})."
             )
 
+    succeeded_outcomes = [o for o in outcomes if o.get("status") == "completed"]
+    failed_outcomes = [o for o in outcomes if o.get("status") == "failed"]
+
     if outcomes:
-        out_succ = sum(1 for o in outcomes if o.get("status") == "completed")
-        out_fail = sum(1 for o in outcomes if o.get("status") == "failed")
+        out_succ = len(succeeded_outcomes)
+        out_fail = len(failed_outcomes)
         if raw_succ is not None and int(raw_succ) != out_succ:
             raise ValueError(
                 f"Evidence integrity error (evaluation '{ev_id}', "
@@ -228,7 +295,7 @@ def _validate_single_summary(
         if outcomes:
             out_graded = sum(
                 1
-                for o in outcomes
+                for o in succeeded_outcomes
                 if isinstance(o.get("grade"), dict) and o["grade"].get("passed") is not None
             )
             if gc != out_graded:
@@ -236,7 +303,7 @@ def _validate_single_summary(
                     f"Evidence integrity error (evaluation '{ev_id}', "
                     f"dimension '{side}_graded_count'): "
                     f"{prefix}.graded_count ({gc}) != "
-                    f"{side}_outcomes graded count ({out_graded})."
+                    f"{side}_outcomes completed graded count ({out_graded})."
                 )
 
     raw_passed = summary.get("passed_count")
@@ -252,7 +319,7 @@ def _validate_single_summary(
         if outcomes:
             out_passed = sum(
                 1
-                for o in outcomes
+                for o in succeeded_outcomes
                 if isinstance(o.get("grade"), dict) and o["grade"].get("passed") is True
             )
             if pc != out_passed:
@@ -260,7 +327,80 @@ def _validate_single_summary(
                     f"Evidence integrity error (evaluation '{ev_id}', "
                     f"dimension '{side}_passed_count'): "
                     f"{prefix}.passed_count ({pc}) != "
-                    f"{side}_outcomes passed count ({out_passed})."
+                    f"{side}_outcomes completed passed count ({out_passed})."
+                )
+
+    if outcomes:
+        exp_abst = sum(1 for o in succeeded_outcomes if o.get("abstained") is True)
+        exp_esc = sum(int(o.get("escalation_count") or 0) for o in succeeded_outcomes)
+        exp_fb = sum(1 for o in succeeded_outcomes if o.get("fallback_occurred") is True)
+        for field, exp_cnt in [
+            ("abstention_count", exp_abst),
+            ("escalation_count", exp_esc),
+            ("fallback_count", exp_fb),
+        ]:
+            if field in summary and summary[field] is not None and int(summary[field]) != exp_cnt:
+                raise ValueError(
+                    f"Evidence integrity error (evaluation '{ev_id}', "
+                    f"dimension '{side}_{field}'): "
+                    f"{prefix}.{field} ({int(summary[field])}) != "
+                    f"{side}_outcomes completed count ({exp_cnt})."
+                )
+
+        lats = [
+            float(o["latency_ms"]) for o in succeeded_outcomes if o.get("latency_ms") is not None
+        ]
+        costs = [
+            float(o["relative_cost_units"])
+            for o in succeeded_outcomes
+            if o.get("relative_cost_units") is not None
+        ]
+        graded = [
+            o["grade"]["passed"]
+            for o in succeeded_outcomes
+            if isinstance(o.get("grade"), dict) and o["grade"].get("passed") is not None
+        ]
+        exp_metrics: list[tuple[str, float | None, float]] = [
+            ("mean_latency_ms", round(sum(lats) / len(lats), 6) if lats else None, 1e-2),
+            ("median_latency_ms", round(statistics.median(lats), 6) if lats else None, 1e-2),
+            (
+                "mean_relative_cost_units",
+                round(sum(costs) / len(costs), 6) if costs else None,
+                1e-4,
+            ),
+            ("total_relative_cost_units", round(sum(costs), 6) if costs else None, 1e-4),
+            (
+                "pass_rate",
+                round(sum(1 for p in graded if p is True) / len(graded), 6) if graded else None,
+                1e-3,
+            ),
+        ]
+        for field, exp_val, tol in exp_metrics:
+            if field not in summary:
+                continue
+            s_val = summary[field]
+            if s_val is not None and exp_val is None:
+                raise ValueError(
+                    f"Evidence integrity error (evaluation '{ev_id}', "
+                    f"dimension '{side}_{field}'): "
+                    f"{prefix}.{field}={s_val} but completed outcomes have no valid observations."
+                )
+            if s_val is None and exp_val is not None:
+                raise ValueError(
+                    f"Evidence integrity error (evaluation '{ev_id}', "
+                    f"dimension '{side}_{field}'): "
+                    f"{prefix}.{field} is None but completed outcomes have valid value ({exp_val})."
+                )
+            if (
+                s_val is not None
+                and exp_val is not None
+                and abs(float(s_val) - float(exp_val)) > tol
+            ):
+                raise ValueError(
+                    f"Evidence integrity error (evaluation '{ev_id}', "
+                    f"dimension '{side}_{field}'): "
+                    f"{prefix}.{field} ({s_val}) disagrees with "
+                    f"completed outcomes ({exp_val})."
                 )
 
 
@@ -405,20 +545,26 @@ def _extract_candidate_metrics(ev: dict[str, Any]) -> CandidateBenchmarkMetrics:
         )
 
     if outcomes:
-        # `sample_count` is already verified == len(outcomes) == total_workloads
-        succ = sum(1 for o in outcomes if o.get("status") == "completed")
-        fail = sum(1 for o in outcomes if o.get("status") == "failed")
-        success_rate: float | None = round(succ / sample_count, 6)
-        failure_rate: float | None = round(fail / sample_count, 6)
+        # `sample_count` is already verified == len(outcomes) == total_workloads.
+        # Per `aggregate_candidate_outcomes()`, latency/cost/grader/abstention/
+        # escalation/fallback are derived strictly from completed outcomes.
+        succeeded_outcomes = [o for o in outcomes if o.get("status") == "completed"]
+        failed_outcomes = [o for o in outcomes if o.get("status") == "failed"]
+        success_rate: float | None = round(len(succeeded_outcomes) / sample_count, 6)
+        failure_rate: float | None = round(len(failed_outcomes) / sample_count, 6)
 
-        lats = [float(o["latency_ms"]) for o in outcomes if o.get("latency_ms") is not None]
+        lats = [
+            float(o["latency_ms"])
+            for o in succeeded_outcomes
+            if o.get("latency_ms") is not None
+        ]
         latency_obs_count = len(lats)
         mean_lat = round(sum(lats) / len(lats), 6) if lats else None
         med_lat = round(statistics.median(lats), 6) if lats else None
 
         costs = [
             float(o["relative_cost_units"])
-            for o in outcomes
+            for o in succeeded_outcomes
             if o.get("relative_cost_units") is not None
         ]
         cost_obs_count = len(costs)
@@ -426,16 +572,16 @@ def _extract_candidate_metrics(ev: dict[str, Any]) -> CandidateBenchmarkMetrics:
         total_cost = round(sum(costs), 6) if costs else None
 
         # Denominator for abstention, escalation, and fallback rates is authoritative sample_count
-        abst = sum(1 for o in outcomes if o.get("abstained") is True)
-        esc = sum(1 for o in outcomes if int(o.get("escalation_count") or 0) > 0)
-        fb = sum(1 for o in outcomes if o.get("fallback_occurred") is True)
+        abst = sum(1 for o in succeeded_outcomes if o.get("abstained") is True)
+        esc = sum(int(o.get("escalation_count") or 0) for o in succeeded_outcomes)
+        fb = sum(1 for o in succeeded_outcomes if o.get("fallback_occurred") is True)
         abst_rate: float | None = round(abst / sample_count, 6)
         esc_rate: float | None = round(esc / sample_count, 6)
         fb_rate: float | None = round(fb / sample_count, 6)
 
         graded = [
             o["grade"]["passed"]
-            for o in outcomes
+            for o in succeeded_outcomes
             if isinstance(o.get("grade"), dict) and o["grade"].get("passed") is not None
         ]
         graded_count = len(graded)

@@ -200,7 +200,7 @@ def test_benchmark_compatibility_and_validation_rules(tmp_path: Path) -> None:
         assert r_ok.status_code == 201, r_ok.text
         rep = r_ok.json()
         assert rep["execution_kind"] == "simulated_mock"
-        assert rep["calculation_version"] == "sprint8_3_benchmark_v4"
+        assert rep["calculation_version"] == "sprint8_4_benchmark_v5"
 
         for bad_id in [
             "ev_bad_col",
@@ -910,7 +910,7 @@ def test_sprint8_3_partial_observations_with_failed_workloads_and_observation_co
         )
         assert r.status_code == 201, r.text
         rep = r.json()
-        assert rep["calculation_version"] == "sprint8_3_benchmark_v4"
+        assert rep["calculation_version"] == "sprint8_4_benchmark_v5"
         by_id = {c["evaluation_id"]: c for c in rep["candidates"]}
 
         cp = by_id["ev_s83_partial"]
@@ -1085,5 +1085,175 @@ def test_sprint8_3_category_coverage_and_baseline_summary_integrity_rejections(
                 "SELECT COUNT(*) FROM policy_benchmark_report_events"
             ).fetchone()[0]
         assert event_cnt == 0
+
+
+# ---------------------------------------------------------------------------
+# 7. Sprint 8.4: Failed-Outcome Validation & Full Summary Reconciliation
+# ---------------------------------------------------------------------------
+
+
+def test_sprint8_4_failed_outcome_unexpected_measurements_and_summary_reconciliation_rejections(
+    tmp_path: Path,
+) -> None:
+    """Reject failed outcomes with unexpected measurements and summary/outcome metric mismatches."""
+    app, store, db_path = _make_app(tmp_path)
+    good_out = [
+        _make_item_outcome(
+            workload_id="w1", category="math", latency_ms=10.0, relative_cost_units=1.0
+        ),
+        _make_item_outcome(
+            workload_id="w2", category="math", latency_ms=20.0, relative_cost_units=2.0
+        ),
+    ]
+    store.save_policy_evaluation(
+        _make_real_shaped_eval(
+            eval_id="ev_s84_anchor",
+            candidate_id="cand_anchor",
+            baseline_outcomes=good_out,
+            candidate_outcomes=good_out,
+        )
+    )
+
+    def _clean_failed(**overrides):
+        base = {
+            "workload_id": "w2",
+            "category": "math",
+            "status": "failed",
+            "latency_ms": None,
+            "relative_cost_units": None,
+            "abstained": False,
+            "escalation_count": 0,
+            "fallback_occurred": False,
+            "grade_passed": None,
+        }
+        base.update(overrides)
+        return _make_item_outcome(**base)
+
+    # 1-6: Failed outcomes with unexpected measurement / signal fields
+    failed_cases = [
+        ("ev_s84_fail_lat", {"latency_ms": 5.0}, "candidate_failed_outcome_latency"),
+        ("ev_s84_fail_cost", {"relative_cost_units": 0.5}, "candidate_failed_outcome_cost"),
+        ("ev_s84_fail_grade", {"grade_passed": True}, "candidate_failed_outcome_grade"),
+        ("ev_s84_fail_abst", {"abstained": True}, "candidate_failed_outcome_abstention"),
+        ("ev_s84_fail_esc", {"escalation_count": 1}, "candidate_failed_outcome_escalation"),
+        ("ev_s84_fail_fb", {"fallback_occurred": True}, "candidate_failed_outcome_fallback"),
+    ]
+    for ev_id, overrides, _ in failed_cases:
+        store.save_policy_evaluation(
+            _make_real_shaped_eval(
+                eval_id=ev_id,
+                candidate_id=f"cand_{ev_id}",
+                baseline_outcomes=good_out,
+                candidate_outcomes=[good_out[0], _clean_failed(**overrides)],
+            )
+        )
+
+    # 7: Candidate summary mean_latency_ms disagrees with completed outcomes (15.0)
+    store.save_policy_evaluation(
+        _make_real_shaped_eval(
+            eval_id="ev_s84_cand_sum_lat_mismatch",
+            candidate_id="cand_lat_mis",
+            baseline_outcomes=good_out,
+            candidate_outcomes=good_out,
+            candidate_summary={"total_workloads": 2, "mean_latency_ms": 99.0},
+        )
+    )
+
+    # 8: Baseline summary mean_relative_cost_units disagrees with baseline outcomes (1.5)
+    ev_base_mis = _make_real_shaped_eval(
+        eval_id="ev_s84_base_sum_cost_mismatch",
+        candidate_id="cand_base_mis",
+        baseline_outcomes=good_out,
+        candidate_outcomes=good_out,
+    )
+    ev_base_mis["baseline_summary"] = {"total_workloads": 2, "mean_relative_cost_units": 9.9}
+    store.save_policy_evaluation(ev_base_mis)
+
+    all_cases = [
+        *[(ev_id, dim) for ev_id, _, dim in failed_cases],
+        ("ev_s84_cand_sum_lat_mismatch", "candidate_mean_latency_ms"),
+        ("ev_s84_base_sum_cost_mismatch", "baseline_mean_relative_cost_units"),
+    ]
+
+    with TestClient(app) as client:
+        for bad_id, expected_dim in all_cases:
+            r = client.post(
+                "/api/policy-benchmarks",
+                json={"evaluation_ids": ["ev_s84_anchor", bad_id]},
+            )
+            assert r.status_code == 409, f"{bad_id}: expected 409, got {r.status_code}: {r.text}"
+            detail = r.json()["detail"]
+            assert bad_id in detail
+            assert expected_dim in detail
+
+        assert store.list_policy_benchmark_reports() == []
+        with sqlite3.connect(db_path) as conn:
+            event_cnt = conn.execute(
+                "SELECT COUNT(*) FROM policy_benchmark_report_events"
+            ).fetchone()[0]
+        assert event_cnt == 0
+
+
+def test_sprint8_4_zero_observations_retains_none_and_non_comparable(tmp_path: Path) -> None:
+    """Evaluations with 0 latency/cost observations retain None metrics and non_comparable."""
+    app, store, _ = _make_app(tmp_path)
+    full_out = [
+        _make_item_outcome(
+            workload_id="w1", category="math", latency_ms=10.0, relative_cost_units=1.0
+        ),
+        _make_item_outcome(
+            workload_id="w2", category="math", latency_ms=20.0, relative_cost_units=2.0
+        ),
+    ]
+    no_obs_out = [
+        _make_item_outcome(
+            workload_id="w1", category="math", latency_ms=None, relative_cost_units=None
+        ),
+        _make_item_outcome(
+            workload_id="w2", category="math", latency_ms=None, relative_cost_units=None
+        ),
+    ]
+    store.save_policy_evaluation(
+        _make_real_shaped_eval(
+            eval_id="ev_s84_full",
+            candidate_id="cand_full",
+            baseline_outcomes=full_out,
+            candidate_outcomes=full_out,
+        )
+    )
+    store.save_policy_evaluation(
+        _make_real_shaped_eval(
+            eval_id="ev_s84_no_obs",
+            candidate_id="cand_no_obs",
+            baseline_outcomes=full_out,
+            candidate_outcomes=no_obs_out,
+            candidate_summary={
+                "total_workloads": 2,
+                "succeeded": 2,
+                "failed": 0,
+                "mean_latency_ms": None,
+                "median_latency_ms": None,
+                "mean_relative_cost_units": None,
+                "total_relative_cost_units": None,
+            },
+        )
+    )
+
+    with TestClient(app) as client:
+        r = client.post(
+            "/api/policy-benchmarks",
+            json={"evaluation_ids": ["ev_s84_full", "ev_s84_no_obs"]},
+        )
+        assert r.status_code == 201, r.text
+        rep = r.json()
+        by_id = {c["evaluation_id"]: c for c in rep["candidates"]}
+        c_no = by_id["ev_s84_no_obs"]
+        assert c_no["latency_observation_count"] == 0
+        assert c_no["cost_observation_count"] == 0
+        assert c_no["mean_latency_ms"] is None
+        assert c_no["mean_relative_cost_units"] is None
+        assert c_no["pareto_status"] == "non_comparable"
+        assert "missing_mean_latency_ms" in c_no["missing_evidence_reasons"]
+        assert "missing_mean_relative_cost_units" in c_no["missing_evidence_reasons"]
 
 
