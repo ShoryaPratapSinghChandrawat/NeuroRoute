@@ -156,7 +156,7 @@ class PolicyBenchmarkReportRecord(BaseModel):
     baseline_hash: str
     routing_strategy: str
     min_category_samples: int
-    calculation_version: str = "sprint8_4_benchmark_v5"
+    calculation_version: str = "sprint8_5_benchmark_v6"
     candidates: list[CandidateBenchmarkMetrics]
     categories: list[CategoryBenchmarkSummary]
     pareto: ParetoAnalysisSummary
@@ -220,6 +220,52 @@ def _validate_failed_outcomes(
             )
 
 
+REQUIRED_OUTCOME_BACKED_SUMMARY_FIELDS: tuple[str, ...] = (
+    "total_workloads",
+    "succeeded",
+    "failed",
+    "graded_count",
+    "passed_count",
+    "abstention_count",
+    "escalation_count",
+    "fallback_count",
+    "mean_latency_ms",
+    "median_latency_ms",
+    "mean_relative_cost_units",
+    "total_relative_cost_units",
+    "pass_rate",
+)
+
+_REQUIRED_OUTCOME_BACKED_INT_FIELDS: tuple[str, ...] = (
+    "total_workloads",
+    "succeeded",
+    "failed",
+    "graded_count",
+    "passed_count",
+    "abstention_count",
+    "escalation_count",
+    "fallback_count",
+)
+
+
+def _parse_strict_int(val: Any, *, ev_id: str, dim: str, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(
+            f"Evidence integrity error (evaluation '{ev_id}', dimension '{dim}'): "
+            f"{label} must be an integer, got {type(val).__name__} ({val!r})."
+        )
+    return val
+
+
+def _parse_strict_float(val: Any, *, ev_id: str, dim: str, label: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, int | float):
+        raise ValueError(
+            f"Evidence integrity error (evaluation '{ev_id}', dimension '{dim}'): "
+            f"{label} must be numeric, got {type(val).__name__} ({val!r})."
+        )
+    return float(val)
+
+
 def _validate_single_summary(
     *,
     ev_id: str,
@@ -230,13 +276,40 @@ def _validate_single_summary(
 ) -> None:
     """Validate count and metric consistency for one side (baseline or candidate) summary.
 
-    When outcomes are present, enforces `aggregate_candidate_outcomes()` semantics:
-    all latency, cost, grader, abstention, escalation, and fallback summary fields are
-    derived strictly from completed outcomes.
+    Contract:
+    - Outcome-backed records (`outcomes` non-empty): ALL keys in
+      `REQUIRED_OUTCOME_BACKED_SUMMARY_FIELDS` are mandatory (distinguishing absent
+      keys from explicit `None`), integer count fields must be non-null ints, and
+      all counts/metrics are reconciled against completed outcomes in both directions
+      using `aggregate_candidate_outcomes()` semantics.
+    - Summary-only fallback records (`outcomes` empty): `total_workloads` is mandatory;
+      optional count fields (`succeeded`, `failed`, `graded_count`, `passed_count`)
+      are validated for bounds and internal consistency when present.
     """
     prefix = f"{side}_summary"
+    if not isinstance(summary, dict):
+        raise ValueError(
+            f"Evidence integrity error (evaluation '{ev_id}', dimension '{side}_summary_type'): "
+            f"{prefix} must be a JSON object."
+        )
+
     if outcomes:
         _validate_failed_outcomes(ev_id=ev_id, side=side, outcomes=outcomes)
+        for req_field in REQUIRED_OUTCOME_BACKED_SUMMARY_FIELDS:
+            if req_field not in summary:
+                raise ValueError(
+                    f"Evidence integrity error (evaluation '{ev_id}', "
+                    f"dimension '{side}_missing_summary_field:{req_field}'): "
+                    f"{prefix} is missing required field '{req_field}' "
+                    "for outcome-backed evaluation."
+                )
+        for int_field in _REQUIRED_OUTCOME_BACKED_INT_FIELDS:
+            _parse_strict_int(
+                summary[int_field],
+                ev_id=ev_id,
+                dim=f"{side}_{int_field}",
+                label=f"{prefix}.{int_field}",
+            )
 
     raw_succ = summary.get("succeeded")
     raw_fail = summary.get("failed")
@@ -339,7 +412,7 @@ def _validate_single_summary(
             ("escalation_count", exp_esc),
             ("fallback_count", exp_fb),
         ]:
-            if field in summary and summary[field] is not None and int(summary[field]) != exp_cnt:
+            if int(summary[field]) != exp_cnt:
                 raise ValueError(
                     f"Evidence integrity error (evaluation '{ev_id}', "
                     f"dimension '{side}_{field}'): "
@@ -376,30 +449,33 @@ def _validate_single_summary(
             ),
         ]
         for field, exp_val, tol in exp_metrics:
-            if field not in summary:
-                continue
             s_val = summary[field]
-            if s_val is not None and exp_val is None:
+            if s_val is not None:
+                s_num = _parse_strict_float(
+                    s_val,
+                    ev_id=ev_id,
+                    dim=f"{side}_{field}",
+                    label=f"{prefix}.{field}",
+                )
+            else:
+                s_num = None
+            if s_num is not None and exp_val is None:
                 raise ValueError(
                     f"Evidence integrity error (evaluation '{ev_id}', "
                     f"dimension '{side}_{field}'): "
-                    f"{prefix}.{field}={s_val} but completed outcomes have no valid observations."
+                    f"{prefix}.{field}={s_num} but completed outcomes have no valid observations."
                 )
-            if s_val is None and exp_val is not None:
+            if s_num is None and exp_val is not None:
                 raise ValueError(
                     f"Evidence integrity error (evaluation '{ev_id}', "
                     f"dimension '{side}_{field}'): "
                     f"{prefix}.{field} is None but completed outcomes have valid value ({exp_val})."
                 )
-            if (
-                s_val is not None
-                and exp_val is not None
-                and abs(float(s_val) - float(exp_val)) > tol
-            ):
+            if s_num is not None and exp_val is not None and abs(s_num - float(exp_val)) > tol:
                 raise ValueError(
                     f"Evidence integrity error (evaluation '{ev_id}', "
                     f"dimension '{side}_{field}'): "
-                    f"{prefix}.{field} ({s_val}) disagrees with "
+                    f"{prefix}.{field} ({s_num}) disagrees with "
                     f"completed outcomes ({exp_val})."
                 )
 

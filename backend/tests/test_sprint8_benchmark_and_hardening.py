@@ -64,6 +64,39 @@ def _make_item_outcome(
     }
 
 
+def _build_complete_summary(outcomes: list[dict]) -> dict:
+    """Build a complete ReplayCandidateSummary-shaped dict from outcomes."""
+    succ = [o for o in outcomes if o.get("status") == "completed"]
+    fail = [o for o in outcomes if o.get("status") == "failed"]
+    lats = [float(o["latency_ms"]) for o in succ if o.get("latency_ms") is not None]
+    costs = [
+        float(o["relative_cost_units"]) for o in succ if o.get("relative_cost_units") is not None
+    ]
+    graded = [
+        o["grade"]["passed"]
+        for o in succ
+        if isinstance(o.get("grade"), dict) and o["grade"].get("passed") is not None
+    ]
+    passed = [p for p in graded if p is True]
+    import statistics as _stats
+
+    return {
+        "total_workloads": len(outcomes),
+        "succeeded": len(succ),
+        "failed": len(fail),
+        "graded_count": len(graded),
+        "passed_count": len(passed),
+        "abstention_count": sum(1 for o in succ if o.get("abstained") is True),
+        "escalation_count": sum(int(o.get("escalation_count") or 0) for o in succ),
+        "fallback_count": sum(1 for o in succ if o.get("fallback_occurred") is True),
+        "mean_latency_ms": round(_stats.mean(lats), 3) if lats else None,
+        "median_latency_ms": round(_stats.median(lats), 3) if lats else None,
+        "mean_relative_cost_units": round(_stats.mean(costs), 6) if costs else None,
+        "total_relative_cost_units": round(sum(costs), 6) if costs else None,
+        "pass_rate": round(len(passed) / len(graded), 4) if graded else None,
+    }
+
+
 def _make_real_shaped_eval(
     *,
     eval_id: str,
@@ -86,6 +119,12 @@ def _make_real_shaped_eval(
 ) -> dict:
     c_out = candidate_outcomes or []
     b_out = baseline_outcomes or []
+    c_sum = (
+        {**_build_complete_summary(c_out), **(candidate_summary or {})}
+        if c_out
+        else (candidate_summary or {"total_workloads": 0})
+    )
+    b_sum = _build_complete_summary(b_out) if b_out else {"total_workloads": 0}
     return {
         "evaluation_id": eval_id,
         "collection_id": collection_id,
@@ -110,8 +149,8 @@ def _make_real_shaped_eval(
         "baseline_outcomes": b_out,
         "candidate_outcomes": c_out,
         "category_comparisons": category_comparisons or [],
-        "candidate_summary": candidate_summary or {"total_workloads": len(c_out)},
-        "baseline_summary": {"total_workloads": len(b_out)},
+        "candidate_summary": c_sum,
+        "baseline_summary": b_sum,
         "created_at": "2026-12-02T00:00:00+00:00",
     }
 
@@ -200,7 +239,7 @@ def test_benchmark_compatibility_and_validation_rules(tmp_path: Path) -> None:
         assert r_ok.status_code == 201, r_ok.text
         rep = r_ok.json()
         assert rep["execution_kind"] == "simulated_mock"
-        assert rep["calculation_version"] == "sprint8_4_benchmark_v5"
+        assert rep["calculation_version"] == "sprint8_5_benchmark_v6"
 
         for bad_id in [
             "ev_bad_col",
@@ -910,7 +949,7 @@ def test_sprint8_3_partial_observations_with_failed_workloads_and_observation_co
         )
         assert r.status_code == 201, r.text
         rep = r.json()
-        assert rep["calculation_version"] == "sprint8_4_benchmark_v5"
+        assert rep["calculation_version"] == "sprint8_5_benchmark_v6"
         by_id = {c["evaluation_id"]: c for c in rep["candidates"]}
 
         cp = by_id["ev_s83_partial"]
@@ -1044,7 +1083,7 @@ def test_sprint8_3_category_coverage_and_baseline_summary_integrity_rejections(
         baseline_outcomes=two_cat_out,
         candidate_outcomes=two_cat_out,
     )
-    ev_bad_base["baseline_summary"] = {"total_workloads": 2, "succeeded": 1, "failed": 1}
+    ev_bad_base["baseline_summary"].update({"total_workloads": 2, "succeeded": 1, "failed": 1})
     store.save_policy_evaluation(ev_bad_base)
 
     # 6. Summary-only succeeded + failed < total_workloads (unaccounted workloads)
@@ -1166,7 +1205,7 @@ def test_sprint8_4_failed_outcome_unexpected_measurements_and_summary_reconcilia
         baseline_outcomes=good_out,
         candidate_outcomes=good_out,
     )
-    ev_base_mis["baseline_summary"] = {"total_workloads": 2, "mean_relative_cost_units": 9.9}
+    ev_base_mis["baseline_summary"].update({"mean_relative_cost_units": 9.9})
     store.save_policy_evaluation(ev_base_mis)
 
     all_cases = [
@@ -1255,5 +1294,127 @@ def test_sprint8_4_zero_observations_retains_none_and_non_comparable(tmp_path: P
         assert c_no["pareto_status"] == "non_comparable"
         assert "missing_mean_latency_ms" in c_no["missing_evidence_reasons"]
         assert "missing_mean_relative_cost_units" in c_no["missing_evidence_reasons"]
+
+
+# ---------------------------------------------------------------------------
+# 8. Sprint 8.5: Persisted Summary Completeness & Raw-Dict Missing-Key Tests
+# ---------------------------------------------------------------------------
+
+
+def test_sprint8_5_missing_summary_keys_and_type_integrity_rejections(
+    tmp_path: Path,
+) -> None:
+    """Reject outcome-backed evaluations when persisted summary keys are absent, null, or wrong."""
+    app, store, db_path = _make_app(tmp_path)
+    good_out = [
+        _make_item_outcome(
+            workload_id="w1", category="math", latency_ms=10.0, relative_cost_units=1.0
+        ),
+        _make_item_outcome(
+            workload_id="w2", category="math", latency_ms=20.0, relative_cost_units=2.0
+        ),
+    ]
+    store.save_policy_evaluation(
+        _make_real_shaped_eval(
+            eval_id="ev_s85_anchor",
+            candidate_id="cand_anchor",
+            baseline_outcomes=good_out,
+            candidate_outcomes=good_out,
+        )
+    )
+
+    # Deliberately mutate raw persisted dicts by deleting keys (bypassing Pydantic defaults)
+    missing_key_cases = [
+        (
+            "ev_s85_cand_miss_lat",
+            "candidate_summary",
+            "mean_latency_ms",
+            "candidate_missing_summary_field:mean_latency_ms",
+        ),
+        (
+            "ev_s85_base_miss_cost",
+            "baseline_summary",
+            "mean_relative_cost_units",
+            "baseline_missing_summary_field:mean_relative_cost_units",
+        ),
+        (
+            "ev_s85_cand_miss_graded",
+            "candidate_summary",
+            "graded_count",
+            "candidate_missing_summary_field:graded_count",
+        ),
+        (
+            "ev_s85_base_miss_pass",
+            "baseline_summary",
+            "pass_rate",
+            "baseline_missing_summary_field:pass_rate",
+        ),
+        (
+            "ev_s85_cand_miss_abst",
+            "candidate_summary",
+            "abstention_count",
+            "candidate_missing_summary_field:abstention_count",
+        ),
+        (
+            "ev_s85_base_miss_esc",
+            "baseline_summary",
+            "escalation_count",
+            "baseline_missing_summary_field:escalation_count",
+        ),
+    ]
+    for ev_id, summary_key, field_to_delete, _ in missing_key_cases:
+        ev = _make_real_shaped_eval(
+            eval_id=ev_id,
+            candidate_id=f"cand_{ev_id}",
+            baseline_outcomes=good_out,
+            candidate_outcomes=good_out,
+        )
+        del ev[summary_key][field_to_delete]
+        store.save_policy_evaluation(ev)
+
+    # Key present with explicit None despite valid observations
+    ev_null_lat = _make_real_shaped_eval(
+        eval_id="ev_s85_explicit_null_lat",
+        candidate_id="cand_null_lat",
+        baseline_outcomes=good_out,
+        candidate_outcomes=good_out,
+    )
+    ev_null_lat["candidate_summary"]["mean_latency_ms"] = None
+    store.save_policy_evaluation(ev_null_lat)
+
+    # Key present with incorrect numeric value
+    ev_wrong_pr = _make_real_shaped_eval(
+        eval_id="ev_s85_wrong_base_pass_rate",
+        candidate_id="cand_wrong_pr",
+        baseline_outcomes=good_out,
+        candidate_outcomes=good_out,
+    )
+    ev_wrong_pr["baseline_summary"]["pass_rate"] = 0.25
+    store.save_policy_evaluation(ev_wrong_pr)
+
+    all_cases = [
+        *[(ev_id, dim) for ev_id, _, _, dim in missing_key_cases],
+        ("ev_s85_explicit_null_lat", "candidate_mean_latency_ms"),
+        ("ev_s85_wrong_base_pass_rate", "baseline_pass_rate"),
+    ]
+
+    with TestClient(app) as client:
+        for bad_id, expected_dim in all_cases:
+            r = client.post(
+                "/api/policy-benchmarks",
+                json={"evaluation_ids": ["ev_s85_anchor", bad_id]},
+            )
+            assert r.status_code == 409, f"{bad_id}: expected 409, got {r.status_code}: {r.text}"
+            detail = r.json()["detail"]
+            assert bad_id in detail
+            assert expected_dim in detail
+
+        assert store.list_policy_benchmark_reports() == []
+        with sqlite3.connect(db_path) as conn:
+            event_cnt = conn.execute(
+                "SELECT COUNT(*) FROM policy_benchmark_report_events"
+            ).fetchone()[0]
+        assert event_cnt == 0
+
 
 
