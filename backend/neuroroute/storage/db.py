@@ -359,6 +359,29 @@ class RunStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS spend_scenario_reports (
+                    report_id TEXT PRIMARY KEY,
+                    source_evaluation_id TEXT NOT NULL,
+                    collection_id TEXT NOT NULL,
+                    record_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS spend_scenario_report_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    report_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
             conn.commit()
 
     def save_run(self, query: str, response: QueryResponse) -> None:
@@ -1137,6 +1160,68 @@ class RunStore:
 
     # ---- Sprint 4: Unified Atomic Rollout+Policy Transitions, Approvals, Jobs, Telemetry ----
 
+    def _verify_approval_binding_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        required_approval_id: str,
+        rollout: dict[str, Any],
+        expected_collection_hash: str | None = None,
+    ) -> tuple[str, str]:
+        """Verify active approval and full immutable evidence binding inside BEGIN IMMEDIATE.
+
+        Returns `(code, detail)` where `code` is one of:
+        `ok`, `missing_approval`, `revoked_approval`, `evidence_mismatch`.
+        """
+        if not required_approval_id:
+            return "missing_approval", "Operator approval_id is mandatory."
+        if rollout.get("approval_id") != required_approval_id:
+            return (
+                "evidence_mismatch",
+                f"Rollout approval_id '{rollout.get('approval_id')}' does not match "
+                f"required '{required_approval_id}'.",
+            )
+        appr_row = conn.execute(
+            "SELECT decision, record_json FROM policy_approvals WHERE approval_id = ?",
+            (required_approval_id,),
+        ).fetchone()
+        if appr_row is None:
+            return "missing_approval", f"Approval '{required_approval_id}' not found."
+        if appr_row["decision"] != "approved":
+            return (
+                "revoked_approval",
+                f"Approval '{required_approval_id}' is not active "
+                f"(decision='{appr_row['decision']}').",
+            )
+        appr = json.loads(appr_row["record_json"])
+        col_hash = expected_collection_hash
+        if col_hash is None:
+            col_row = conn.execute(
+                "SELECT content_sha256 FROM workload_collections WHERE collection_id = ?",
+                (rollout["collection_id"],),
+            ).fetchone()
+            if col_row is not None:
+                col_hash = col_row["content_sha256"]
+        if (
+            appr.get("source_evaluation_id") != rollout["source_evaluation_id"]
+            or appr.get("policy_id") != rollout["policy_id"]
+            or int(appr.get("policy_version", -1)) != int(rollout["policy_version"])
+            or appr.get("policy_hash") != rollout["policy_hash"]
+            or appr.get("baseline_policy_id") != rollout["fallback_policy_id"]
+            or int(appr.get("baseline_version", -1)) != int(rollout["fallback_policy_version"])
+            or appr.get("baseline_hash") != rollout["fallback_policy_hash"]
+            or appr.get("collection_id") != rollout["collection_id"]
+            or (col_hash is not None and appr.get("collection_hash") != col_hash)
+            or appr.get("routing_strategy") != rollout["routing_strategy"]
+            or appr.get("execution_kind") != "simulated_mock"
+            or appr.get("gate_status") != "PASS"
+        ):
+            return (
+                "evidence_mismatch",
+                "Approval evidence does not match persisted rollout parameters inside transaction.",
+            )
+        return "ok", ""
+
     def execute_rollout_transition_atomic(
         self,
         *,
@@ -1146,17 +1231,33 @@ class RunStore:
         policy_new_status: str | None = None,
         policy_audit_event: dict[str, Any] | None = None,
         required_approval_id: str | None = None,
+        conflict_out: dict[str, str] | None = None,
     ) -> bool:
-        """Compare-and-swap rollout state + optional active approval check + policy lifecycle."""
+        """Compare-and-swap rollout state + full approval/evidence check + policy lifecycle."""
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             if required_approval_id is not None:
-                appr_row = conn.execute(
-                    "SELECT decision FROM policy_approvals WHERE approval_id = ?",
-                    (required_approval_id,),
+                row = conn.execute(
+                    "SELECT record_json FROM rollouts WHERE rollout_id = ?",
+                    (updated_rollout["rollout_id"],),
                 ).fetchone()
-                if appr_row is None or appr_row["decision"] != "approved":
+                if row is None:
                     conn.rollback()
+                    if conflict_out is not None:
+                        conflict_out["code"] = "concurrent_state_change"
+                        conflict_out["detail"] = "Rollout not found."
+                    return False
+                persisted_rollout = json.loads(row["record_json"])
+                code, detail = self._verify_approval_binding_tx(
+                    conn,
+                    required_approval_id=required_approval_id,
+                    rollout=persisted_rollout,
+                )
+                if code != "ok":
+                    conn.rollback()
+                    if conflict_out is not None:
+                        conflict_out["code"] = code
+                        conflict_out["detail"] = detail
                     return False
             cur = conn.execute(
                 """
@@ -1923,41 +2024,16 @@ class RunStore:
         """Atomically verify active approval evidence, insert rollout, and update policy."""
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            approval_id = rollout.get("approval_id")
-            if not approval_id:
+            approval_id = rollout.get("approval_id") or ""
+            code, detail = self._verify_approval_binding_tx(
+                conn,
+                required_approval_id=approval_id,
+                rollout=rollout,
+                expected_collection_hash=expected_collection_hash,
+            )
+            if code != "ok":
                 conn.rollback()
-                raise ValueError("Operator approval_id is mandatory for rollout creation.")
-            appr_row = conn.execute(
-                "SELECT decision, record_json FROM policy_approvals WHERE approval_id = ?",
-                (approval_id,),
-            ).fetchone()
-            if appr_row is None:
-                conn.rollback()
-                raise ValueError(f"Approval '{approval_id}' not found.")
-            if appr_row["decision"] != "approved":
-                conn.rollback()
-                raise ValueError(
-                    f"Approval '{approval_id}' is not active (decision='{appr_row['decision']}')."
-                )
-            appr = json.loads(appr_row["record_json"])
-            if (
-                appr.get("source_evaluation_id") != rollout["source_evaluation_id"]
-                or appr.get("policy_id") != rollout["policy_id"]
-                or int(appr.get("policy_version", -1)) != int(rollout["policy_version"])
-                or appr.get("policy_hash") != rollout["policy_hash"]
-                or appr.get("baseline_policy_id") != rollout["fallback_policy_id"]
-                or int(appr.get("baseline_version", -1)) != int(rollout["fallback_policy_version"])
-                or appr.get("baseline_hash") != rollout["fallback_policy_hash"]
-                or appr.get("collection_id") != rollout["collection_id"]
-                or appr.get("collection_hash") != expected_collection_hash
-                or appr.get("routing_strategy") != rollout["routing_strategy"]
-                or appr.get("execution_kind") != "simulated_mock"
-                or appr.get("gate_status") != "PASS"
-            ):
-                conn.rollback()
-                raise ValueError(
-                    "Approval evidence does not match rollout parameters inside transaction."
-                )
+                raise ValueError(f"[{code}] {detail}")
 
             conn.execute(
                 """
@@ -2035,20 +2111,36 @@ class RunStore:
         telemetry_snapshot: dict[str, Any],
         policy_new_status: str | None = None,
         policy_audit_event: dict[str, Any] | None = None,
+        conflict_out: dict[str, str] | None = None,
     ) -> bool:
-        """Atomically verify active approval + CAS rollout update + simulation + telemetry.
+        """Atomically verify persisted rollout+approval evidence + CAS update + simulation.
 
-        Returns False if the approval is no longer active or if the rollout status/updated_at
-        changed concurrently (e.g. due to a rollback, pause, or approval revocation).
+        Returns False if the approval is missing/revoked/mismatched or if the rollout
+        status/updated_at changed concurrently.
         """
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            appr_row = conn.execute(
-                "SELECT decision FROM policy_approvals WHERE approval_id = ?",
-                (required_approval_id,),
+            row = conn.execute(
+                "SELECT record_json FROM rollouts WHERE rollout_id = ?",
+                (updated_rollout["rollout_id"],),
             ).fetchone()
-            if appr_row is None or appr_row["decision"] != "approved":
+            if row is None:
                 conn.rollback()
+                if conflict_out is not None:
+                    conflict_out["code"] = "concurrent_state_change"
+                    conflict_out["detail"] = "Rollout not found."
+                return False
+            persisted_rollout = json.loads(row["record_json"])
+            code, detail = self._verify_approval_binding_tx(
+                conn,
+                required_approval_id=required_approval_id,
+                rollout=persisted_rollout,
+            )
+            if code != "ok":
+                conn.rollback()
+                if conflict_out is not None:
+                    conflict_out["code"] = code
+                    conflict_out["detail"] = detail
                 return False
             cur = conn.execute(
                 """
@@ -2480,6 +2572,65 @@ class RunStore:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT record_json FROM spend_cap_plans ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [json.loads(r["record_json"]) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Sprint 7: Offline Spend Scenario Explorer Reports
+    # ------------------------------------------------------------------
+
+    def save_spend_scenario_report(
+        self,
+        report: dict[str, Any],
+        *,
+        actor: str = "operator",
+    ) -> None:
+        """Persist an immutable offline spend scenario comparison report + audit event."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                INSERT INTO spend_scenario_reports (
+                    report_id, source_evaluation_id, collection_id, record_json, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    report["report_id"],
+                    report["source_evaluation_id"],
+                    report["collection_id"],
+                    json.dumps(report),
+                    report["created_at"],
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO spend_scenario_report_events (
+                    report_id, event_type, actor, detail, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    report["report_id"],
+                    "spend_scenario_report_created",
+                    actor,
+                    f"cap={report['max_cost_cap_units']} RCU scenarios={len(report['scenarios'])}",
+                    report["created_at"],
+                ),
+            )
+            conn.commit()
+
+    def get_spend_scenario_report(self, report_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT record_json FROM spend_scenario_reports WHERE report_id = ?",
+                (report_id,),
+            ).fetchone()
+        return json.loads(row["record_json"]) if row is not None else None
+
+    def list_spend_scenario_reports(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT record_json FROM spend_scenario_reports ORDER BY created_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()
         return [json.loads(r["record_json"]) for r in rows]

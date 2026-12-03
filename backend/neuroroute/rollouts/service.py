@@ -631,6 +631,7 @@ class RolloutGovernanceService:
         # Re-verify approval is still active right before atomic CAS commit
         self._require_active_approval(rollout)
         snapshot = build_telemetry_snapshot(updated_rollout, sim_result)
+        conflict: dict[str, str] = {}
         committed = self.store.commit_rollout_simulation_atomic(
             expected_status=rollout.status,
             expected_updated_at=rollout.updated_at,
@@ -641,12 +642,16 @@ class RolloutGovernanceService:
             telemetry_snapshot=snapshot.model_dump(mode="json"),
             policy_new_status=pol_new_status,
             policy_audit_event=pol_audit,
+            conflict_out=conflict,
         )
         if not committed:
-            raise ValueError(
+            code = conflict.get("code", "concurrent_state_change")
+            detail = conflict.get(
+                "detail",
                 "Concurrent rollout state change detected during simulation; "
-                "simulation result discarded without overwriting newer state."
+                "simulation result discarded without overwriting newer state.",
             )
+            raise ValueError(f"[{code}] {detail}")
         evaluate_and_record_alerts(self.store, updated_rollout, sim_result)
         return sim_result
 
@@ -711,6 +716,7 @@ class RolloutGovernanceService:
                 created_at=now_iso,
             ).model_dump(mode="json")
 
+        conflict: dict[str, str] = {}
         ok = self.store.execute_rollout_transition_atomic(
             expected_rollout_status=rollout.status,
             updated_rollout=updated.model_dump(mode="json"),
@@ -718,11 +724,12 @@ class RolloutGovernanceService:
             policy_new_status=pol_new_status,
             policy_audit_event=pol_audit,
             required_approval_id=rollout.approval_id,
+            conflict_out=conflict,
         )
         if not ok:
-            raise ValueError(
-                "Concurrent rollout state or approval change detected; advance aborted."
-            )
+            code = conflict.get("code", "concurrent_state_change")
+            detail = conflict.get("detail", "Concurrent rollout state or approval change detected.")
+            raise ValueError(f"[{code}] {detail}")
         return updated
 
     def pause_rollout(self, rollout_id: str, req: RolloutPauseRequest) -> RolloutRecord:
@@ -823,6 +830,7 @@ class RolloutGovernanceService:
                 rollout_id=rollout_id,
                 created_at=now_iso,
             ).model_dump(mode="json")
+        conflict: dict[str, str] = {}
         ok = self.store.execute_rollout_transition_atomic(
             expected_rollout_status="paused",
             updated_rollout=updated.model_dump(mode="json"),
@@ -830,11 +838,12 @@ class RolloutGovernanceService:
             policy_new_status=pol_new_status,
             policy_audit_event=pol_audit,
             required_approval_id=rollout.approval_id,
+            conflict_out=conflict,
         )
         if not ok:
-            raise ValueError(
-                "Concurrent rollout state or approval revocation detected; resume aborted."
-            )
+            code = conflict.get("code", "concurrent_state_change")
+            detail = conflict.get("detail", "Concurrent rollout state or approval revocation.")
+            raise ValueError(f"[{code}] {detail}")
         return updated
 
     def rollback_rollout(self, rollout_id: str, req: RolloutRollbackRequest) -> RolloutRecord:

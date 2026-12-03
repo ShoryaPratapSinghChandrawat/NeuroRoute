@@ -26,6 +26,7 @@ import type {
   RouteMode,
   RunSummary,
   SpendCapPlanRecord,
+  SpendScenarioReportRecord,
   StreamEvent,
   TelemetrySnapshot,
   WorkloadCollectionDetail,
@@ -520,5 +521,28 @@ export async function listSpendCapPlans(
 ): Promise<{ plans: SpendCapPlanRecord[] }> {
   const res = await fetch(`/api/spend-cap-plans?limit=${limit}`);
   return parseJsonOrThrow<{ plans: SpendCapPlanRecord[] }>(res);
+}
+
+// ---- Sprint 7: Offline Spend Scenario Explorer ----
+
+export async function createSpendScenarioReport(payload: {
+  source_evaluation_id: string;
+  collection_id: string;
+  max_cost_cap_units: number;
+  actor?: string;
+}): Promise<SpendScenarioReportRecord> {
+  const res = await fetch("/api/spend-scenario-reports", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<SpendScenarioReportRecord>(res);
+}
+
+export async function listSpendScenarioReports(
+  limit = 50,
+): Promise<{ reports: SpendScenarioReportRecord[] }> {
+  const res = await fetch(`/api/spend-scenario-reports?limit=${limit}`);
+  return parseJsonOrThrow<{ reports: SpendScenarioReportRecord[] }>(res);
 }
 

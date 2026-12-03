@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Body, HTTPException
+from fastapi import APIRouter, Body, HTTPException, Query
 
 from neuroroute.api.routes_policies import _ensure_baseline_policy, _ensure_default_gate
 from neuroroute.components.retriever import HybridRetriever
@@ -40,6 +40,8 @@ from neuroroute.rollouts.spend_cap import (
     SpendCapPlanCreateRequest,
     SpendCapPlannerService,
     SpendCapPlanRecord,
+    SpendScenarioReportCreateRequest,
+    SpendScenarioReportRecord,
 )
 from neuroroute.rollouts.telemetry import AlertTransitionRequest, transition_alert_status
 from neuroroute.storage.db import RunStore
@@ -385,7 +387,7 @@ def build_rollouts_router(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @router.get("/api/spend-cap-plans")
-    async def list_spend_cap_plans(limit: int = 50) -> dict[str, Any]:
+    async def list_spend_cap_plans(limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
         return {"plans": store.list_spend_cap_plans(limit=limit)}
 
     @router.get("/api/spend-cap-plans/{plan_id}", response_model=SpendCapPlanRecord)
@@ -394,5 +396,38 @@ def build_rollouts_router(
         if raw is None:
             raise HTTPException(status_code=404, detail="Spend-cap plan not found.")
         return SpendCapPlanRecord.model_validate(raw)
+
+    # ---- Sprint 7: Offline Spend Scenario Explorer ----
+
+    @router.post(
+        "/api/spend-scenario-reports",
+        response_model=SpendScenarioReportRecord,
+        status_code=201,
+    )
+    async def create_spend_scenario_report(
+        req: SpendScenarioReportCreateRequest,
+    ) -> SpendScenarioReportRecord:
+        try:
+            return spend_cap_service.create_scenario_report(req)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.get("/api/spend-scenario-reports")
+    async def list_spend_scenario_reports(
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        return {"reports": store.list_spend_scenario_reports(limit=limit)}
+
+    @router.get(
+        "/api/spend-scenario-reports/{report_id}",
+        response_model=SpendScenarioReportRecord,
+    )
+    async def get_spend_scenario_report(report_id: str) -> SpendScenarioReportRecord:
+        raw = store.get_spend_scenario_report(report_id)
+        if raw is None:
+            raise HTTPException(status_code=404, detail="Spend scenario report not found.")
+        return SpendScenarioReportRecord.model_validate(raw)
 
     return router

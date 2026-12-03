@@ -4,6 +4,7 @@ import {
   cancelEvaluationJob,
   createApproval,
   createSpendCapPlan,
+  createSpendScenarioReport,
   fetchApprovals,
   fetchEvaluationJobs,
   fetchPolicies,
@@ -13,6 +14,7 @@ import {
   fetchRolloutTelemetry,
   fetchWorkloadCollections,
   listSpendCapPlans,
+  listSpendScenarioReports,
   resolveRegressionAlert,
   retryEvaluationJob,
   revokeApproval,
@@ -27,6 +29,7 @@ import type {
   RolloutRecord,
   RouteMode,
   SpendCapPlanRecord,
+  SpendScenarioReportRecord,
   TelemetrySnapshot,
   WorkloadCollectionSummary,
 } from "../types";
@@ -52,6 +55,8 @@ export function ReliabilityCenterPage() {
   const [collections, setCollections] = useState<WorkloadCollectionSummary[]>([]);
   const [policies, setPolicies] = useState<PolicySummary[]>([]);
   const [spendCapPlans, setSpendCapPlans] = useState<SpendCapPlanRecord[]>([]);
+  const [scenarioReports, setScenarioReports] = useState<SpendScenarioReportRecord[]>([]);
+  const [selectedScenarioReportId, setSelectedScenarioReportId] = useState<string>("");
   const [scapMode, setScapMode] = useState<"shadow" | "canary">("shadow");
   const [scapPct, setScapPct] = useState<5 | 25 | 50 | 100>(5);
   const [scapMaxUnits, setScapMaxUnits] = useState<string>("25.0");
@@ -80,7 +85,7 @@ export function ReliabilityCenterPage() {
   const loadAll = useCallback(async () => {
     try {
       setError(null);
-      const [apprRes, evalRes, jobRes, rollRes, alertRes, colRes, polRes, scapRes] =
+      const [apprRes, evalRes, jobRes, rollRes, alertRes, colRes, polRes, scapRes, scenRes] =
         await Promise.all([
           fetchApprovals(),
           fetchPolicyEvaluations(),
@@ -90,6 +95,7 @@ export function ReliabilityCenterPage() {
           fetchWorkloadCollections(),
           fetchPolicies(),
           listSpendCapPlans(),
+          listSpendScenarioReports(),
         ]);
       setApprovals(apprRes.approvals);
       setEvaluations(evalRes.evaluations);
@@ -99,6 +105,10 @@ export function ReliabilityCenterPage() {
       setCollections(colRes.collections);
       setPolicies(polRes.policies);
       setSpendCapPlans(scapRes.plans);
+      setScenarioReports(scenRes.reports);
+      if (!selectedScenarioReportId && scenRes.reports.length > 0) {
+        setSelectedScenarioReportId(scenRes.reports[0].report_id);
+      }
 
       if (!sourceEvalId && evalRes.evaluations.length > 0) {
         const passEval = evalRes.evaluations.find((e) => e.overall_gate_status === "PASS");
@@ -262,6 +272,35 @@ export function ReliabilityCenterPage() {
       setBusy(false);
     }
   }
+
+  async function handleCreateScenarioReport() {
+    const selectedEval = evaluations.find((e) => e.evaluation_id === sourceEvalId);
+    const maxCap = Number(scapMaxUnits);
+    if (!selectedEval || !Number.isFinite(maxCap) || maxCap <= 0) {
+      setError("Select a source evaluation and enter a positive simulated cost-unit cap.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const created = await createSpendScenarioReport({
+        source_evaluation_id: selectedEval.evaluation_id,
+        collection_id: selectedEval.collection_id,
+        max_cost_cap_units: maxCap,
+      });
+      setSelectedScenarioReportId(created.report_id);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create spend scenario report.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const activeScenarioReport =
+    scenarioReports.find((r) => r.report_id === selectedScenarioReportId) ??
+    scenarioReports[0] ??
+    null;
 
   return (
     <div className="space-y-6">
@@ -777,6 +816,159 @@ export function ReliabilityCenterPage() {
             </p>
           )}
         </div>
+      </section>
+
+      {/* Sprint 7: Offline Spend Scenario Explorer */}
+      <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-100">
+              Spend Scenario Explorer (Shadow + All Canary Stages)
+            </h3>
+            <p className="text-xs text-slate-400">
+              Offline expected exposure projections in simulated relative cost units (RCU) from
+              pinned mock evidence. A scenario PASS does not authorize rollout creation; operator
+              approval remains mandatory and live/paid provider dispatch remains blocked.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            {scenarioReports.length > 0 && (
+              <select
+                aria-label="Saved spend scenario reports"
+                value={activeScenarioReport?.report_id ?? ""}
+                onChange={(e) => setSelectedScenarioReportId(e.target.value)}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
+              >
+                {scenarioReports.map((r) => (
+                  <option key={r.report_id} value={r.report_id}>
+                    {r.report_id} · cap {r.max_cost_cap_units} RCU
+                  </option>
+                ))}
+              </select>
+            )}
+            <button
+              type="button"
+              disabled={busy || !sourceEvalId}
+              onClick={() => void handleCreateScenarioReport()}
+              className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+            >
+              Compare All Stages
+            </button>
+          </div>
+        </div>
+
+        {activeScenarioReport ? (
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-3 text-xs text-slate-300">
+              <span>
+                Source Evaluation Gate:{" "}
+                <strong className="font-mono text-amber-300">
+                  {activeScenarioReport.source_gate_status}
+                </strong>
+              </span>
+              <span>
+                Cap:{" "}
+                <strong className="font-mono">
+                  {activeScenarioReport.max_cost_cap_units.toFixed(4)} RCU
+                </strong>
+              </span>
+              <span>
+                Workloads: <strong className="font-mono">{activeScenarioReport.workload_count}</strong>
+              </span>
+              {activeScenarioReport.highest_cost_scenario && (
+                <span>
+                  Highest-cost scenario:{" "}
+                  <strong className="font-mono text-rose-300">
+                    {activeScenarioReport.highest_cost_scenario}
+                  </strong>
+                </span>
+              )}
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-800 text-slate-400">
+                  <tr>
+                    <th className="py-1.5 pr-3">Scenario</th>
+                    <th className="py-1.5 pr-3 text-right">Candidate %</th>
+                    <th className="py-1.5 pr-3 text-right">Projected baseline RCU</th>
+                    <th className="py-1.5 pr-3 text-right">Projected candidate RCU</th>
+                    <th className="py-1.5 pr-3 text-right">Combined RCU</th>
+                    <th className="py-1.5 pr-3 text-right">Headroom</th>
+                    <th className="py-1.5">Cap result</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {activeScenarioReport.scenarios.map((row) => {
+                    const isHighest =
+                      row.scenario_name === activeScenarioReport.highest_cost_scenario;
+                    return (
+                      <tr
+                        key={row.scenario_name}
+                        className={
+                          row.status === "BLOCKED"
+                            ? "bg-rose-950/25"
+                            : isHighest
+                              ? "bg-amber-950/20"
+                              : ""
+                        }
+                      >
+                        <td className="py-1.5 pr-3 font-mono text-slate-200">
+                          {row.scenario_name}
+                          {isHighest && (
+                            <span className="ml-1.5 rounded bg-amber-900/60 px-1 py-0.5 text-[10px] text-amber-200">
+                              MAX
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-1.5 pr-3 text-right font-mono text-slate-300">
+                          {row.rollout_mode === "shadow" ? "100% (dual)" : `${row.candidate_pct}%`}
+                        </td>
+                        <td className="py-1.5 pr-3 text-right font-mono text-slate-300">
+                          {row.projected_baseline_cost_units !== null
+                            ? row.projected_baseline_cost_units.toFixed(4)
+                            : "—"}
+                        </td>
+                        <td className="py-1.5 pr-3 text-right font-mono text-slate-300">
+                          {row.projected_candidate_cost_units !== null
+                            ? row.projected_candidate_cost_units.toFixed(4)
+                            : "—"}
+                        </td>
+                        <td className="py-1.5 pr-3 text-right font-mono font-semibold text-slate-100">
+                          {row.projected_combined_cost_units !== null
+                            ? row.projected_combined_cost_units.toFixed(4)
+                            : "—"}
+                        </td>
+                        <td className="py-1.5 pr-3 text-right font-mono text-slate-300">
+                          {row.headroom_cost_units !== null
+                            ? row.headroom_cost_units.toFixed(4)
+                            : "—"}
+                        </td>
+                        <td className="py-1.5">
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                              row.status === "PASS"
+                                ? "border-emerald-700 bg-emerald-950/50 text-emerald-300"
+                                : row.status === "BLOCKED"
+                                  ? "border-rose-700 bg-rose-950/50 text-rose-300"
+                                  : "border-amber-700 bg-amber-950/50 text-amber-300"
+                            }`}
+                          >
+                            {row.status}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ) : (
+          <p className="text-xs text-slate-500">
+            Click &ldquo;Compare All Stages&rdquo; to generate an immutable shadow + 6-stage canary
+            cost projection report.
+          </p>
+        )}
       </section>
     </div>
   );

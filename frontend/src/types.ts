@@ -723,3 +723,40 @@ export interface SpendCapPlanRecord {
   created_at: string;
 }
 
+export interface SpendScenarioRow {
+  scenario_name: string;
+  rollout_mode: "shadow" | "canary";
+  candidate_pct: number;
+  projected_baseline_cost_units: number | null;
+  projected_candidate_cost_units: number | null;
+  projected_combined_cost_units: number | null;
+  headroom_cost_units: number | null;
+  status: SpendCapPlanStatus;
+  reason: string;
+}
+
+export interface SpendScenarioReportRecord {
+  report_id: string;
+  source_evaluation_id: string;
+  source_gate_status: string;
+  collection_id: string;
+  collection_hash: string;
+  workload_count: number;
+  baseline_policy_id: string;
+  baseline_version: number;
+  baseline_hash: string;
+  candidate_policy_id: string;
+  candidate_version: number;
+  candidate_hash: string;
+  calculation_version: string;
+  cost_unit_label: string;
+  baseline_unit_cost: number | null;
+  candidate_unit_cost: number | null;
+  max_cost_cap_units: number;
+  scenarios: SpendScenarioRow[];
+  highest_cost_scenario: string | null;
+  any_scenario_blocked: boolean;
+  execution_kind: "simulated_mock";
+  created_at: string;
+}
+
