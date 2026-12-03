@@ -28,6 +28,36 @@ Both cover what NeuroRoute is, every current website feature (Playground, Router
 
 ---
 
+## Website Screenshots, Benchmarks & Verified Test Results
+
+### Verified Test Suite, CI & Benchmark Summary (100% Pass Rate)
+
+![Verified Test Suite, CI & Benchmark Summary](deliverables/screenshots/07_verified_tests_and_benchmarks.png)
+
+| Check | Command | Result | Status |
+|---|---|---|---|
+| **Backend Test Suite** | `pytest -q` | **250 / 250 passed** | PASS |
+| **Backend Linter** | `ruff check backend/app backend/tests` | **0 warnings, 0 errors** | PASS |
+| **Frontend Test Suite** | `npx vitest run` | **28 / 28 passed** (5 test files) | PASS |
+| **Frontend Typecheck & Build** | `tsc --noEmit && npm run build` | **Clean production bundle** | PASS |
+| **GitHub Actions CI** | Full CI workflow on `main` | **All jobs green** | PASS |
+
+### NeuroRoute Web Console Gallery
+
+| Playground (Live Routing & DAG Trace) | Compare (Side-by-Side Strategies) |
+|---|---|
+| ![Playground](deliverables/screenshots/01_playground.png) | ![Compare](deliverables/screenshots/02_compare.png) |
+
+| Workload Lab (SHA-256 Pinned Replays) | Policy Intelligence (Promotion Gates) |
+|---|---|
+| ![Workload Lab](deliverables/screenshots/03_workload_lab.png) | ![Policy Intelligence](deliverables/screenshots/04_policy_intelligence.png) |
+
+| Reliability Center (5-Metric Pareto Frontier & Category Intelligence) | Rollout Control Center (Canary, Telemetry & Safe Rollback) |
+|---|---|
+| ![Reliability Center Benchmarks](deliverables/screenshots/05_reliability_benchmarks.png) | ![Rollout Control Center](deliverables/screenshots/06_rollout_control.png) |
+
+---
+
 ## Architecture Overview
 
 NeuroRoute routes each incoming query through an adaptive DAG:
