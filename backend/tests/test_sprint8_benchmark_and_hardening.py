@@ -239,7 +239,7 @@ def test_benchmark_compatibility_and_validation_rules(tmp_path: Path) -> None:
         assert r_ok.status_code == 201, r_ok.text
         rep = r_ok.json()
         assert rep["execution_kind"] == "simulated_mock"
-        assert rep["calculation_version"] == "sprint8_6_benchmark_v7"
+        assert rep["calculation_version"] == "sprint8_7_benchmark_v8"
 
         for bad_id in [
             "ev_bad_col",
@@ -949,7 +949,7 @@ def test_sprint8_3_partial_observations_with_failed_workloads_and_observation_co
         )
         assert r.status_code == 201, r.text
         rep = r.json()
-        assert rep["calculation_version"] == "sprint8_6_benchmark_v7"
+        assert rep["calculation_version"] == "sprint8_7_benchmark_v8"
         by_id = {c["evaluation_id"]: c for c in rep["candidates"]}
 
         cp = by_id["ev_s83_partial"]
@@ -1557,13 +1557,130 @@ def test_sprint8_6_valid_summary_only_with_optional_fields_omitted(tmp_path: Pat
         )
         assert r.status_code == 201, r.text
         rep = r.json()
-        assert rep["calculation_version"] == "sprint8_6_benchmark_v7"
+        assert rep["calculation_version"] == "sprint8_7_benchmark_v8"
         for cand in rep["candidates"]:
             assert cand["sample_count"] == 3
             assert cand["mean_latency_ms"] is None
             assert cand["mean_relative_cost_units"] is None
             assert cand["pareto_status"] == "non_comparable"
             assert "missing_mean_latency_ms" in cand["missing_evidence_reasons"]
+
+
+# ---------------------------------------------------------------------------
+# 10. Sprint 8.7: Optional Count Null Rejection & Numeric Overflow Safety
+# ---------------------------------------------------------------------------
+
+
+def test_sprint8_7_optional_count_null_rejection_and_numeric_overflow_safety(
+    tmp_path: Path,
+) -> None:
+    """Reject explicit None on optional integer counts and huge-int float overflows with 409."""
+    app, store, db_path = _make_app(tmp_path)
+
+    def _sum_eval(ev_id: str, cand_sum: dict, base_sum: dict) -> dict:
+        ev = _make_real_shaped_eval(
+            eval_id=ev_id,
+            candidate_id=f"cand_{ev_id}",
+            baseline_outcomes=[],
+            candidate_outcomes=[],
+        )
+        ev["workload_count"] = 4
+        ev["candidate_summary"] = cand_sum
+        ev["baseline_summary"] = base_sum
+        return ev
+
+    store.save_policy_evaluation(
+        _sum_eval("ev_s87_anchor", {"total_workloads": 4}, {"total_workloads": 4})
+    )
+
+    huge_int = 10**400
+    bad_cases = [
+        # Candidate optional integer fields explicitly set to None (must be 409, never 500)
+        (
+            "ev_s87_cand_succ_none",
+            {"total_workloads": 4, "succeeded": None},
+            {"total_workloads": 4},
+            "candidate_succeeded",
+        ),
+        (
+            "ev_s87_cand_graded_none",
+            {"total_workloads": 4, "graded_count": None},
+            {"total_workloads": 4},
+            "candidate_graded_count",
+        ),
+        (
+            "ev_s87_cand_passed_none",
+            {"total_workloads": 4, "passed_count": None},
+            {"total_workloads": 4},
+            "candidate_passed_count",
+        ),
+        (
+            "ev_s87_cand_abst_none",
+            {"total_workloads": 4, "abstention_count": None},
+            {"total_workloads": 4},
+            "candidate_abstention_count",
+        ),
+        (
+            "ev_s87_cand_esc_none",
+            {"total_workloads": 4, "escalation_count": None},
+            {"total_workloads": 4},
+            "candidate_escalation_count",
+        ),
+        (
+            "ev_s87_cand_fb_none",
+            {"total_workloads": 4, "fallback_count": None},
+            {"total_workloads": 4},
+            "candidate_fallback_count",
+        ),
+        # Baseline optional integer field explicitly set to None
+        (
+            "ev_s87_base_graded_none",
+            {"total_workloads": 4},
+            {"total_workloads": 4, "graded_count": None},
+            "baseline_graded_count",
+        ),
+        # Huge integers causing OverflowError on float() -> must return 409, never 500
+        (
+            "ev_s87_huge_lat",
+            {"total_workloads": 4, "mean_latency_ms": huge_int},
+            {"total_workloads": 4},
+            "candidate_mean_latency_ms",
+        ),
+        (
+            "ev_s87_huge_cost",
+            {"total_workloads": 4, "mean_relative_cost_units": huge_int},
+            {"total_workloads": 4},
+            "candidate_mean_relative_cost_units",
+        ),
+        (
+            "ev_s87_huge_pass_rate",
+            {"total_workloads": 4, "pass_rate": huge_int},
+            {"total_workloads": 4},
+            "candidate_pass_rate",
+        ),
+    ]
+
+    for ev_id, c_sum, b_sum, _ in bad_cases:
+        store.save_policy_evaluation(_sum_eval(ev_id, c_sum, b_sum))
+
+    with TestClient(app) as client:
+        for bad_id, _, _, expected_dim in bad_cases:
+            r = client.post(
+                "/api/policy-benchmarks",
+                json={"evaluation_ids": ["ev_s87_anchor", bad_id]},
+            )
+            assert r.status_code == 409, f"{bad_id}: expected 409, got {r.status_code}: {r.text}"
+            detail = r.json()["detail"]
+            assert bad_id in detail
+            assert expected_dim in detail
+
+        assert store.list_policy_benchmark_reports() == []
+        with sqlite3.connect(db_path) as conn:
+            event_cnt = conn.execute(
+                "SELECT COUNT(*) FROM policy_benchmark_report_events"
+            ).fetchone()[0]
+        assert event_cnt == 0
+
 
 
 

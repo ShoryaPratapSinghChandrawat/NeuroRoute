@@ -157,7 +157,7 @@ class PolicyBenchmarkReportRecord(BaseModel):
     baseline_hash: str
     routing_strategy: str
     min_category_samples: int
-    calculation_version: str = "sprint8_6_benchmark_v7"
+    calculation_version: str = "sprint8_7_benchmark_v8"
     candidates: list[CandidateBenchmarkMetrics]
     categories: list[CategoryBenchmarkSummary]
     pareto: ParetoAnalysisSummary
@@ -264,7 +264,13 @@ def _parse_strict_float(val: Any, *, ev_id: str, dim: str, label: str) -> float:
             f"Evidence integrity error (evaluation '{ev_id}', dimension '{dim}'): "
             f"{label} must be numeric, got {type(val).__name__} ({val!r})."
         )
-    fval = float(val)
+    try:
+        fval = float(val)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Evidence integrity error (evaluation '{ev_id}', dimension '{dim}'): "
+            f"{label} cannot be converted to a finite float ({exc})."
+        ) from exc
     if not math.isfinite(fval):
         raise ValueError(
             f"Evidence integrity error (evaluation '{ev_id}', dimension '{dim}'): "
@@ -329,7 +335,7 @@ def _validate_single_summary(
         "escalation_count",
         "fallback_count",
     ):
-        if int_field in summary and summary[int_field] is not None:
+        if int_field in summary:
             parsed = _parse_strict_int(
                 summary[int_field],
                 ev_id=ev_id,
