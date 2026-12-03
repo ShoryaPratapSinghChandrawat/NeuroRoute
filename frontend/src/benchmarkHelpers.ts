@@ -21,11 +21,21 @@ export function checkEvaluationCompatibility(
   }
   const anchor = selected[0];
   const reasons: string[] = [];
+  for (const ev of selected) {
+    if (ev.execution_kind !== "simulated_mock" || ev.provider_mode !== "mock") {
+      reasons.push(
+        `Non-mock evidence: ${ev.evaluation_id} (${ev.execution_kind}/${ev.provider_mode}) is not simulated_mock/mock.`,
+      );
+    }
+  }
   for (const ev of selected.slice(1)) {
     if (ev.collection_id !== anchor.collection_id) {
       reasons.push(
         `Collection mismatch: ${ev.evaluation_id} uses ${ev.collection_id} != ${anchor.collection_id}.`,
       );
+    }
+    if (ev.collection_hash !== anchor.collection_hash) {
+      reasons.push(`Collection hash mismatch on ${ev.evaluation_id}.`);
     }
     if (
       ev.baseline_policy_id !== anchor.baseline_policy_id ||
@@ -34,6 +44,9 @@ export function checkEvaluationCompatibility(
       reasons.push(
         `Baseline mismatch: ${ev.evaluation_id} uses ${ev.baseline_policy_id}@v${ev.baseline_version}.`,
       );
+    }
+    if (ev.baseline_hash !== anchor.baseline_hash) {
+      reasons.push(`Baseline hash mismatch on ${ev.evaluation_id}.`);
     }
     if (ev.routing_strategy !== anchor.routing_strategy) {
       reasons.push(

@@ -764,6 +764,7 @@ export type ParetoStatus = "pareto_frontier" | "dominated" | "non_comparable";
 export type CategoryBenchmarkStatus =
   | "improved"
   | "regressed"
+  | "mixed"
   | "neutral"
   | "insufficient_evidence"
   | "absent_on_one_side";
@@ -801,7 +802,9 @@ export interface CategoryCandidateComparison {
   baseline_failure_rate: number | null;
   candidate_success_rate: number | null;
   candidate_failure_rate: number | null;
+  baseline_mean_cost_units: number | null;
   candidate_mean_cost_units: number | null;
+  baseline_grader_pass_rate: number | null;
   candidate_grader_pass_rate: number | null;
   status: CategoryBenchmarkStatus;
   reason: string;

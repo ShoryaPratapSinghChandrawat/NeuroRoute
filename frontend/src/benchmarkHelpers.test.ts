@@ -48,11 +48,14 @@ describe("benchmarkHelpers", () => {
       baseEval({
         evaluation_id: "ev_2",
         collection_id: "col_other",
+        collection_hash: "9".repeat(64),
+        baseline_hash: "8".repeat(64),
         routing_strategy: "adaptive",
+        provider_mode: "live",
       }),
     ]);
     expect(bad.compatible).toBe(false);
-    expect(bad.reasons.length).toBeGreaterThanOrEqual(2);
+    expect(bad.reasons.length).toBeGreaterThanOrEqual(5);
   });
 
   it("formats metrics and preserves INSUFFICIENT_EVIDENCE for missing values", () => {

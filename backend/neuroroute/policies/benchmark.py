@@ -1,8 +1,9 @@
-"""Cross-Evaluation Policy Benchmark & Evidence Explorer (Sprint 8).
+"""Cross-Evaluation Policy Benchmark & Evidence Explorer (Sprint 8 / 8.1).
 
 Compares multiple evaluated policy candidates pinned to the exact same workload
-collection, baseline policy version/hash, and routing strategy using stored
-offline mock evaluation evidence.
+collection, baseline policy version/hash, and routing strategy using NeuroRoute's
+actual persisted `PolicyEvaluationDetail`, `ReplayCandidateSummary`,
+`ReplayItemOutcome`, and `CategoryComparison` records.
 
 IMPORTANT:
 - Strictly offline (`execution_kind == "simulated_mock"`, `provider_mode == "mock"`).
@@ -25,7 +26,12 @@ from neuroroute.storage.db import RunStore
 
 ParetoStatus = Literal["pareto_frontier", "dominated", "non_comparable"]
 CategoryStatus = Literal[
-    "improved", "regressed", "neutral", "insufficient_evidence", "absent_on_one_side"
+    "improved",
+    "regressed",
+    "mixed",
+    "neutral",
+    "insufficient_evidence",
+    "absent_on_one_side",
 ]
 
 PARETO_METRIC_DIRECTIONS: dict[str, Literal["maximize", "minimize"]] = {
@@ -90,7 +96,9 @@ class CategoryCandidateComparison(BaseModel):
     baseline_failure_rate: float | None = None
     candidate_success_rate: float | None = None
     candidate_failure_rate: float | None = None
+    baseline_mean_cost_units: float | None = None
     candidate_mean_cost_units: float | None = None
+    baseline_grader_pass_rate: float | None = None
     candidate_grader_pass_rate: float | None = None
     status: CategoryStatus
     reason: str
@@ -133,7 +141,7 @@ class PolicyBenchmarkReportRecord(BaseModel):
     baseline_hash: str
     routing_strategy: str
     min_category_samples: int
-    calculation_version: str = "sprint8_benchmark_v1"
+    calculation_version: str = "sprint8_1_benchmark_v2"
     candidates: list[CandidateBenchmarkMetrics]
     categories: list[CategoryBenchmarkSummary]
     pareto: ParetoAnalysisSummary
@@ -142,11 +150,16 @@ class PolicyBenchmarkReportRecord(BaseModel):
 
 
 def _extract_candidate_metrics(ev: dict[str, Any]) -> CandidateBenchmarkMetrics:
-    """Extract sample-count-aware candidate metrics without inventing zeros."""
+    """Extract sample-count-aware candidate metrics from real PolicyEvaluationDetail.
+
+    Uses `candidate_outcomes` (`ReplayItemOutcome[]`) when present, and real
+    `candidate_summary` (`ReplayCandidateSummary`) fields otherwise. Never coerces
+    missing measurements to zero.
+    """
     cand_summary = ev.get("candidate_summary") or {}
-    outcomes = ev.get("workload_outcomes") or []
+    outcomes = ev.get("candidate_outcomes") or []
     sample_count = int(cand_summary.get("total_workloads", len(outcomes)))
-    graded_count = int(cand_summary.get("graded_workloads", 0))
+    graded_count = int(cand_summary.get("graded_count", 0))
     missing: list[str] = []
 
     if sample_count <= 0:
@@ -163,59 +176,53 @@ def _extract_candidate_metrics(ev: dict[str, Any]) -> CandidateBenchmarkMetrics:
             missing_evidence_reasons=missing,
         )
 
-    # Prefer per-workload outcomes when present for sample-count-aware aggregation
     if outcomes:
         n = len(outcomes)
         sample_count = n
-        succ = sum(1 for o in outcomes if o.get("candidate_status") == "ok")
-        fail = sum(1 for o in outcomes if o.get("candidate_status") != "ok")
+        succ = sum(1 for o in outcomes if o.get("status") == "completed")
+        fail = sum(1 for o in outcomes if o.get("status") == "failed")
         success_rate: float | None = round(succ / n, 6)
         failure_rate: float | None = round(fail / n, 6)
 
-        lats = [
-            float(o["candidate_latency_ms"])
-            for o in outcomes
-            if o.get("candidate_latency_ms") is not None
-        ]
+        lats = [float(o["latency_ms"]) for o in outcomes if o.get("latency_ms") is not None]
         mean_lat = round(sum(lats) / len(lats), 6) if len(lats) == n else None
         med_lat = round(statistics.median(lats), 6) if len(lats) == n else None
 
         costs = [
-            float(o["candidate_relative_cost_units"])
+            float(o["relative_cost_units"])
             for o in outcomes
-            if o.get("candidate_relative_cost_units") is not None
+            if o.get("relative_cost_units") is not None
         ]
         mean_cost = round(sum(costs) / len(costs), 6) if len(costs) == n else None
         total_cost = round(sum(costs), 6) if len(costs) == n else None
 
-        abst = sum(1 for o in outcomes if o.get("candidate_abstained") is True)
-        esc = sum(1 for o in outcomes if o.get("candidate_escalated") is True)
-        fb = sum(1 for o in outcomes if o.get("candidate_fallback_used") is True)
+        # Denominator for abstention, escalation, and fallback rates is total_workloads (n)
+        abst = sum(1 for o in outcomes if o.get("abstained") is True)
+        esc = sum(1 for o in outcomes if int(o.get("escalation_count") or 0) > 0)
+        fb = sum(1 for o in outcomes if o.get("fallback_occurred") is True)
         abst_rate: float | None = round(abst / n, 6)
         esc_rate: float | None = round(esc / n, 6)
         fb_rate: float | None = round(fb / n, 6)
 
-        graded = [o for o in outcomes if o.get("candidate_grader_passed") is not None]
+        graded = [
+            o["grade"]["passed"]
+            for o in outcomes
+            if isinstance(o.get("grade"), dict) and o["grade"].get("passed") is not None
+        ]
         graded_count = len(graded)
         grader_rate = (
-            round(sum(1 for o in graded if o["candidate_grader_passed"]) / graded_count, 6)
+            round(sum(1 for p in graded if p is True) / graded_count, 6)
             if graded_count > 0
             else None
         )
     else:
+        succeeded = cand_summary.get("succeeded")
+        failed = cand_summary.get("failed")
         success_rate = (
-            float(cand_summary["success_rate"])
-            if cand_summary.get("success_rate") is not None
-            else None
+            round(int(succeeded) / sample_count, 6) if succeeded is not None else None
         )
         failure_rate = (
-            round(1.0 - success_rate, 6)
-            if success_rate is not None
-            else (
-                float(cand_summary["failure_rate"])
-                if cand_summary.get("failure_rate") is not None
-                else None
-            )
+            round(int(failed) / sample_count, 6) if failed is not None else None
         )
         mean_lat = (
             float(cand_summary["mean_latency_ms"])
@@ -233,32 +240,19 @@ def _extract_candidate_metrics(ev: dict[str, Any]) -> CandidateBenchmarkMetrics:
             else None
         )
         total_cost = (
-            round(mean_cost * sample_count, 6)
-            if mean_cost is not None
-            else (
-                float(cand_summary["total_relative_cost_units"])
-                if cand_summary.get("total_relative_cost_units") is not None
-                else None
-            )
-        )
-        abst_rate = (
-            float(cand_summary["abstention_rate"])
-            if cand_summary.get("abstention_rate") is not None
+            float(cand_summary["total_relative_cost_units"])
+            if cand_summary.get("total_relative_cost_units") is not None
             else None
         )
-        esc_rate = (
-            float(cand_summary["escalation_rate"])
-            if cand_summary.get("escalation_rate") is not None
-            else None
-        )
-        fb_rate = (
-            float(cand_summary["fallback_rate"])
-            if cand_summary.get("fallback_rate") is not None
-            else None
-        )
+        abst_cnt = cand_summary.get("abstention_count")
+        esc_cnt = cand_summary.get("escalation_count")
+        fb_cnt = cand_summary.get("fallback_count")
+        abst_rate = round(int(abst_cnt) / sample_count, 6) if abst_cnt is not None else None
+        esc_rate = round(int(esc_cnt) / sample_count, 6) if esc_cnt is not None else None
+        fb_rate = round(int(fb_cnt) / sample_count, 6) if fb_cnt is not None else None
         grader_rate = (
-            float(cand_summary["grader_pass_rate"])
-            if cand_summary.get("grader_pass_rate") is not None and graded_count > 0
+            float(cand_summary["pass_rate"])
+            if cand_summary.get("pass_rate") is not None and graded_count > 0
             else None
         )
 
@@ -353,77 +347,174 @@ def _compute_pareto(candidates: list[CandidateBenchmarkMetrics]) -> ParetoAnalys
     )
 
 
+def _classify_category_signals(
+    *,
+    b_sr: float | None,
+    c_sr: float | None,
+    b_fr: float | None,
+    c_fr: float | None,
+    b_cost: float | None,
+    c_cost: float | None,
+    b_pass: float | None,
+    c_pass: float | None,
+) -> tuple[CategoryStatus, str]:
+    """Classify category status across reliability, quality, and cost without hiding regressions."""
+    eps = 1e-9
+    improvements: list[str] = []
+    regressions: list[str] = []
+
+    if b_sr is not None and c_sr is not None:
+        if c_sr < b_sr - eps:
+            regressions.append(f"success_rate {b_sr:.3f}->{c_sr:.3f}")
+        elif c_sr > b_sr + eps:
+            improvements.append(f"success_rate {b_sr:.3f}->{c_sr:.3f}")
+
+    if b_fr is not None and c_fr is not None:
+        if c_fr > b_fr + eps:
+            regressions.append(f"failure_rate {b_fr:.3f}->{c_fr:.3f}")
+        elif c_fr < b_fr - eps:
+            improvements.append(f"failure_rate {b_fr:.3f}->{c_fr:.3f}")
+
+    if b_pass is not None and c_pass is not None:
+        if c_pass < b_pass - eps:
+            regressions.append(f"grader_pass_rate {b_pass:.3f}->{c_pass:.3f}")
+        elif c_pass > b_pass + eps:
+            improvements.append(f"grader_pass_rate {b_pass:.3f}->{c_pass:.3f}")
+
+    if b_cost is not None and c_cost is not None:
+        if c_cost > b_cost + eps:
+            regressions.append(f"mean_cost {b_cost:.4f}->{c_cost:.4f} RCU")
+        elif c_cost < b_cost - eps:
+            improvements.append(f"mean_cost {b_cost:.4f}->{c_cost:.4f} RCU")
+
+    if regressions and improvements:
+        return (
+            "mixed",
+            f"Mixed signals — regressions ({', '.join(regressions)}) alongside "
+            f"improvements ({', '.join(improvements)}).",
+        )
+    if regressions:
+        return "regressed", f"Regressed on: {', '.join(regressions)}."
+    if improvements:
+        return "improved", f"Improved on: {', '.join(improvements)}."
+    return "neutral", "No material change vs baseline across measured metrics."
+
+
 def _build_category_matrix(
     evaluations: list[dict[str, Any]],
     *,
     min_category_samples: int,
 ) -> list[CategoryBenchmarkSummary]:
-    """Build category-level comparison matrix from persisted category breakdowns/outcomes."""
+    """Build category-level comparison matrix from real CategoryComparison or outcomes."""
     all_categories: set[str] = set()
     eval_cat_maps: dict[str, dict[str, dict[str, Any]]] = {}
 
     for ev in evaluations:
         ev_id = ev["evaluation_id"]
         cat_map: dict[str, dict[str, Any]] = {}
-        outcomes = ev.get("workload_outcomes") or []
-        if outcomes:
-            grouped: dict[str, list[dict[str, Any]]] = {}
-            for o in outcomes:
-                cat = str(o.get("category") or "uncategorized")
-                grouped.setdefault(cat, []).append(o)
-            for cat, rows in grouped.items():
-                n = len(rows)
-                b_succ = sum(1 for r in rows if r.get("baseline_status") == "ok") / n
-                c_succ = sum(1 for r in rows if r.get("candidate_status") == "ok") / n
-                costs = [
-                    float(r["candidate_relative_cost_units"])
-                    for r in rows
-                    if r.get("candidate_relative_cost_units") is not None
-                ]
-                graded = [r for r in rows if r.get("candidate_grader_passed") is not None]
-                cat_map[cat] = {
-                    "workload_count": n,
-                    "baseline_success_rate": round(b_succ, 6),
-                    "baseline_failure_rate": round(1.0 - b_succ, 6),
-                    "candidate_success_rate": round(c_succ, 6),
-                    "candidate_failure_rate": round(1.0 - c_succ, 6),
-                    "candidate_mean_cost_units": (
-                        round(sum(costs) / len(costs), 6) if len(costs) == n else None
-                    ),
-                    "candidate_grader_pass_rate": (
-                        round(
-                            sum(1 for r in graded if r["candidate_grader_passed"]) / len(graded),
-                            6,
-                        )
-                        if graded
-                        else None
-                    ),
-                }
-                all_categories.add(cat)
-        else:
-            for item in ev.get("category_comparisons") or []:
+        cat_comps = ev.get("category_comparisons") or []
+
+        if cat_comps:
+            for item in cat_comps:
                 cat = str(item.get("category") or "uncategorized")
                 n = int(item.get("workload_count", 0))
                 b_sr = item.get("baseline_success_rate")
                 c_sr = item.get("candidate_success_rate")
+                b_fr = item.get("baseline_failure_rate")
+                c_fr = item.get("candidate_failure_rate")
+                b_cost = item.get("baseline_mean_cost")
+                c_cost = item.get("candidate_mean_cost")
+                b_pass = item.get("baseline_pass_rate")
+                c_pass = item.get("candidate_pass_rate")
                 cat_map[cat] = {
                     "workload_count": n,
                     "baseline_success_rate": float(b_sr) if b_sr is not None else None,
-                    "baseline_failure_rate": (
-                        round(1.0 - float(b_sr), 6) if b_sr is not None else None
-                    ),
+                    "baseline_failure_rate": float(b_fr) if b_fr is not None else None,
                     "candidate_success_rate": float(c_sr) if c_sr is not None else None,
-                    "candidate_failure_rate": (
-                        round(1.0 - float(c_sr), 6) if c_sr is not None else None
+                    "candidate_failure_rate": float(c_fr) if c_fr is not None else None,
+                    "baseline_mean_cost_units": float(b_cost) if b_cost is not None else None,
+                    "candidate_mean_cost_units": float(c_cost) if c_cost is not None else None,
+                    "baseline_grader_pass_rate": float(b_pass) if b_pass is not None else None,
+                    "candidate_grader_pass_rate": float(c_pass) if c_pass is not None else None,
+                }
+                all_categories.add(cat)
+        else:
+            b_outcomes = ev.get("baseline_outcomes") or []
+            c_outcomes = ev.get("candidate_outcomes") or []
+            b_grouped: dict[str, list[dict[str, Any]]] = {}
+            c_grouped: dict[str, list[dict[str, Any]]] = {}
+            for o in b_outcomes:
+                b_grouped.setdefault(str(o.get("category") or "uncategorized"), []).append(o)
+            for o in c_outcomes:
+                c_grouped.setdefault(str(o.get("category") or "uncategorized"), []).append(o)
+            for cat in sorted(set(b_grouped) | set(c_grouped)):
+                b_rows = b_grouped.get(cat, [])
+                c_rows = c_grouped.get(cat, [])
+                n = max(len(b_rows), len(c_rows))
+                b_sr = (
+                    round(sum(1 for r in b_rows if r.get("status") == "completed") / len(b_rows), 6)
+                    if b_rows
+                    else None
+                )
+                b_fr = (
+                    round(sum(1 for r in b_rows if r.get("status") == "failed") / len(b_rows), 6)
+                    if b_rows
+                    else None
+                )
+                c_sr = (
+                    round(sum(1 for r in c_rows if r.get("status") == "completed") / len(c_rows), 6)
+                    if c_rows
+                    else None
+                )
+                c_fr = (
+                    round(sum(1 for r in c_rows if r.get("status") == "failed") / len(c_rows), 6)
+                    if c_rows
+                    else None
+                )
+                b_costs = [
+                    float(r["relative_cost_units"])
+                    for r in b_rows
+                    if r.get("relative_cost_units") is not None
+                ]
+                c_costs = [
+                    float(r["relative_cost_units"])
+                    for r in c_rows
+                    if r.get("relative_cost_units") is not None
+                ]
+                b_graded = [
+                    r["grade"]["passed"]
+                    for r in b_rows
+                    if isinstance(r.get("grade"), dict) and r["grade"].get("passed") is not None
+                ]
+                c_graded = [
+                    r["grade"]["passed"]
+                    for r in c_rows
+                    if isinstance(r.get("grade"), dict) and r["grade"].get("passed") is not None
+                ]
+                cat_map[cat] = {
+                    "workload_count": n,
+                    "baseline_success_rate": b_sr,
+                    "baseline_failure_rate": b_fr,
+                    "candidate_success_rate": c_sr,
+                    "candidate_failure_rate": c_fr,
+                    "baseline_mean_cost_units": (
+                        round(sum(b_costs) / len(b_costs), 6)
+                        if b_rows and len(b_costs) == len(b_rows)
+                        else None
                     ),
                     "candidate_mean_cost_units": (
-                        float(item["candidate_mean_cost_units"])
-                        if item.get("candidate_mean_cost_units") is not None
+                        round(sum(c_costs) / len(c_costs), 6)
+                        if c_rows and len(c_costs) == len(c_rows)
+                        else None
+                    ),
+                    "baseline_grader_pass_rate": (
+                        round(sum(1 for p in b_graded if p is True) / len(b_graded), 6)
+                        if b_graded
                         else None
                     ),
                     "candidate_grader_pass_rate": (
-                        float(item["candidate_grader_pass_rate"])
-                        if item.get("candidate_grader_pass_rate") is not None
+                        round(sum(1 for p in c_graded if p is True) / len(c_graded), 6)
+                        if c_graded
                         else None
                     ),
                 }
@@ -453,25 +544,29 @@ def _build_category_matrix(
                 continue
 
             n = c_info["workload_count"]
-            b_sr = c_info["baseline_success_rate"]
-            c_sr = c_info["candidate_success_rate"]
-            if n < min_category_samples or b_sr is None or c_sr is None:
+            if n < min_category_samples or (
+                c_info["baseline_success_rate"] is None
+                or c_info["candidate_success_rate"] is None
+            ):
                 has_insuff = True
                 status: CategoryStatus = "insufficient_evidence"
                 reason = (
                     f"Sample count {n} < min_category_samples ({min_category_samples}) "
                     "or missing baseline/candidate success rate."
                 )
-            elif c_sr < b_sr - 1e-9:
-                has_reg = True
-                status = "regressed"
-                reason = f"Candidate success rate ({c_sr:.4f}) regressed vs baseline ({b_sr:.4f})."
-            elif c_sr > b_sr + 1e-9:
-                status = "improved"
-                reason = f"Candidate success rate ({c_sr:.4f}) improved vs baseline ({b_sr:.4f})."
             else:
-                status = "neutral"
-                reason = f"Candidate success rate ({c_sr:.4f}) matched baseline ({b_sr:.4f})."
+                status, reason = _classify_category_signals(
+                    b_sr=c_info["baseline_success_rate"],
+                    c_sr=c_info["candidate_success_rate"],
+                    b_fr=c_info["baseline_failure_rate"],
+                    c_fr=c_info["candidate_failure_rate"],
+                    b_cost=c_info["baseline_mean_cost_units"],
+                    c_cost=c_info["candidate_mean_cost_units"],
+                    b_pass=c_info["baseline_grader_pass_rate"],
+                    c_pass=c_info["candidate_grader_pass_rate"],
+                )
+                if status in ("regressed", "mixed"):
+                    has_reg = True
 
             comparisons.append(
                 CategoryCandidateComparison(
@@ -479,11 +574,13 @@ def _build_category_matrix(
                     candidate_policy_id=ev["candidate_policy_id"],
                     candidate_version=int(ev["candidate_version"]),
                     workload_count=n,
-                    baseline_success_rate=b_sr,
+                    baseline_success_rate=c_info["baseline_success_rate"],
                     baseline_failure_rate=c_info["baseline_failure_rate"],
-                    candidate_success_rate=c_sr,
+                    candidate_success_rate=c_info["candidate_success_rate"],
                     candidate_failure_rate=c_info["candidate_failure_rate"],
+                    baseline_mean_cost_units=c_info["baseline_mean_cost_units"],
                     candidate_mean_cost_units=c_info["candidate_mean_cost_units"],
+                    baseline_grader_pass_rate=c_info["baseline_grader_pass_rate"],
                     candidate_grader_pass_rate=c_info["candidate_grader_pass_rate"],
                     status=status,
                     reason=reason,

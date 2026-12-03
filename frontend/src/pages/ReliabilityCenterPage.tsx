@@ -1098,14 +1098,20 @@ export function ReliabilityCenterPage() {
               </span>
               <span>
                 Collection:{" "}
-                <strong className="font-mono">{activeBenchmarkReport.collection_id}</strong>
+                <strong className="font-mono">{activeBenchmarkReport.collection_id}</strong>{" "}
+                <span className="font-mono text-[10px] text-slate-500">
+                  (sha256: {activeBenchmarkReport.collection_hash})
+                </span>
               </span>
               <span>
                 Baseline:{" "}
                 <strong className="font-mono">
                   {activeBenchmarkReport.baseline_policy_id}@v
                   {activeBenchmarkReport.baseline_version}
-                </strong>
+                </strong>{" "}
+                <span className="font-mono text-[10px] text-slate-500">
+                  (sha256: {activeBenchmarkReport.baseline_hash})
+                </span>
               </span>
               <span>
                 Strategy:{" "}
@@ -1139,8 +1145,17 @@ export function ReliabilityCenterPage() {
                   {activeBenchmarkReport.candidates.map((c) => (
                     <tr key={c.evaluation_id}>
                       <td className="py-1.5 pr-3 font-mono text-slate-200">
-                        {c.candidate_policy_id}@v{c.candidate_version}{" "}
-                        <span className="text-slate-500">({c.evaluation_id.slice(0, 10)})</span>
+                        <div>
+                          {c.candidate_policy_id}@v{c.candidate_version}
+                        </div>
+                        <div className="text-[10px] text-slate-500">
+                          eval: {c.evaluation_id} · hash: {c.candidate_hash}
+                        </div>
+                        {c.missing_evidence_reasons.length > 0 && (
+                          <div className="text-[10px] text-amber-300">
+                            Missing: {c.missing_evidence_reasons.join(", ")}
+                          </div>
+                        )}
                       </td>
                       <td className="py-1.5 pr-3 text-right font-mono">
                         {formatBenchmarkMetric(c.success_rate, "pct")}
@@ -1176,6 +1191,74 @@ export function ReliabilityCenterPage() {
                 </tbody>
               </table>
             </div>
+
+            {activeBenchmarkReport.categories.length > 0 && (
+              <div className="space-y-2 border-t border-slate-800 pt-3">
+                <h4 className="text-xs font-semibold text-slate-200">
+                  Category-Level Intelligence (min_category_samples:{" "}
+                  {activeBenchmarkReport.min_category_samples})
+                </h4>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-slate-800 text-slate-400">
+                      <tr>
+                        <th className="py-1 pr-3">Category</th>
+                        <th className="py-1 pr-3">Candidate (Eval)</th>
+                        <th className="py-1 pr-3 text-right">N</th>
+                        <th className="py-1 pr-3 text-right">Base / Cand Success</th>
+                        <th className="py-1 pr-3 text-right">Base / Cand Failure</th>
+                        <th className="py-1 pr-3 text-right">Base / Cand Cost (RCU)</th>
+                        <th className="py-1 pr-3 text-right">Base / Cand Grader</th>
+                        <th className="py-1">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/60">
+                      {activeBenchmarkReport.categories.flatMap((cat) =>
+                        cat.comparisons.map((comp) => (
+                          <tr key={`${cat.category}-${comp.evaluation_id}`}>
+                            <td className="py-1 pr-3 font-mono text-slate-200">{cat.category}</td>
+                            <td className="py-1 pr-3 font-mono text-slate-300">
+                              {comp.candidate_policy_id}@v{comp.candidate_version} (
+                              {comp.evaluation_id})
+                            </td>
+                            <td className="py-1 pr-3 text-right font-mono">{comp.workload_count}</td>
+                            <td className="py-1 pr-3 text-right font-mono">
+                              {formatBenchmarkMetric(comp.baseline_success_rate, "pct")} /{" "}
+                              {formatBenchmarkMetric(comp.candidate_success_rate, "pct")}
+                            </td>
+                            <td className="py-1 pr-3 text-right font-mono">
+                              {formatBenchmarkMetric(comp.baseline_failure_rate, "pct")} /{" "}
+                              {formatBenchmarkMetric(comp.candidate_failure_rate, "pct")}
+                            </td>
+                            <td className="py-1 pr-3 text-right font-mono">
+                              {formatBenchmarkMetric(comp.baseline_mean_cost_units, "rcu")} /{" "}
+                              {formatBenchmarkMetric(comp.candidate_mean_cost_units, "rcu")}
+                            </td>
+                            <td className="py-1 pr-3 text-right font-mono">
+                              {formatBenchmarkMetric(comp.baseline_grader_pass_rate, "pct")} /{" "}
+                              {formatBenchmarkMetric(comp.candidate_grader_pass_rate, "pct")}
+                            </td>
+                            <td className="py-1">
+                              <span
+                                className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                                  comp.status === "improved"
+                                    ? "border-emerald-700 bg-emerald-950/50 text-emerald-300"
+                                    : comp.status === "regressed" || comp.status === "mixed"
+                                      ? "border-rose-700 bg-rose-950/50 text-rose-300"
+                                      : "border-amber-700 bg-amber-950/50 text-amber-300"
+                                }`}
+                              >
+                                {comp.status}
+                              </span>
+                            </td>
+                          </tr>
+                        )),
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
           </div>
         ) : (
           <p className="text-xs text-slate-500">

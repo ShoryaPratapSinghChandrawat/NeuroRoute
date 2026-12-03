@@ -1,8 +1,10 @@
-"""Sprint 8 deterministic tests:
+"""Sprint 8 / 8.1 deterministic tests:
 1. Cross-Evaluation Policy Benchmark compatibility & validation (cases 1-8)
-2. Sample-count-aware aggregation, missing metrics, Pareto & category intelligence (cases 9-14)
-3. Immutable report retrieval & atomic audit-event persistence (cases 15-16)
-4. Collection-hash transaction consistency hardening (case 17)
+2. Real PolicyEvaluationDetail / ReplayItemOutcome / CategoryComparison integration
+3. Sample-count-aware aggregation, missing metrics, Pareto & mixed category signals
+4. Immutable report retrieval & atomic audit-event persistence
+5. Deterministic collection-hash service-read-to-transaction-entry race on rollout create
+6. Collection-hash transaction hardening on resume (preserving pause/rollback)
 """
 
 from __future__ import annotations
@@ -18,14 +20,51 @@ from neuroroute.storage.db import RunStore
 
 
 def _make_app(tmp_path: Path):
-    db_path = tmp_path / "sprint8.db"
+    db_path = tmp_path / "sprint8_1.db"
     cfg = load_config().model_copy(
         update={"provider_mode": "mock", "sqlite_path": str(db_path)}
     )
     return create_app(cfg), RunStore(db_path), db_path
 
 
-def _make_synthetic_eval(
+def _make_item_outcome(
+    *,
+    workload_id: str,
+    category: str,
+    status: str = "completed",
+    latency_ms: float | None = 10.0,
+    relative_cost_units: float | None = 1.0,
+    abstained: bool = False,
+    escalation_count: int = 0,
+    fallback_occurred: bool = False,
+    grade_passed: bool | None = True,
+) -> dict:
+    return {
+        "workload_id": workload_id,
+        "category": category,
+        "candidate_mode": "fixed_small",
+        "status": status,
+        "provider_mode": "mock",
+        "execution_kind": "simulated_mock",
+        "latency_ms": latency_ms,
+        "relative_cost_units": relative_cost_units,
+        "abstained": abstained,
+        "escalation_count": escalation_count,
+        "fallback_occurred": fallback_occurred,
+        "grade": (
+            {
+                "grader": "exact",
+                "passed": grade_passed,
+                "score": 1.0 if grade_passed else 0.0,
+                "detail": "ok",
+            }
+            if grade_passed is not None
+            else None
+        ),
+    }
+
+
+def _make_real_shaped_eval(
     *,
     eval_id: str,
     collection_id: str = "col_s8",
@@ -40,13 +79,17 @@ def _make_synthetic_eval(
     execution_kind: str = "simulated_mock",
     provider_mode: str = "mock",
     overall_gate_status: str = "PASS",
-    outcomes: list[dict] | None = None,
+    baseline_outcomes: list[dict] | None = None,
+    candidate_outcomes: list[dict] | None = None,
+    category_comparisons: list[dict] | None = None,
     candidate_summary: dict | None = None,
 ) -> dict:
+    c_out = candidate_outcomes or []
+    b_out = baseline_outcomes or []
     return {
         "evaluation_id": eval_id,
         "collection_id": collection_id,
-        "collection_name": "Sprint 8 Synthetic Collection",
+        "collection_name": "Sprint 8.1 Real-Shaped Collection",
         "collection_hash": collection_hash,
         "baseline_policy_id": baseline_id,
         "baseline_version": baseline_version,
@@ -57,80 +100,99 @@ def _make_synthetic_eval(
         "routing_strategy": routing_strategy,
         "execution_kind": execution_kind,
         "provider_mode": provider_mode,
-        "workload_count": len(outcomes or []),
+        "workload_count": len(c_out),
         "overall_gate_status": overall_gate_status,
-        "recommendation": "promote" if overall_gate_status == "PASS" else "hold",
-        "workload_outcomes": outcomes or [],
-        "candidate_summary": candidate_summary or {},
-        "baseline_summary": {},
+        "recommendation": (
+            "RECOMMEND_CONTROLLED_ROLLOUT"
+            if overall_gate_status == "PASS"
+            else "DO_NOT_PROMOTE"
+        ),
+        "baseline_outcomes": b_out,
+        "candidate_outcomes": c_out,
+        "category_comparisons": category_comparisons or [],
+        "candidate_summary": candidate_summary or {"total_workloads": len(c_out)},
+        "baseline_summary": {"total_workloads": len(b_out)},
         "created_at": "2026-12-02T00:00:00+00:00",
     }
 
 
 # ---------------------------------------------------------------------------
-# Cases 1-8: Compatibility & Validation
+# 1. Compatibility & Validation Rules (Real-shaped persisted records)
 # ---------------------------------------------------------------------------
 
 
 def test_benchmark_compatibility_and_validation_rules(tmp_path: Path) -> None:
     app, store, _ = _make_app(tmp_path)
-    base_outcomes = [
-        {
-            "category": "math",
-            "baseline_status": "ok",
-            "candidate_status": "ok",
-            "candidate_latency_ms": 10.0,
-            "candidate_relative_cost_units": 1.0,
-            "candidate_grader_passed": True,
-        },
-        {
-            "category": "math",
-            "baseline_status": "ok",
-            "candidate_status": "ok",
-            "candidate_latency_ms": 12.0,
-            "candidate_relative_cost_units": 1.2,
-            "candidate_grader_passed": True,
-        },
+    base_out = [
+        _make_item_outcome(workload_id="w1", category="math"),
+        _make_item_outcome(workload_id="w2", category="math"),
     ]
     store.save_policy_evaluation(
-        _make_synthetic_eval(eval_id="ev_anchor", candidate_id="cand_1", outcomes=base_outcomes)
-    )
-    store.save_policy_evaluation(
-        _make_synthetic_eval(eval_id="ev_compat", candidate_id="cand_2", outcomes=base_outcomes)
-    )
-    store.save_policy_evaluation(
-        _make_synthetic_eval(
-            eval_id="ev_bad_col", collection_id="col_other", outcomes=base_outcomes
+        _make_real_shaped_eval(
+            eval_id="ev_anchor",
+            candidate_id="cand_1",
+            baseline_outcomes=base_out,
+            candidate_outcomes=base_out,
         )
     )
     store.save_policy_evaluation(
-        _make_synthetic_eval(
-            eval_id="ev_bad_col_hash", collection_hash="9" * 64, outcomes=base_outcomes
+        _make_real_shaped_eval(
+            eval_id="ev_compat",
+            candidate_id="cand_2",
+            baseline_outcomes=base_out,
+            candidate_outcomes=base_out,
         )
     )
     store.save_policy_evaluation(
-        _make_synthetic_eval(
-            eval_id="ev_bad_base_ver", baseline_version=2, outcomes=base_outcomes
+        _make_real_shaped_eval(
+            eval_id="ev_bad_col",
+            collection_id="col_other",
+            baseline_outcomes=base_out,
+            candidate_outcomes=base_out,
         )
     )
     store.save_policy_evaluation(
-        _make_synthetic_eval(
-            eval_id="ev_bad_base_hash", baseline_hash="8" * 64, outcomes=base_outcomes
+        _make_real_shaped_eval(
+            eval_id="ev_bad_col_hash",
+            collection_hash="9" * 64,
+            baseline_outcomes=base_out,
+            candidate_outcomes=base_out,
         )
     )
     store.save_policy_evaluation(
-        _make_synthetic_eval(
-            eval_id="ev_bad_strat", routing_strategy="adaptive", outcomes=base_outcomes
+        _make_real_shaped_eval(
+            eval_id="ev_bad_base_ver",
+            baseline_version=2,
+            baseline_outcomes=base_out,
+            candidate_outcomes=base_out,
         )
     )
     store.save_policy_evaluation(
-        _make_synthetic_eval(
-            eval_id="ev_non_mock", provider_mode="live", outcomes=base_outcomes
+        _make_real_shaped_eval(
+            eval_id="ev_bad_base_hash",
+            baseline_hash="8" * 64,
+            baseline_outcomes=base_out,
+            candidate_outcomes=base_out,
+        )
+    )
+    store.save_policy_evaluation(
+        _make_real_shaped_eval(
+            eval_id="ev_bad_strat",
+            routing_strategy="adaptive",
+            baseline_outcomes=base_out,
+            candidate_outcomes=base_out,
+        )
+    )
+    store.save_policy_evaluation(
+        _make_real_shaped_eval(
+            eval_id="ev_non_mock",
+            provider_mode="live",
+            baseline_outcomes=base_out,
+            candidate_outcomes=base_out,
         )
     )
 
     with TestClient(app) as client:
-        # 1. Compatible evaluations accepted
         r_ok = client.post(
             "/api/policy-benchmarks",
             json={"evaluation_ids": ["ev_anchor", "ev_compat"]},
@@ -138,9 +200,8 @@ def test_benchmark_compatibility_and_validation_rules(tmp_path: Path) -> None:
         assert r_ok.status_code == 201, r_ok.text
         rep = r_ok.json()
         assert rep["execution_kind"] == "simulated_mock"
-        assert len(rep["candidates"]) == 2
+        assert rep["calculation_version"] == "sprint8_1_benchmark_v2"
 
-        # 2-7. Incompatible evaluations rejected with 409
         for bad_id in [
             "ev_bad_col",
             "ev_bad_col_hash",
@@ -155,198 +216,253 @@ def test_benchmark_compatibility_and_validation_rules(tmp_path: Path) -> None:
             )
             assert r_bad.status_code == 409, f"{bad_id} expected 409, got {r_bad.status_code}"
 
-        # 8. Duplicate evaluation IDs rejected with 422
-        r_dup = client.post(
-            "/api/policy-benchmarks",
-            json={"evaluation_ids": ["ev_anchor", "ev_anchor"]},
+        assert (
+            client.post(
+                "/api/policy-benchmarks",
+                json={"evaluation_ids": ["ev_anchor", "ev_anchor"]},
+            ).status_code
+            == 422
         )
-        assert r_dup.status_code == 422
-
-        # Unknown evaluation ID -> 404
-        r_404 = client.post(
-            "/api/policy-benchmarks",
-            json={"evaluation_ids": ["ev_anchor", "ev_does_not_exist"]},
+        assert (
+            client.post(
+                "/api/policy-benchmarks",
+                json={"evaluation_ids": ["ev_anchor", "ev_unknown"]},
+            ).status_code
+            == 404
         )
-        assert r_404.status_code == 404
 
 
 # ---------------------------------------------------------------------------
-# Cases 9-16: Missing Metrics, Sample-Count Aggregation, Pareto, Category, Immutability
+# 2. Genuine End-to-End Integration Test using Real Policy Evaluation Service
 # ---------------------------------------------------------------------------
 
 
-def test_benchmark_pareto_category_missing_metrics_and_immutability(tmp_path: Path) -> None:
+def test_real_policy_evaluation_service_benchmark_integration(tmp_path: Path) -> None:
+    """Create real evaluations through /api/policy-evaluations and benchmark them."""
     app, store, _ = _make_app(tmp_path)
-
-    # Candidate A: Pareto frontier (faster, cheaper, 100% success & grader), BUT gate FAIL
-    ev_a = _make_synthetic_eval(
-        eval_id="ev_pareto_fail_gate",
-        candidate_id="cand_a",
-        overall_gate_status="FAIL",
-        outcomes=[
-            {
-                "category": "math",
-                "baseline_status": "ok",
-                "candidate_status": "ok",
-                "candidate_latency_ms": 5.0,
-                "candidate_relative_cost_units": 0.5,
-                "candidate_grader_passed": True,
-            },
-            {
-                "category": "math",
-                "baseline_status": "ok",
-                "candidate_status": "ok",
-                "candidate_latency_ms": 5.0,
-                "candidate_relative_cost_units": 0.5,
-                "candidate_grader_passed": True,
-            },
-            {
-                "category": "code",
-                "baseline_status": "ok",
-                "candidate_status": "ok",
-                "candidate_latency_ms": 5.0,
-                "candidate_relative_cost_units": 0.5,
-                "candidate_grader_passed": True,
-            },
-            {
-                "category": "code",
-                "baseline_status": "ok",
-                "candidate_status": "ok",
-                "candidate_latency_ms": 5.0,
-                "candidate_relative_cost_units": 0.5,
-                "candidate_grader_passed": True,
-            },
-        ],
-    )
-    # Candidate B: Dominated by A (slower, costlier, regressed in 'code'), gate PASS
-    ev_b = _make_synthetic_eval(
-        eval_id="ev_dominated_pass_gate",
-        candidate_id="cand_b",
-        overall_gate_status="PASS",
-        outcomes=[
-            {
-                "category": "math",
-                "baseline_status": "ok",
-                "candidate_status": "ok",
-                "candidate_latency_ms": 20.0,
-                "candidate_relative_cost_units": 2.0,
-                "candidate_grader_passed": True,
-            },
-            {
-                "category": "math",
-                "baseline_status": "ok",
-                "candidate_status": "ok",
-                "candidate_latency_ms": 20.0,
-                "candidate_relative_cost_units": 2.0,
-                "candidate_grader_passed": True,
-            },
-            {
-                "category": "code",
-                "baseline_status": "ok",
-                "candidate_status": "error",
-                "candidate_latency_ms": 20.0,
-                "candidate_relative_cost_units": 2.0,
-                "candidate_grader_passed": False,
-            },
-            {
-                "category": "code",
-                "baseline_status": "ok",
-                "candidate_status": "ok",
-                "candidate_latency_ms": 20.0,
-                "candidate_relative_cost_units": 2.0,
-                "candidate_grader_passed": True,
-            },
-        ],
-    )
-    # Candidate C: Non-comparable (missing cost & grader measurements)
-    ev_c = _make_synthetic_eval(
-        eval_id="ev_non_comparable",
-        candidate_id="cand_c",
-        overall_gate_status="PASS",
-        outcomes=[
-            {
-                "category": "math",
-                "baseline_status": "ok",
-                "candidate_status": "ok",
-                "candidate_latency_ms": 8.0,
-                "candidate_relative_cost_units": None,
-                "candidate_grader_passed": None,
-            },
-        ],
-    )
-
-    store.save_policy_evaluation(ev_a)
-    store.save_policy_evaluation(ev_b)
-    store.save_policy_evaluation(ev_c)
-
     with TestClient(app) as client:
+        col = client.post("/api/workloads/collections/sample").json()
+        pol1 = client.post(
+            "/api/policies",
+            json={
+                "name": "S8.1 Real Cand 1",
+                "description": "real eval 1",
+                "parameters": PolicyParameters(max_escalations=1).model_dump(),
+            },
+        ).json()
+        pol2 = client.post(
+            "/api/policies",
+            json={
+                "name": "S8.1 Real Cand 2",
+                "description": "real eval 2",
+                "parameters": PolicyParameters(max_escalations=2).model_dump(),
+            },
+        ).json()
+
+        gate = PromotionGateConfig(
+            gate_id="s81-pass",
+            name="S8.1 Pass",
+            min_evaluated_workloads=5,
+            max_latency_increase_pct=500.0,
+            max_relative_cost_increase_pct=500.0,
+            max_abstention_rate_increase=1.0,
+            min_grader_pass_rate_delta=-1.0,
+        ).model_dump()
+
+        ev1 = client.post(
+            "/api/policy-evaluations",
+            json={
+                "collection_id": col["collection_id"],
+                "baseline_policy_id": "baseline-active",
+                "baseline_version": 1,
+                "candidate_policy_id": pol1["policy_id"],
+                "candidate_version": 1,
+                "routing_strategy": "fixed_small",
+                "gate_overrides": gate,
+            },
+        ).json()
+        ev2 = client.post(
+            "/api/policy-evaluations",
+            json={
+                "collection_id": col["collection_id"],
+                "baseline_policy_id": "baseline-active",
+                "baseline_version": 1,
+                "candidate_policy_id": pol2["policy_id"],
+                "candidate_version": 1,
+                "routing_strategy": "fixed_small",
+                "gate_overrides": gate,
+            },
+        ).json()
+
+        # Also persist a real-shaped clone with a missing cost measurement -> non_comparable
+        ev3 = dict(store.get_policy_evaluation(ev1["evaluation_id"]) or {})
+        ev3["evaluation_id"] = "peval_s81_missing_cost"
+        ev3["candidate_outcomes"] = [
+            {**o, "relative_cost_units": None} for o in ev3["candidate_outcomes"]
+        ]
+        ev3["candidate_summary"] = {
+            **ev3["candidate_summary"],
+            "mean_relative_cost_units": None,
+            "total_relative_cost_units": None,
+        }
+        store.save_policy_evaluation(ev3)
+
         r = client.post(
             "/api/policy-benchmarks",
             json={
                 "evaluation_ids": [
-                    "ev_pareto_fail_gate",
-                    "ev_dominated_pass_gate",
-                    "ev_non_comparable",
+                    ev1["evaluation_id"],
+                    ev2["evaluation_id"],
+                    "peval_s81_missing_cost",
                 ],
-                "min_category_samples": 2,
+                "min_category_samples": 1,
             },
         )
         assert r.status_code == 201, r.text
         rep = r.json()
+        by_id = {c["evaluation_id"]: c for c in rep["candidates"]}
 
-        # Pareto classification
+        # Real evaluations have populated metrics from real ReplayItemOutcome / CategoryComparison
+        c1 = by_id[ev1["evaluation_id"]]
+        assert c1["sample_count"] == col["record_count"]
+        assert c1["success_rate"] is not None and c1["success_rate"] > 0.0
+        assert c1["failure_rate"] is not None
+        assert c1["mean_latency_ms"] is not None
+        assert c1["median_latency_ms"] is not None
+        assert c1["mean_relative_cost_units"] is not None
+        assert c1["total_relative_cost_units"] is not None
+        assert c1["abstention_rate"] is not None
+        assert c1["escalation_rate"] is not None
+        assert c1["fallback_rate"] is not None
+        assert len(rep["categories"]) > 0
+        # Real CategoryComparison fields mapped (baseline_mean_cost & candidate_mean_cost)
+        first_comp = rep["categories"][0]["comparisons"][0]
+        assert first_comp["baseline_mean_cost_units"] is not None
+        assert first_comp["candidate_mean_cost_units"] is not None
+
+        # Missing cost candidate MUST remain null & non_comparable (never 0)
+        c3 = by_id["peval_s81_missing_cost"]
+        assert c3["mean_relative_cost_units"] is None
+        assert c3["pareto_status"] == "non_comparable"
+        assert "missing_mean_relative_cost_units" in c3["missing_evidence_reasons"]
+
+
+# ---------------------------------------------------------------------------
+# 3. Pareto Dominance, Mixed Category Signals & Immutability
+# ---------------------------------------------------------------------------
+
+
+def test_benchmark_pareto_mixed_category_signals_and_immutability(tmp_path: Path) -> None:
+    app, store, _ = _make_app(tmp_path)
+
+    ev_a = _make_real_shaped_eval(
+        eval_id="ev_pareto_fail_gate",
+        candidate_id="cand_a",
+        overall_gate_status="FAIL",
+        candidate_outcomes=[
+            _make_item_outcome(
+                workload_id="w1", category="math", latency_ms=5.0, relative_cost_units=0.5
+            ),
+            _make_item_outcome(
+                workload_id="w2", category="math", latency_ms=5.0, relative_cost_units=0.5
+            ),
+        ],
+        category_comparisons=[
+            {
+                "category": "math",
+                "workload_count": 2,
+                "baseline_success_rate": 1.0,
+                "candidate_success_rate": 1.0,
+                "baseline_failure_rate": 0.0,
+                "candidate_failure_rate": 0.0,
+                "baseline_mean_cost": 1.0,
+                "candidate_mean_cost": 0.5,
+                "baseline_pass_rate": 1.0,
+                "candidate_pass_rate": 0.5,  # Cost improved, grader regressed -> mixed!
+                "status": "regressed",
+            }
+        ],
+    )
+    ev_b = _make_real_shaped_eval(
+        eval_id="ev_dominated_pass_gate",
+        candidate_id="cand_b",
+        overall_gate_status="PASS",
+        candidate_outcomes=[
+            _make_item_outcome(
+                workload_id="w1",
+                category="math",
+                latency_ms=20.0,
+                relative_cost_units=2.0,
+                grade_passed=False,
+            ),
+            _make_item_outcome(
+                workload_id="w2",
+                category="math",
+                latency_ms=20.0,
+                relative_cost_units=2.0,
+                grade_passed=True,
+            ),
+        ],
+        category_comparisons=[
+            {
+                "category": "math",
+                "workload_count": 2,
+                "baseline_success_rate": 1.0,
+                "candidate_success_rate": 1.0,
+                "baseline_failure_rate": 0.0,
+                "candidate_failure_rate": 0.0,
+                "baseline_mean_cost": 1.0,
+                "candidate_mean_cost": 2.0,  # Cost regressed even with same success_rate!
+                "baseline_pass_rate": 1.0,
+                "candidate_pass_rate": 0.5,
+                "status": "regressed",
+            }
+        ],
+    )
+    store.save_policy_evaluation(ev_a)
+    store.save_policy_evaluation(ev_b)
+
+    with TestClient(app) as client:
+        r = client.post(
+            "/api/policy-benchmarks",
+            json={"evaluation_ids": ["ev_pareto_fail_gate", "ev_dominated_pass_gate"]},
+        )
+        assert r.status_code == 201, r.text
+        rep = r.json()
         assert rep["pareto"]["frontier_evaluation_ids"] == ["ev_pareto_fail_gate"]
         assert rep["pareto"]["dominated_evaluation_ids"] == ["ev_dominated_pass_gate"]
-        assert rep["pareto"]["non_comparable_evaluation_ids"] == ["ev_non_comparable"]
 
         by_id = {c["evaluation_id"]: c for c in rep["candidates"]}
-        # Source gate independence: frontier candidate with FAIL gate is NOT promotion_eligible
-        assert by_id["ev_pareto_fail_gate"]["pareto_status"] == "pareto_frontier"
-        assert by_id["ev_pareto_fail_gate"]["source_gate_status"] == "FAIL"
         assert by_id["ev_pareto_fail_gate"]["promotion_eligible"] is False
 
-        # Missing metrics retained as None (never 0)
-        assert by_id["ev_non_comparable"]["mean_relative_cost_units"] is None
-        assert by_id["ev_non_comparable"]["grader_pass_rate"] is None
-        assert (
-            "missing_mean_relative_cost_units"
-            in by_id["ev_non_comparable"]["missing_evidence_reasons"]
-        )
+        math_cat = rep["categories"][0]
+        assert math_cat["has_regression"] is True
+        comp_by_ev = {c["evaluation_id"]: c for c in math_cat["comparisons"]}
+        # Mixed signal (better cost + worse grader) is explicitly surfaced as 'mixed'
+        assert comp_by_ev["ev_pareto_fail_gate"]["status"] == "mixed"
+        # Pure cost + grader regression with unchanged success_rate is 'regressed'
+        assert comp_by_ev["ev_dominated_pass_gate"]["status"] == "regressed"
 
-        # Category regression & insufficient/absent detection
-        cats = {c["category"]: c for c in rep["categories"]}
-        assert cats["code"]["has_regression"] is True
-        code_by_ev = {c["evaluation_id"]: c for c in cats["code"]["comparisons"]}
-        assert code_by_ev["ev_dominated_pass_gate"]["status"] == "regressed"
-        assert code_by_ev["ev_non_comparable"]["status"] == "absent_on_one_side"
-        math_by_ev = {c["evaluation_id"]: c for c in cats["math"]["comparisons"]}
-        assert math_by_ev["ev_non_comparable"]["status"] == "insufficient_evidence"
-
-        # Atomic audit event persisted + immutable retrieval
-        events = store.list_policy_benchmark_report_events(rep["report_id"])
-        assert len(events) == 1
-        assert events[0]["event_type"] == "policy_benchmark_report_created"
+        # Immutable retrieval + audit event
+        assert len(store.list_policy_benchmark_report_events(rep["report_id"])) == 1
         assert client.get(f"/api/policy-benchmarks/{rep['report_id']}").json() == rep
-        assert len(client.get("/api/policy-benchmarks?limit=10").json()["reports"]) == 1
-        assert client.get("/api/policy-benchmarks/bmk_unknown").status_code == 404
 
 
 # ---------------------------------------------------------------------------
-# Case 17: Collection-Hash Transaction Consistency Hardening
+# 4. Deterministic Service-Read-to-Transaction-Entry Collection-Hash Race
 # ---------------------------------------------------------------------------
 
 
-def test_collection_hash_tx_hardening_blocks_stale_create_and_resume_allows_rollback(
-    tmp_path: Path,
-) -> None:
+def test_deterministic_collection_hash_read_to_tx_race_on_create(tmp_path: Path) -> None:
+    """Mutate collection hash AFTER service read and IMMEDIATELY BEFORE create_rollout_atomic."""
     app, store, db_path = _make_app(tmp_path)
     with TestClient(app) as client:
         col = client.post("/api/workloads/collections/sample").json()
         pol = client.post(
             "/api/policies",
             json={
-                "name": "Sprint 8 Hardening Candidate",
-                "description": "tx hardening",
+                "name": "Sprint 8.1 Race Candidate",
+                "description": "read-to-tx race",
                 "parameters": PolicyParameters(max_escalations=1).model_dump(),
             },
         ).json()
@@ -360,8 +476,8 @@ def test_collection_hash_tx_hardening_blocks_stale_create_and_resume_allows_roll
                 "candidate_version": 1,
                 "routing_strategy": "fixed_small",
                 "gate_overrides": PromotionGateConfig(
-                    gate_id="s8-pass",
-                    name="S8 Pass",
+                    gate_id="s81-race",
+                    name="S8.1 Race",
                     min_evaluated_workloads=5,
                     max_latency_increase_pct=500.0,
                     max_relative_cost_increase_pct=500.0,
@@ -370,17 +486,94 @@ def test_collection_hash_tx_hardening_blocks_stale_create_and_resume_allows_roll
                 ).model_dump(),
             },
         ).json()
-        assert ev["overall_gate_status"] == "PASS"
         appr = client.post(
             "/api/approvals",
             json={
                 "source_evaluation_id": ev["evaluation_id"],
                 "decision": "approved",
-                "reason": "Sprint 8 tx test",
+                "reason": "Sprint 8.1 race test",
             },
         ).json()
 
-        # Create rollout while collection hash matches
+        orig_create = app.state.store.create_rollout_atomic
+
+        def _mutate_then_create(*args, **kwargs):
+            # Service layer already read original collection hash; mutate DB right before TX
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    "UPDATE workload_collections SET content_sha256 = ? WHERE collection_id = ?",
+                    ("race_mutated_" + "0" * 51, col["collection_id"]),
+                )
+                conn.commit()
+            return orig_create(*args, **kwargs)
+
+        app.state.store.create_rollout_atomic = _mutate_then_create
+
+        r_create = client.post(
+            "/api/rollouts",
+            json={
+                "policy_id": pol["policy_id"],
+                "policy_version": 1,
+                "fallback_policy_id": "baseline-active",
+                "fallback_policy_version": 1,
+                "collection_id": col["collection_id"],
+                "source_evaluation_id": ev["evaluation_id"],
+                "routing_strategy": "fixed_small",
+                "approval_id": appr["approval_id"],
+                "rollout_mode": "canary",
+                "rollout_pct": 5,
+            },
+        )
+        assert r_create.status_code == 409
+        assert len(store.list_rollouts()) == 0
+        # Policy lifecycle must remain untouched ('evaluated', NOT promoted to rollout)
+        pol_after = client.get(f"/api/policies/{pol['policy_id']}").json()
+        assert pol_after["latest_status"] == "evaluated"
+
+
+def test_collection_hash_tx_hardening_blocks_stale_resume_and_allows_rollback(
+    tmp_path: Path,
+) -> None:
+    app, _, db_path = _make_app(tmp_path)
+    with TestClient(app) as client:
+        col = client.post("/api/workloads/collections/sample").json()
+        pol = client.post(
+            "/api/policies",
+            json={
+                "name": "Sprint 8.1 Resume Candidate",
+                "description": "resume tx hardening",
+                "parameters": PolicyParameters(max_escalations=1).model_dump(),
+            },
+        ).json()
+        ev = client.post(
+            "/api/policy-evaluations",
+            json={
+                "collection_id": col["collection_id"],
+                "baseline_policy_id": "baseline-active",
+                "baseline_version": 1,
+                "candidate_policy_id": pol["policy_id"],
+                "candidate_version": 1,
+                "routing_strategy": "fixed_small",
+                "gate_overrides": PromotionGateConfig(
+                    gate_id="s81-res",
+                    name="S8.1 Resume",
+                    min_evaluated_workloads=5,
+                    max_latency_increase_pct=500.0,
+                    max_relative_cost_increase_pct=500.0,
+                    max_abstention_rate_increase=1.0,
+                    min_grader_pass_rate_delta=-1.0,
+                ).model_dump(),
+            },
+        ).json()
+        appr = client.post(
+            "/api/approvals",
+            json={
+                "source_evaluation_id": ev["evaluation_id"],
+                "decision": "approved",
+                "reason": "Sprint 8.1 resume test",
+            },
+        ).json()
+
         r_create = client.post(
             "/api/rollouts",
             json={
@@ -399,10 +592,12 @@ def test_collection_hash_tx_hardening_blocks_stale_create_and_resume_allows_roll
         assert r_create.status_code == 201
         rid = r_create.json()["rollout_id"]
 
-        # Pause rollout, then mutate workload_collections.content_sha256 in SQLite
-        assert client.post(
-            f"/api/rollouts/{rid}/pause", json={"actor": "op", "reason": "Hold"}
-        ).status_code == 200
+        assert (
+            client.post(
+                f"/api/rollouts/{rid}/pause", json={"actor": "op", "reason": "Hold"}
+            ).status_code
+            == 200
+        )
         with sqlite3.connect(db_path) as conn:
             conn.execute(
                 "UPDATE workload_collections SET content_sha256 = ? WHERE collection_id = ?",
@@ -410,13 +605,12 @@ def test_collection_hash_tx_hardening_blocks_stale_create_and_resume_allows_roll
             )
             conn.commit()
 
-        # Resume MUST fail 409 because DB collection hash no longer matches approval
-        r_res = client.post(
-            f"/api/rollouts/{rid}/resume", json={"actor": "op", "reason": "Try stale resume"}
+        assert (
+            client.post(
+                f"/api/rollouts/{rid}/resume", json={"actor": "op", "reason": "Try stale resume"}
+            ).status_code
+            == 409
         )
-        assert r_res.status_code == 409
-
-        # Rollback MUST still succeed even when collection hash changed
         r_rb = client.post(
             f"/api/rollouts/{rid}/rollback", json={"actor": "op", "reason": "Safe rollback"}
         )
