@@ -200,7 +200,7 @@ def test_benchmark_compatibility_and_validation_rules(tmp_path: Path) -> None:
         assert r_ok.status_code == 201, r_ok.text
         rep = r_ok.json()
         assert rep["execution_kind"] == "simulated_mock"
-        assert rep["calculation_version"] == "sprint8_2_benchmark_v3"
+        assert rep["calculation_version"] == "sprint8_3_benchmark_v4"
 
         for bad_id in [
             "ev_bad_col",
@@ -750,7 +750,7 @@ def test_sprint8_2_evidence_integrity_rejects_inconsistent_records_with_409_and_
         ("ev_s82_truncated_outcomes", "candidate_outcomes_count"),
         ("ev_s82_workload_count_mismatch", "workload_count"),
         ("ev_s82_coverage_disagreement", "outcome_coverage"),
-        ("ev_s82_bad_succeeded_failed", "succeeded_count"),
+        ("ev_s82_bad_succeeded_failed", "candidate_succeeded_count"),
         ("ev_s82_cat_cost_contradiction", "category_cost:math"),
     ]
 
@@ -819,4 +819,271 @@ def test_sprint8_2_summary_only_fallback_valid_record(tmp_path: Path) -> None:
         assert by_id["ev_s82_sum_1"]["escalation_rate"] == 0.25
         assert by_id["ev_s82_sum_2"]["pareto_status"] == "pareto_frontier"
         assert by_id["ev_s82_sum_1"]["pareto_status"] == "dominated"
+
+
+# ---------------------------------------------------------------------------
+# 6. Sprint 8.3: Partial Observations, Category Coverage & Baseline Summary
+# ---------------------------------------------------------------------------
+
+
+def test_sprint8_3_partial_observations_with_failed_workloads_and_observation_counts(
+    tmp_path: Path,
+) -> None:
+    """Evaluations with failed workloads (None latency/cost) compute means over observations."""
+    app, store, _ = _make_app(tmp_path)
+    base_out = [
+        _make_item_outcome(
+            workload_id="w1", category="math", latency_ms=12.0, relative_cost_units=1.0
+        ),
+        _make_item_outcome(
+            workload_id="w2", category="math", latency_ms=14.0, relative_cost_units=1.2
+        ),
+    ]
+    cand_partial = [
+        _make_item_outcome(
+            workload_id="w1",
+            category="math",
+            status="completed",
+            latency_ms=10.0,
+            relative_cost_units=1.5,
+            grade_passed=True,
+        ),
+        _make_item_outcome(
+            workload_id="w2",
+            category="math",
+            status="failed",
+            latency_ms=None,
+            relative_cost_units=None,
+            grade_passed=None,
+        ),
+    ]
+    ev_anchor = _make_real_shaped_eval(
+        eval_id="ev_s83_full",
+        candidate_id="cand_full",
+        baseline_outcomes=base_out,
+        candidate_outcomes=base_out,
+        category_comparisons=[
+            {
+                "category": "math",
+                "workload_count": 2,
+                "baseline_success_rate": 1.0,
+                "candidate_success_rate": 1.0,
+                "baseline_failure_rate": 0.0,
+                "candidate_failure_rate": 0.0,
+                "baseline_mean_cost": 1.1,
+                "candidate_mean_cost": 1.1,
+                "baseline_pass_rate": 1.0,
+                "candidate_pass_rate": 1.0,
+                "status": "unchanged",
+            }
+        ],
+    )
+    ev_partial = _make_real_shaped_eval(
+        eval_id="ev_s83_partial",
+        candidate_id="cand_partial",
+        baseline_outcomes=base_out,
+        candidate_outcomes=cand_partial,
+        candidate_summary={"total_workloads": 2, "succeeded": 1, "failed": 1, "graded_count": 1},
+        category_comparisons=[
+            {
+                "category": "math",
+                "workload_count": 2,
+                "baseline_success_rate": 1.0,
+                "candidate_success_rate": 0.5,
+                "baseline_failure_rate": 0.0,
+                "candidate_failure_rate": 0.5,
+                "baseline_mean_cost": 1.1,
+                "candidate_mean_cost": 1.5,  # Mean over the 1 observed cost measurement
+                "baseline_pass_rate": 1.0,
+                "candidate_pass_rate": 1.0,  # 1/1 graded workload passed
+                "status": "regressed",
+            }
+        ],
+    )
+    store.save_policy_evaluation(ev_anchor)
+    store.save_policy_evaluation(ev_partial)
+
+    with TestClient(app) as client:
+        r = client.post(
+            "/api/policy-benchmarks",
+            json={"evaluation_ids": ["ev_s83_full", "ev_s83_partial"]},
+        )
+        assert r.status_code == 201, r.text
+        rep = r.json()
+        assert rep["calculation_version"] == "sprint8_3_benchmark_v4"
+        by_id = {c["evaluation_id"]: c for c in rep["candidates"]}
+
+        cp = by_id["ev_s83_partial"]
+        assert cp["sample_count"] == 2
+        assert cp["success_rate"] == 0.5
+        assert cp["failure_rate"] == 0.5
+        assert cp["latency_observation_count"] == 1
+        assert cp["mean_latency_ms"] == 10.0
+        assert cp["cost_observation_count"] == 1
+        assert cp["mean_relative_cost_units"] == 1.5
+        assert cp["graded_workload_count"] == 1
+        assert cp["grader_pass_rate"] == 1.0
+
+        math_cat = rep["categories"][0]
+        assert math_cat["has_regression"] is True
+        comp_partial = next(
+            c for c in math_cat["comparisons"] if c["evaluation_id"] == "ev_s83_partial"
+        )
+        assert comp_partial["candidate_cost_observation_count"] == 1
+        assert comp_partial["candidate_grader_observation_count"] == 1
+        assert comp_partial["candidate_mean_cost_units"] == 1.5
+
+
+def test_sprint8_3_category_coverage_and_baseline_summary_integrity_rejections(
+    tmp_path: Path,
+) -> None:
+    """Reject omitted/duplicate categories, metric omissions, and baseline/summary mismatches."""
+    app, store, db_path = _make_app(tmp_path)
+    two_cat_out = [
+        _make_item_outcome(workload_id="w1", category="math", relative_cost_units=1.0),
+        _make_item_outcome(workload_id="w2", category="code", relative_cost_units=2.0),
+    ]
+    store.save_policy_evaluation(
+        _make_real_shaped_eval(
+            eval_id="ev_s83_anchor",
+            candidate_id="cand_anchor",
+            baseline_outcomes=two_cat_out,
+            candidate_outcomes=two_cat_out,
+        )
+    )
+
+    # 1. Category omitted from persisted category_comparisons
+    store.save_policy_evaluation(
+        _make_real_shaped_eval(
+            eval_id="ev_s83_omitted_cat",
+            candidate_id="cand_omit",
+            baseline_outcomes=two_cat_out,
+            candidate_outcomes=two_cat_out,
+            category_comparisons=[
+                {
+                    "category": "math",
+                    "workload_count": 1,
+                    "baseline_success_rate": 1.0,
+                    "candidate_success_rate": 1.0,
+                    "baseline_failure_rate": 0.0,
+                    "candidate_failure_rate": 0.0,
+                    "baseline_mean_cost": 1.0,
+                    "candidate_mean_cost": 1.0,
+                    "baseline_pass_rate": 1.0,
+                    "candidate_pass_rate": 1.0,
+                }
+            ],
+        )
+    )
+
+    # 2. Duplicate category comparison entry
+    math_comp = {
+        "category": "math",
+        "workload_count": 1,
+        "baseline_success_rate": 1.0,
+        "candidate_success_rate": 1.0,
+        "baseline_failure_rate": 0.0,
+        "candidate_failure_rate": 0.0,
+        "baseline_mean_cost": 1.0,
+        "candidate_mean_cost": 1.0,
+        "baseline_pass_rate": 1.0,
+        "candidate_pass_rate": 1.0,
+    }
+    store.save_policy_evaluation(
+        _make_real_shaped_eval(
+            eval_id="ev_s83_dup_cat",
+            candidate_id="cand_dup",
+            baseline_outcomes=two_cat_out,
+            candidate_outcomes=two_cat_out,
+            category_comparisons=[math_comp, dict(math_comp)],
+        )
+    )
+
+    # 3. Category success/failure metric disagreement
+    store.save_policy_evaluation(
+        _make_real_shaped_eval(
+            eval_id="ev_s83_cat_sr_mismatch",
+            candidate_id="cand_sr",
+            baseline_outcomes=two_cat_out,
+            candidate_outcomes=two_cat_out,
+            category_comparisons=[
+                {**math_comp, "candidate_success_rate": 0.0},
+                {
+                    **math_comp,
+                    "category": "code",
+                    "baseline_mean_cost": 2.0,
+                    "candidate_mean_cost": 2.0,
+                },
+            ],
+        )
+    )
+
+    # 4. Missing comparison metric when outcomes have valid measurements
+    store.save_policy_evaluation(
+        _make_real_shaped_eval(
+            eval_id="ev_s83_missing_comp_metric",
+            candidate_id="cand_miss",
+            baseline_outcomes=two_cat_out,
+            candidate_outcomes=two_cat_out,
+            category_comparisons=[
+                {**math_comp, "candidate_mean_cost": None},
+                {
+                    **math_comp,
+                    "category": "code",
+                    "baseline_mean_cost": 2.0,
+                    "candidate_mean_cost": 2.0,
+                },
+            ],
+        )
+    )
+
+    # 5. Baseline summary succeeded/failed disagreement with baseline outcomes
+    ev_bad_base = _make_real_shaped_eval(
+        eval_id="ev_s83_bad_baseline_summary",
+        candidate_id="cand_bbase",
+        baseline_outcomes=two_cat_out,
+        candidate_outcomes=two_cat_out,
+    )
+    ev_bad_base["baseline_summary"] = {"total_workloads": 2, "succeeded": 1, "failed": 1}
+    store.save_policy_evaluation(ev_bad_base)
+
+    # 6. Summary-only succeeded + failed < total_workloads (unaccounted workloads)
+    ev_sum_under = _make_real_shaped_eval(
+        eval_id="ev_s83_sum_under",
+        candidate_id="cand_sum_under",
+        baseline_outcomes=[],
+        candidate_outcomes=[],
+        candidate_summary={"total_workloads": 4, "succeeded": 2, "failed": 1},
+    )
+    ev_sum_under["workload_count"] = 4
+    ev_sum_under["baseline_summary"] = {"total_workloads": 4}
+    store.save_policy_evaluation(ev_sum_under)
+
+    cases = [
+        ("ev_s83_omitted_cat", "missing_category_comparison:code"),
+        ("ev_s83_dup_cat", "duplicate_category_comparison:math"),
+        ("ev_s83_cat_sr_mismatch", "category_success_rate:math"),
+        ("ev_s83_missing_comp_metric", "category_cost:math"),
+        ("ev_s83_bad_baseline_summary", "baseline_succeeded_count"),
+        ("ev_s83_sum_under", "candidate_succeeded_failed_counts"),
+    ]
+
+    with TestClient(app) as client:
+        for bad_id, expected_dim in cases:
+            r = client.post(
+                "/api/policy-benchmarks",
+                json={"evaluation_ids": ["ev_s83_anchor", bad_id]},
+            )
+            assert r.status_code == 409, f"{bad_id}: expected 409, got {r.status_code}: {r.text}"
+            detail = r.json()["detail"]
+            assert bad_id in detail
+            assert expected_dim in detail
+
+        assert store.list_policy_benchmark_reports() == []
+        with sqlite3.connect(db_path) as conn:
+            event_cnt = conn.execute(
+                "SELECT COUNT(*) FROM policy_benchmark_report_events"
+            ).fetchone()[0]
+        assert event_cnt == 0
+
 

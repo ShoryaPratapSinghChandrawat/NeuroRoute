@@ -1158,16 +1158,48 @@ export function ReliabilityCenterPage() {
                         )}
                       </td>
                       <td className="py-1.5 pr-3 text-right font-mono">
-                        {formatBenchmarkMetric(c.success_rate, "pct")}
+                        <div>{formatBenchmarkMetric(c.success_rate, "pct")}</div>
+                        <div className="text-[10px] text-slate-500">
+                          n={c.sample_count} workloads
+                        </div>
                       </td>
                       <td className="py-1.5 pr-3 text-right font-mono">
-                        {formatBenchmarkMetric(c.grader_pass_rate, "pct")}
+                        <div>{formatBenchmarkMetric(c.grader_pass_rate, "pct")}</div>
+                        <div
+                          className={`text-[10px] ${
+                            c.graded_workload_count < c.sample_count
+                              ? "text-amber-300"
+                              : "text-slate-500"
+                          }`}
+                        >
+                          graded: {c.graded_workload_count}/{c.sample_count}
+                        </div>
                       </td>
                       <td className="py-1.5 pr-3 text-right font-mono">
-                        {formatBenchmarkMetric(c.mean_latency_ms, "ms")}
+                        <div>{formatBenchmarkMetric(c.mean_latency_ms, "ms")}</div>
+                        <div
+                          className={`text-[10px] ${
+                            c.latency_observation_count != null &&
+                            c.latency_observation_count < c.sample_count
+                              ? "text-amber-300"
+                              : "text-slate-500"
+                          }`}
+                        >
+                          obs: {c.latency_observation_count ?? "—"}/{c.sample_count}
+                        </div>
                       </td>
                       <td className="py-1.5 pr-3 text-right font-mono">
-                        {formatBenchmarkMetric(c.mean_relative_cost_units, "rcu")}
+                        <div>{formatBenchmarkMetric(c.mean_relative_cost_units, "rcu")}</div>
+                        <div
+                          className={`text-[10px] ${
+                            c.cost_observation_count != null &&
+                            c.cost_observation_count < c.sample_count
+                              ? "text-amber-300"
+                              : "text-slate-500"
+                          }`}
+                        >
+                          obs: {c.cost_observation_count ?? "—"}/{c.sample_count}
+                        </div>
                       </td>
                       <td className="py-1.5 pr-3 font-mono">{c.source_gate_status}</td>
                       <td className="py-1.5 pr-3">

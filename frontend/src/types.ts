@@ -775,6 +775,8 @@ export interface CandidateBenchmarkMetrics {
   candidate_version: number;
   candidate_hash: string;
   sample_count: number;
+  latency_observation_count?: number | null;
+  cost_observation_count?: number | null;
   graded_workload_count: number;
   success_rate: number | null;
   failure_rate: number | null;
@@ -804,8 +806,12 @@ export interface CategoryCandidateComparison {
   candidate_failure_rate: number | null;
   baseline_mean_cost_units: number | null;
   candidate_mean_cost_units: number | null;
+  baseline_cost_observation_count?: number | null;
+  candidate_cost_observation_count?: number | null;
   baseline_grader_pass_rate: number | null;
   candidate_grader_pass_rate: number | null;
+  baseline_grader_observation_count?: number | null;
+  candidate_grader_observation_count?: number | null;
   status: CategoryBenchmarkStatus;
   reason: string;
 }
