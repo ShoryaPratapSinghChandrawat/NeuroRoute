@@ -200,7 +200,7 @@ def test_benchmark_compatibility_and_validation_rules(tmp_path: Path) -> None:
         assert r_ok.status_code == 201, r_ok.text
         rep = r_ok.json()
         assert rep["execution_kind"] == "simulated_mock"
-        assert rep["calculation_version"] == "sprint8_1_benchmark_v2"
+        assert rep["calculation_version"] == "sprint8_2_benchmark_v3"
 
         for bad_id in [
             "ev_bad_col",
@@ -294,7 +294,7 @@ def test_real_policy_evaluation_service_benchmark_integration(tmp_path: Path) ->
             },
         ).json()
 
-        # Also persist a real-shaped clone with a missing cost measurement -> non_comparable
+        # Also persist a real-shaped, internally consistent clone with missing cost
         ev3 = dict(store.get_policy_evaluation(ev1["evaluation_id"]) or {})
         ev3["evaluation_id"] = "peval_s81_missing_cost"
         ev3["candidate_outcomes"] = [
@@ -305,6 +305,9 @@ def test_real_policy_evaluation_service_benchmark_integration(tmp_path: Path) ->
             "mean_relative_cost_units": None,
             "total_relative_cost_units": None,
         }
+        ev3["category_comparisons"] = [
+            {**cc, "candidate_mean_cost": None} for cc in ev3.get("category_comparisons", [])
+        ]
         store.save_policy_evaluation(ev3)
 
         r = client.post(
@@ -340,11 +343,22 @@ def test_real_policy_evaluation_service_benchmark_integration(tmp_path: Path) ->
         assert first_comp["baseline_mean_cost_units"] is not None
         assert first_comp["candidate_mean_cost_units"] is not None
 
-        # Missing cost candidate MUST remain null & non_comparable (never 0)
+        # Missing cost candidate MUST remain null & non_comparable (never 0) at both levels
         c3 = by_id["peval_s81_missing_cost"]
         assert c3["mean_relative_cost_units"] is None
         assert c3["pareto_status"] == "non_comparable"
         assert "missing_mean_relative_cost_units" in c3["missing_evidence_reasons"]
+        for cat_summary in rep["categories"]:
+            c3_cat = next(
+                (
+                    comp
+                    for comp in cat_summary["comparisons"]
+                    if comp["evaluation_id"] == "peval_s81_missing_cost"
+                ),
+                None,
+            )
+            assert c3_cat is not None
+            assert c3_cat["candidate_mean_cost_units"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -355,16 +369,33 @@ def test_real_policy_evaluation_service_benchmark_integration(tmp_path: Path) ->
 def test_benchmark_pareto_mixed_category_signals_and_immutability(tmp_path: Path) -> None:
     app, store, _ = _make_app(tmp_path)
 
+    base_out = [
+        _make_item_outcome(
+            workload_id="w1", category="math", latency_ms=10.0, relative_cost_units=1.0
+        ),
+        _make_item_outcome(
+            workload_id="w2", category="math", latency_ms=10.0, relative_cost_units=1.0
+        ),
+    ]
     ev_a = _make_real_shaped_eval(
         eval_id="ev_pareto_fail_gate",
         candidate_id="cand_a",
         overall_gate_status="FAIL",
+        baseline_outcomes=base_out,
         candidate_outcomes=[
             _make_item_outcome(
-                workload_id="w1", category="math", latency_ms=5.0, relative_cost_units=0.5
+                workload_id="w1",
+                category="math",
+                latency_ms=5.0,
+                relative_cost_units=0.5,
+                grade_passed=True,
             ),
             _make_item_outcome(
-                workload_id="w2", category="math", latency_ms=5.0, relative_cost_units=0.5
+                workload_id="w2",
+                category="math",
+                latency_ms=5.0,
+                relative_cost_units=0.5,
+                grade_passed=False,
             ),
         ],
         category_comparisons=[
@@ -387,6 +418,7 @@ def test_benchmark_pareto_mixed_category_signals_and_immutability(tmp_path: Path
         eval_id="ev_dominated_pass_gate",
         candidate_id="cand_b",
         overall_gate_status="PASS",
+        baseline_outcomes=base_out,
         candidate_outcomes=[
             _make_item_outcome(
                 workload_id="w1",
@@ -616,3 +648,175 @@ def test_collection_hash_tx_hardening_blocks_stale_resume_and_allows_rollback(
         )
         assert r_rb.status_code == 200
         assert r_rb.json()["status"] == "rolled_back"
+
+
+# ---------------------------------------------------------------------------
+# 5. Sprint 8.2: Evidence Integrity & Summary-Only Fallback Tests
+# ---------------------------------------------------------------------------
+
+
+def test_sprint8_2_evidence_integrity_rejects_inconsistent_records_with_409_and_no_persistence(
+    tmp_path: Path,
+) -> None:
+    """Reject inconsistent evaluation records with HTTP 409 and zero report/audit persistence."""
+    app, store, db_path = _make_app(tmp_path)
+    base_out = [
+        _make_item_outcome(workload_id="w1", category="math", relative_cost_units=1.0),
+        _make_item_outcome(workload_id="w2", category="math", relative_cost_units=1.0),
+    ]
+    # Valid anchor evaluation
+    store.save_policy_evaluation(
+        _make_real_shaped_eval(
+            eval_id="ev_s82_anchor",
+            candidate_id="cand_anchor",
+            baseline_outcomes=base_out,
+            candidate_outcomes=base_out,
+        )
+    )
+
+    # Case 1: total_workloads > len(candidate_outcomes) (truncated outcomes)
+    ev_truncated = _make_real_shaped_eval(
+        eval_id="ev_s82_truncated_outcomes",
+        candidate_id="cand_trunc",
+        baseline_outcomes=base_out,
+        candidate_outcomes=base_out[:1],
+    )
+    ev_truncated["workload_count"] = 2
+    ev_truncated["candidate_summary"] = {"total_workloads": 2}
+    ev_truncated["baseline_summary"] = {"total_workloads": 2}
+    store.save_policy_evaluation(ev_truncated)
+
+    # Case 2: candidate_summary.total_workloads != evaluation.workload_count
+    ev_wl_mismatch = _make_real_shaped_eval(
+        eval_id="ev_s82_workload_count_mismatch",
+        candidate_id="cand_wl_mis",
+        baseline_outcomes=base_out,
+        candidate_outcomes=base_out,
+    )
+    ev_wl_mismatch["workload_count"] = 5
+    ev_wl_mismatch["candidate_summary"] = {"total_workloads": 2}
+    store.save_policy_evaluation(ev_wl_mismatch)
+
+    # Case 3: Baseline/candidate outcome coverage disagreement
+    ev_cov_disagree = _make_real_shaped_eval(
+        eval_id="ev_s82_coverage_disagreement",
+        candidate_id="cand_cov",
+        baseline_outcomes=[],
+        candidate_outcomes=base_out,
+    )
+    ev_cov_disagree["workload_count"] = 2
+    ev_cov_disagree["candidate_summary"] = {"total_workloads": 2}
+    ev_cov_disagree["baseline_summary"] = {"total_workloads": 2}
+    store.save_policy_evaluation(ev_cov_disagree)
+
+    # Case 4: Inconsistent succeeded/failed counts vs outcomes
+    ev_bad_sf = _make_real_shaped_eval(
+        eval_id="ev_s82_bad_succeeded_failed",
+        candidate_id="cand_sf",
+        baseline_outcomes=base_out,
+        candidate_outcomes=base_out,
+        candidate_summary={"total_workloads": 2, "succeeded": 1, "failed": 1},
+    )
+    store.save_policy_evaluation(ev_bad_sf)
+
+    # Case 5: Contradictory category cost (CategoryComparison says cost exists, outcomes have None)
+    ev_cat_cost_contra = _make_real_shaped_eval(
+        eval_id="ev_s82_cat_cost_contradiction",
+        candidate_id="cand_cat_contra",
+        baseline_outcomes=base_out,
+        candidate_outcomes=[
+            _make_item_outcome(workload_id="w1", category="math", relative_cost_units=None),
+            _make_item_outcome(workload_id="w2", category="math", relative_cost_units=None),
+        ],
+        category_comparisons=[
+            {
+                "category": "math",
+                "workload_count": 2,
+                "baseline_success_rate": 1.0,
+                "candidate_success_rate": 1.0,
+                "baseline_failure_rate": 0.0,
+                "candidate_failure_rate": 0.0,
+                "baseline_mean_cost": 1.0,
+                "candidate_mean_cost": 0.75,  # Contradicts None in candidate_outcomes!
+                "baseline_pass_rate": 1.0,
+                "candidate_pass_rate": 1.0,
+                "status": "improved",
+            }
+        ],
+    )
+    store.save_policy_evaluation(ev_cat_cost_contra)
+
+    cases = [
+        ("ev_s82_truncated_outcomes", "candidate_outcomes_count"),
+        ("ev_s82_workload_count_mismatch", "workload_count"),
+        ("ev_s82_coverage_disagreement", "outcome_coverage"),
+        ("ev_s82_bad_succeeded_failed", "succeeded_count"),
+        ("ev_s82_cat_cost_contradiction", "category_cost:math"),
+    ]
+
+    with TestClient(app) as client:
+        for bad_id, expected_dim in cases:
+            r = client.post(
+                "/api/policy-benchmarks",
+                json={"evaluation_ids": ["ev_s82_anchor", bad_id]},
+            )
+            assert r.status_code == 409, f"{bad_id}: expected 409, got {r.status_code}: {r.text}"
+            detail = r.json()["detail"]
+            assert bad_id in detail, f"Expected evaluation id '{bad_id}' in error: {detail}"
+            assert expected_dim in detail, f"Expected dimension '{expected_dim}' in error: {detail}"
+
+        # Verify zero benchmark reports and zero audit events were persisted
+        assert store.list_policy_benchmark_reports() == []
+        with sqlite3.connect(db_path) as conn:
+            event_cnt = conn.execute(
+                "SELECT COUNT(*) FROM policy_benchmark_report_events"
+            ).fetchone()[0]
+        assert event_cnt == 0
+
+
+def test_sprint8_2_summary_only_fallback_valid_record(tmp_path: Path) -> None:
+    """Valid summary-only records (no outcome lists) still succeed and compute 6-decimal metrics."""
+    app, store, _ = _make_app(tmp_path)
+    for ev_id, cand_id, succ, fail, mean_lat, mean_cost, pass_rate in [
+        ("ev_s82_sum_1", "cand_s1", 3, 1, 12.5, 1.25, 0.75),
+        ("ev_s82_sum_2", "cand_s2", 4, 0, 10.0, 0.90, 1.0),
+    ]:
+        ev = _make_real_shaped_eval(
+            eval_id=ev_id,
+            candidate_id=cand_id,
+            baseline_outcomes=[],
+            candidate_outcomes=[],
+            candidate_summary={
+                "total_workloads": 4,
+                "succeeded": succ,
+                "failed": fail,
+                "mean_latency_ms": mean_lat,
+                "median_latency_ms": mean_lat,
+                "mean_relative_cost_units": mean_cost,
+                "total_relative_cost_units": round(mean_cost * 4, 6),
+                "abstention_count": 0,
+                "escalation_count": 1,
+                "fallback_count": 0,
+                "graded_count": 4,
+                "pass_rate": pass_rate,
+            },
+        )
+        ev["workload_count"] = 4
+        ev["baseline_summary"] = {"total_workloads": 4}
+        store.save_policy_evaluation(ev)
+
+    with TestClient(app) as client:
+        r = client.post(
+            "/api/policy-benchmarks",
+            json={"evaluation_ids": ["ev_s82_sum_1", "ev_s82_sum_2"]},
+        )
+        assert r.status_code == 201, r.text
+        rep = r.json()
+        by_id = {c["evaluation_id"]: c for c in rep["candidates"]}
+        assert by_id["ev_s82_sum_1"]["sample_count"] == 4
+        assert by_id["ev_s82_sum_1"]["success_rate"] == 0.75
+        assert by_id["ev_s82_sum_1"]["failure_rate"] == 0.25
+        assert by_id["ev_s82_sum_1"]["escalation_rate"] == 0.25
+        assert by_id["ev_s82_sum_2"]["pareto_status"] == "pareto_frontier"
+        assert by_id["ev_s82_sum_1"]["pareto_status"] == "dominated"
+

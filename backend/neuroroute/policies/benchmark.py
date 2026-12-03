@@ -141,7 +141,7 @@ class PolicyBenchmarkReportRecord(BaseModel):
     baseline_hash: str
     routing_strategy: str
     min_category_samples: int
-    calculation_version: str = "sprint8_1_benchmark_v2"
+    calculation_version: str = "sprint8_2_benchmark_v3"
     candidates: list[CandidateBenchmarkMetrics]
     categories: list[CategoryBenchmarkSummary]
     pareto: ParetoAnalysisSummary
@@ -149,16 +149,173 @@ class PolicyBenchmarkReportRecord(BaseModel):
     created_at: str
 
 
+def _validate_evaluation_evidence_integrity(ev: dict[str, Any]) -> int:
+    """Validate internal consistency of a persisted PolicyEvaluationDetail record.
+
+    Validation rules (fail-closed with ValueError -> HTTP 409):
+    1. `candidate_summary.total_workloads` is the authoritative workload denominator
+       and must match `evaluation.workload_count` (and `baseline_summary.total_workloads`
+       when present).
+    2. When `candidate_outcomes` or `baseline_outcomes` are present, their lengths must
+       match the authoritative denominator, and both sides must agree on coverage
+       (either both present with full coverage, or both absent for summary-only fallback).
+    3. `succeeded` + `failed` counts in `candidate_summary` must be non-negative and
+       never exceed `total_workloads`; when `candidate_outcomes` are present, summary
+       `succeeded`/`failed` counts must match the outcome statuses.
+    4. `graded_count` in `candidate_summary` must be within `[0, total_workloads]` and,
+       when `candidate_outcomes` are present, must match the count of graded outcomes.
+
+    Returns the validated authoritative workload count (`total_workloads`).
+    """
+    ev_id = str(ev.get("evaluation_id", "<unknown>"))
+    cand_summary = ev.get("candidate_summary") or {}
+    base_summary = ev.get("baseline_summary") or {}
+    c_outcomes = ev.get("candidate_outcomes") or []
+    b_outcomes = ev.get("baseline_outcomes") or []
+
+    raw_total = cand_summary.get("total_workloads")
+    raw_wl_count = ev.get("workload_count")
+    if raw_total is None and raw_wl_count is None:
+        raise ValueError(
+            f"Evidence integrity error (evaluation '{ev_id}', dimension 'total_workloads'): "
+            "missing candidate_summary.total_workloads and evaluation workload_count."
+        )
+    total_workloads = int(raw_total if raw_total is not None else raw_wl_count)
+    if total_workloads < 0:
+        raise ValueError(
+            f"Evidence integrity error (evaluation '{ev_id}', dimension 'total_workloads'): "
+            f"negative total_workloads ({total_workloads})."
+        )
+
+    if raw_wl_count is not None and int(raw_wl_count) != total_workloads:
+        raise ValueError(
+            f"Evidence integrity error (evaluation '{ev_id}', dimension 'workload_count'): "
+            f"candidate_summary.total_workloads ({total_workloads}) != "
+            f"evaluation workload_count ({int(raw_wl_count)})."
+        )
+
+    if (
+        base_summary.get("total_workloads") is not None
+        and int(base_summary["total_workloads"]) != total_workloads
+    ):
+        raise ValueError(
+            f"Evidence integrity error (evaluation '{ev_id}', "
+            "dimension 'baseline_total_workloads'): "
+            f"baseline_summary.total_workloads ({int(base_summary['total_workloads'])}) != "
+            f"candidate_summary.total_workloads ({total_workloads})."
+        )
+
+    if total_workloads > 0:
+        has_c = len(c_outcomes) > 0
+        has_b = len(b_outcomes) > 0
+        if has_c != has_b:
+            raise ValueError(
+                f"Evidence integrity error (evaluation '{ev_id}', dimension 'outcome_coverage'): "
+                f"baseline_outcomes ({len(b_outcomes)}) and candidate_outcomes ({len(c_outcomes)}) "
+                "coverage disagree."
+            )
+        if has_c and len(c_outcomes) != total_workloads:
+            raise ValueError(
+                f"Evidence integrity error (evaluation '{ev_id}', "
+                "dimension 'candidate_outcomes_count'): "
+                f"candidate_outcomes length ({len(c_outcomes)}) != "
+                f"authoritative total_workloads ({total_workloads})."
+            )
+        if has_b and len(b_outcomes) != total_workloads:
+            raise ValueError(
+                f"Evidence integrity error (evaluation '{ev_id}', "
+                "dimension 'baseline_outcomes_count'): "
+                f"baseline_outcomes length ({len(b_outcomes)}) != "
+                f"authoritative total_workloads ({total_workloads})."
+            )
+    elif len(c_outcomes) > 0 or len(b_outcomes) > 0:
+        raise ValueError(
+            f"Evidence integrity error (evaluation '{ev_id}', dimension 'outcome_coverage'): "
+            f"total_workloads is 0 but outcomes are non-empty "
+            f"(baseline={len(b_outcomes)}, candidate={len(c_outcomes)})."
+        )
+
+    # Validate succeeded / failed counts when present in candidate_summary
+    raw_succ = cand_summary.get("succeeded")
+    raw_fail = cand_summary.get("failed")
+    if raw_succ is not None and (int(raw_succ) < 0 or int(raw_succ) > total_workloads):
+        raise ValueError(
+            f"Evidence integrity error (evaluation '{ev_id}', dimension 'succeeded_count'): "
+            f"candidate_summary.succeeded ({int(raw_succ)}) out of bounds for "
+            f"total_workloads ({total_workloads})."
+        )
+    if raw_fail is not None and (int(raw_fail) < 0 or int(raw_fail) > total_workloads):
+        raise ValueError(
+            f"Evidence integrity error (evaluation '{ev_id}', dimension 'failed_count'): "
+            f"candidate_summary.failed ({int(raw_fail)}) out of bounds for "
+            f"total_workloads ({total_workloads})."
+        )
+    if (
+        raw_succ is not None
+        and raw_fail is not None
+        and (int(raw_succ) + int(raw_fail)) > total_workloads
+    ):
+        raise ValueError(
+            f"Evidence integrity error (evaluation '{ev_id}', "
+            "dimension 'succeeded_failed_counts'): "
+            f"succeeded ({int(raw_succ)}) + failed ({int(raw_fail)}) exceeds "
+            f"total_workloads ({total_workloads})."
+        )
+
+    if c_outcomes:
+        out_succ = sum(1 for o in c_outcomes if o.get("status") == "completed")
+        out_fail = sum(1 for o in c_outcomes if o.get("status") == "failed")
+        if raw_succ is not None and int(raw_succ) != out_succ:
+            raise ValueError(
+                f"Evidence integrity error (evaluation '{ev_id}', dimension 'succeeded_count'): "
+                f"candidate_summary.succeeded ({int(raw_succ)}) != "
+                f"candidate_outcomes completed count ({out_succ})."
+            )
+        if raw_fail is not None and int(raw_fail) != out_fail:
+            raise ValueError(
+                f"Evidence integrity error (evaluation '{ev_id}', dimension 'failed_count'): "
+                f"candidate_summary.failed ({int(raw_fail)}) != "
+                f"candidate_outcomes failed count ({out_fail})."
+            )
+
+    # Validate graded_count when present in candidate_summary
+    raw_graded = cand_summary.get("graded_count")
+    if raw_graded is not None:
+        gc = int(raw_graded)
+        if gc < 0 or gc > total_workloads:
+            raise ValueError(
+                f"Evidence integrity error (evaluation '{ev_id}', dimension 'graded_count'): "
+                f"candidate_summary.graded_count ({gc}) out of bounds for "
+                f"total_workloads ({total_workloads})."
+            )
+        if c_outcomes:
+            out_graded = sum(
+                1
+                for o in c_outcomes
+                if isinstance(o.get("grade"), dict) and o["grade"].get("passed") is not None
+            )
+            if gc != out_graded:
+                raise ValueError(
+                    f"Evidence integrity error (evaluation '{ev_id}', dimension 'graded_count'): "
+                    f"candidate_summary.graded_count ({gc}) != "
+                    f"candidate_outcomes graded count ({out_graded})."
+                )
+
+    return total_workloads
+
+
 def _extract_candidate_metrics(ev: dict[str, Any]) -> CandidateBenchmarkMetrics:
     """Extract sample-count-aware candidate metrics from real PolicyEvaluationDetail.
 
-    Uses `candidate_outcomes` (`ReplayItemOutcome[]`) when present, and real
-    `candidate_summary` (`ReplayCandidateSummary`) fields otherwise. Never coerces
-    missing measurements to zero.
+    Preserves `candidate_summary.total_workloads` as the authoritative workload
+    denominator (validated against `workload_count` and outcome lengths). Uses
+    `candidate_outcomes` (`ReplayItemOutcome[]`) when present, and validated
+    `candidate_summary` (`ReplayCandidateSummary`) fields for summary-only fallback.
+    Never coerces missing measurements to zero.
     """
+    sample_count = _validate_evaluation_evidence_integrity(ev)
     cand_summary = ev.get("candidate_summary") or {}
     outcomes = ev.get("candidate_outcomes") or []
-    sample_count = int(cand_summary.get("total_workloads", len(outcomes)))
     graded_count = int(cand_summary.get("graded_count", 0))
     missing: list[str] = []
 
@@ -177,32 +334,31 @@ def _extract_candidate_metrics(ev: dict[str, Any]) -> CandidateBenchmarkMetrics:
         )
 
     if outcomes:
-        n = len(outcomes)
-        sample_count = n
+        # `sample_count` is already verified == len(outcomes) == total_workloads
         succ = sum(1 for o in outcomes if o.get("status") == "completed")
         fail = sum(1 for o in outcomes if o.get("status") == "failed")
-        success_rate: float | None = round(succ / n, 6)
-        failure_rate: float | None = round(fail / n, 6)
+        success_rate: float | None = round(succ / sample_count, 6)
+        failure_rate: float | None = round(fail / sample_count, 6)
 
         lats = [float(o["latency_ms"]) for o in outcomes if o.get("latency_ms") is not None]
-        mean_lat = round(sum(lats) / len(lats), 6) if len(lats) == n else None
-        med_lat = round(statistics.median(lats), 6) if len(lats) == n else None
+        mean_lat = round(sum(lats) / len(lats), 6) if len(lats) == sample_count else None
+        med_lat = round(statistics.median(lats), 6) if len(lats) == sample_count else None
 
         costs = [
             float(o["relative_cost_units"])
             for o in outcomes
             if o.get("relative_cost_units") is not None
         ]
-        mean_cost = round(sum(costs) / len(costs), 6) if len(costs) == n else None
-        total_cost = round(sum(costs), 6) if len(costs) == n else None
+        mean_cost = round(sum(costs) / len(costs), 6) if len(costs) == sample_count else None
+        total_cost = round(sum(costs), 6) if len(costs) == sample_count else None
 
-        # Denominator for abstention, escalation, and fallback rates is total_workloads (n)
+        # Denominator for abstention, escalation, and fallback rates is authoritative sample_count
         abst = sum(1 for o in outcomes if o.get("abstained") is True)
         esc = sum(1 for o in outcomes if int(o.get("escalation_count") or 0) > 0)
         fb = sum(1 for o in outcomes if o.get("fallback_occurred") is True)
-        abst_rate: float | None = round(abst / n, 6)
-        esc_rate: float | None = round(esc / n, 6)
-        fb_rate: float | None = round(fb / n, 6)
+        abst_rate: float | None = round(abst / sample_count, 6)
+        esc_rate: float | None = round(esc / sample_count, 6)
+        fb_rate: float | None = round(fb / sample_count, 6)
 
         graded = [
             o["grade"]["passed"]
@@ -400,12 +556,154 @@ def _classify_category_signals(
     return "neutral", "No material change vs baseline across measured metrics."
 
 
+def _aggregate_categories_from_outcomes(
+    b_outcomes: list[dict[str, Any]],
+    c_outcomes: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Aggregate category-level metrics directly from baseline and candidate outcomes."""
+    b_grouped: dict[str, list[dict[str, Any]]] = {}
+    c_grouped: dict[str, list[dict[str, Any]]] = {}
+    for o in b_outcomes:
+        b_grouped.setdefault(str(o.get("category") or "uncategorized"), []).append(o)
+    for o in c_outcomes:
+        c_grouped.setdefault(str(o.get("category") or "uncategorized"), []).append(o)
+
+    cat_map: dict[str, dict[str, Any]] = {}
+    for cat in sorted(set(b_grouped) | set(c_grouped)):
+        b_rows = b_grouped.get(cat, [])
+        c_rows = c_grouped.get(cat, [])
+        n = max(len(b_rows), len(c_rows))
+        b_sr = (
+            round(sum(1 for r in b_rows if r.get("status") == "completed") / len(b_rows), 6)
+            if b_rows
+            else None
+        )
+        b_fr = (
+            round(sum(1 for r in b_rows if r.get("status") == "failed") / len(b_rows), 6)
+            if b_rows
+            else None
+        )
+        c_sr = (
+            round(sum(1 for r in c_rows if r.get("status") == "completed") / len(c_rows), 6)
+            if c_rows
+            else None
+        )
+        c_fr = (
+            round(sum(1 for r in c_rows if r.get("status") == "failed") / len(c_rows), 6)
+            if c_rows
+            else None
+        )
+        b_costs = [
+            float(r["relative_cost_units"])
+            for r in b_rows
+            if r.get("relative_cost_units") is not None
+        ]
+        c_costs = [
+            float(r["relative_cost_units"])
+            for r in c_rows
+            if r.get("relative_cost_units") is not None
+        ]
+        b_graded = [
+            r["grade"]["passed"]
+            for r in b_rows
+            if isinstance(r.get("grade"), dict) and r["grade"].get("passed") is not None
+        ]
+        c_graded = [
+            r["grade"]["passed"]
+            for r in c_rows
+            if isinstance(r.get("grade"), dict) and r["grade"].get("passed") is not None
+        ]
+        cat_map[cat] = {
+            "workload_count": n,
+            "baseline_count": len(b_rows),
+            "candidate_count": len(c_rows),
+            "baseline_success_rate": b_sr,
+            "baseline_failure_rate": b_fr,
+            "candidate_success_rate": c_sr,
+            "candidate_failure_rate": c_fr,
+            "baseline_mean_cost_units": (
+                round(sum(b_costs) / len(b_costs), 6)
+                if b_rows and len(b_costs) == len(b_rows)
+                else None
+            ),
+            "candidate_mean_cost_units": (
+                round(sum(c_costs) / len(c_costs), 6)
+                if c_rows and len(c_costs) == len(c_rows)
+                else None
+            ),
+            "baseline_grader_pass_rate": (
+                round(sum(1 for p in b_graded if p is True) / len(b_graded), 6)
+                if b_graded
+                else None
+            ),
+            "candidate_grader_pass_rate": (
+                round(sum(1 for p in c_graded if p is True) / len(c_graded), 6)
+                if c_graded
+                else None
+            ),
+        }
+    return cat_map
+
+
+def _reconcile_category_comparison_with_outcomes(
+    *,
+    ev_id: str,
+    cat: str,
+    comp: dict[str, Any],
+    out_cat: dict[str, Any] | None,
+) -> None:
+    """Reject contradictory CategoryComparison records against underlying outcomes."""
+    comp_n = int(comp.get("workload_count", 0))
+    if out_cat is None:
+        if comp_n > 0:
+            raise ValueError(
+                f"Evidence integrity error (evaluation '{ev_id}', "
+                f"dimension 'category_workload_count:{cat}'): "
+                f"CategoryComparison reports workload_count={comp_n} "
+                "but category is absent from outcomes."
+            )
+        return
+
+    if comp_n != out_cat["workload_count"]:
+        raise ValueError(
+            f"Evidence integrity error (evaluation '{ev_id}', "
+            f"dimension 'category_workload_count:{cat}'): "
+            f"CategoryComparison workload_count ({comp_n}) != "
+            f"outcome count ({out_cat['workload_count']})."
+        )
+
+    tol = 1e-4
+    metric_pairs = [
+        ("candidate_mean_cost_units", "candidate_mean_cost", "category_cost"),
+        ("baseline_mean_cost_units", "baseline_mean_cost", "category_cost"),
+        ("candidate_grader_pass_rate", "candidate_pass_rate", "category_grader"),
+        ("baseline_grader_pass_rate", "baseline_pass_rate", "category_grader"),
+        ("candidate_success_rate", "candidate_success_rate", "category_success_rate"),
+        ("baseline_success_rate", "baseline_success_rate", "category_success_rate"),
+    ]
+    for out_key, comp_key, dim in metric_pairs:
+        c_val = comp.get(out_key)
+        o_val = out_cat.get(out_key)
+        if c_val is not None and o_val is None:
+            raise ValueError(
+                f"Evidence integrity error (evaluation '{ev_id}', dimension '{dim}:{cat}'): "
+                f"CategoryComparison reports {comp_key}={c_val} "
+                "but underlying outcomes have missing/unavailable measurements."
+            )
+        if c_val is not None and o_val is not None and abs(float(c_val) - float(o_val)) > tol:
+            raise ValueError(
+                f"Evidence integrity error (evaluation '{ev_id}', dimension '{dim}:{cat}'): "
+                f"CategoryComparison {comp_key} ({c_val}) disagrees with "
+                f"underlying outcomes ({o_val})."
+            )
+
+
 def _build_category_matrix(
     evaluations: list[dict[str, Any]],
     *,
     min_category_samples: int,
 ) -> list[CategoryBenchmarkSummary]:
-    """Build category-level comparison matrix from real CategoryComparison or outcomes."""
+    """Build category-level comparison matrix, reconciling CategoryComparison with outcomes."""
     all_categories: set[str] = set()
     eval_cat_maps: dict[str, dict[str, dict[str, Any]]] = {}
 
@@ -413,6 +711,12 @@ def _build_category_matrix(
         ev_id = ev["evaluation_id"]
         cat_map: dict[str, dict[str, Any]] = {}
         cat_comps = ev.get("category_comparisons") or []
+        b_outcomes = ev.get("baseline_outcomes") or []
+        c_outcomes = ev.get("candidate_outcomes") or []
+        has_outcomes = bool(b_outcomes or c_outcomes)
+        outcome_cat_map = (
+            _aggregate_categories_from_outcomes(b_outcomes, c_outcomes) if has_outcomes else {}
+        )
 
         if cat_comps:
             for item in cat_comps:
@@ -426,7 +730,7 @@ def _build_category_matrix(
                 c_cost = item.get("candidate_mean_cost")
                 b_pass = item.get("baseline_pass_rate")
                 c_pass = item.get("candidate_pass_rate")
-                cat_map[cat] = {
+                entry = {
                     "workload_count": n,
                     "baseline_success_rate": float(b_sr) if b_sr is not None else None,
                     "baseline_failure_rate": float(b_fr) if b_fr is not None else None,
@@ -437,87 +741,18 @@ def _build_category_matrix(
                     "baseline_grader_pass_rate": float(b_pass) if b_pass is not None else None,
                     "candidate_grader_pass_rate": float(c_pass) if c_pass is not None else None,
                 }
+                if has_outcomes:
+                    _reconcile_category_comparison_with_outcomes(
+                        ev_id=ev_id,
+                        cat=cat,
+                        comp=entry,
+                        out_cat=outcome_cat_map.get(cat),
+                    )
+                cat_map[cat] = entry
                 all_categories.add(cat)
-        else:
-            b_outcomes = ev.get("baseline_outcomes") or []
-            c_outcomes = ev.get("candidate_outcomes") or []
-            b_grouped: dict[str, list[dict[str, Any]]] = {}
-            c_grouped: dict[str, list[dict[str, Any]]] = {}
-            for o in b_outcomes:
-                b_grouped.setdefault(str(o.get("category") or "uncategorized"), []).append(o)
-            for o in c_outcomes:
-                c_grouped.setdefault(str(o.get("category") or "uncategorized"), []).append(o)
-            for cat in sorted(set(b_grouped) | set(c_grouped)):
-                b_rows = b_grouped.get(cat, [])
-                c_rows = c_grouped.get(cat, [])
-                n = max(len(b_rows), len(c_rows))
-                b_sr = (
-                    round(sum(1 for r in b_rows if r.get("status") == "completed") / len(b_rows), 6)
-                    if b_rows
-                    else None
-                )
-                b_fr = (
-                    round(sum(1 for r in b_rows if r.get("status") == "failed") / len(b_rows), 6)
-                    if b_rows
-                    else None
-                )
-                c_sr = (
-                    round(sum(1 for r in c_rows if r.get("status") == "completed") / len(c_rows), 6)
-                    if c_rows
-                    else None
-                )
-                c_fr = (
-                    round(sum(1 for r in c_rows if r.get("status") == "failed") / len(c_rows), 6)
-                    if c_rows
-                    else None
-                )
-                b_costs = [
-                    float(r["relative_cost_units"])
-                    for r in b_rows
-                    if r.get("relative_cost_units") is not None
-                ]
-                c_costs = [
-                    float(r["relative_cost_units"])
-                    for r in c_rows
-                    if r.get("relative_cost_units") is not None
-                ]
-                b_graded = [
-                    r["grade"]["passed"]
-                    for r in b_rows
-                    if isinstance(r.get("grade"), dict) and r["grade"].get("passed") is not None
-                ]
-                c_graded = [
-                    r["grade"]["passed"]
-                    for r in c_rows
-                    if isinstance(r.get("grade"), dict) and r["grade"].get("passed") is not None
-                ]
-                cat_map[cat] = {
-                    "workload_count": n,
-                    "baseline_success_rate": b_sr,
-                    "baseline_failure_rate": b_fr,
-                    "candidate_success_rate": c_sr,
-                    "candidate_failure_rate": c_fr,
-                    "baseline_mean_cost_units": (
-                        round(sum(b_costs) / len(b_costs), 6)
-                        if b_rows and len(b_costs) == len(b_rows)
-                        else None
-                    ),
-                    "candidate_mean_cost_units": (
-                        round(sum(c_costs) / len(c_costs), 6)
-                        if c_rows and len(c_costs) == len(c_rows)
-                        else None
-                    ),
-                    "baseline_grader_pass_rate": (
-                        round(sum(1 for p in b_graded if p is True) / len(b_graded), 6)
-                        if b_graded
-                        else None
-                    ),
-                    "candidate_grader_pass_rate": (
-                        round(sum(1 for p in c_graded if p is True) / len(c_graded), 6)
-                        if c_graded
-                        else None
-                    ),
-                }
+        elif has_outcomes:
+            for cat, entry in outcome_cat_map.items():
+                cat_map[cat] = entry
                 all_categories.add(cat)
         eval_cat_maps[ev_id] = cat_map
 
