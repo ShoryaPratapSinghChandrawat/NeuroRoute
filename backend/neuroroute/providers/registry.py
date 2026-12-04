@@ -186,6 +186,106 @@ class ProviderRegistry:
         self._breakers: dict[str, CircuitBreaker] = {}
         self._last_probe_snapshot: dict[str, Any] | None = None
 
+    def validate_live_tier_identity(self) -> dict[str, Any]:
+        """Validate live tier identity and verifier independence without mutating config.
+
+        Returns a structured report with ``valid`` (bool), ``issues`` (list of dicts),
+        and per-tier resolved identity metadata. In mock mode, mock tiers are validated
+        separately and live-tier collisions are reported only as advisory diagnostics.
+        """
+        is_mock = self.config.provider_mode == "mock"
+        tiers = self.config.models.mock_tiers if is_mock else self.config.models.tiers
+        issues: list[dict[str, Any]] = []
+        tier_identities: dict[str, dict[str, Any]] = {}
+
+        for tier_name, cfg in tiers.items():
+            resolved_family = self._resolve_underlying_family(cfg)
+            effective_billing = self._resolve_effective_billing(cfg, tier_name)
+            tier_identities[tier_name] = {
+                "provider": cfg.provider,
+                "model_id": cfg.model_id,
+                "configured_family": cfg.family,
+                "resolved_family": resolved_family,
+                "capabilities": list(cfg.capabilities),
+                "effective_billing": effective_billing,
+                "role": "verifier" if tier_name == "V" else "generator",
+            }
+
+        # Distinct generator tiers (S, M, L) must not silently alias identical (provider, model_id)
+        gen_tiers = [t for t in ("S", "M", "L") if t in tiers]
+        seen_gen: dict[tuple[str, str], str] = {}
+        for t in gen_tiers:
+            cfg = tiers[t]
+            key = (cfg.provider.strip().lower(), cfg.model_id.strip().lower())
+            if key in seen_gen:
+                issues.append(
+                    {
+                        "code": "duplicate_generator_tier_model",
+                        "severity": "error" if not is_mock else "info",
+                        "tiers": [seen_gen[key], t],
+                        "provider": cfg.provider,
+                        "model_id": cfg.model_id,
+                        "message": (
+                            f"Generator tiers {seen_gen[key]} and {t} resolve to identical "
+                            f"provider/model ({cfg.provider}/{cfg.model_id}); live mode "
+                            f"cannot treat identical models as distinct capability tiers."
+                        ),
+                    }
+                )
+            else:
+                seen_gen[key] = t
+
+        # Verifier independence: V must be distinct from generator tiers by provider or family
+        if "V" in tiers:
+            v_cfg = tiers["V"]
+            v_fam = self._resolve_underlying_family(v_cfg)
+            for t in gen_tiers:
+                g_cfg = tiers[t]
+                g_fam = self._resolve_underlying_family(g_cfg)
+                if (
+                    v_cfg.provider.strip().lower() == g_cfg.provider.strip().lower()
+                    and v_fam == g_fam
+                ):
+                    issues.append(
+                        {
+                            "code": "verifier_not_independent",
+                            "severity": "error" if not is_mock else "warning",
+                            "tiers": [t, "V"],
+                            "provider": v_cfg.provider,
+                            "resolved_family": v_fam,
+                            "message": (
+                                f"Verifier tier V ({v_cfg.provider}/{v_cfg.model_id}) shares "
+                                f"provider and family ({v_fam}) with generator tier {t}."
+                            ),
+                        }
+                    )
+
+        # In live mode, unknown billing must remain explicitly blocked
+        if not is_mock:
+            for tier_name, ident in tier_identities.items():
+                if ident["effective_billing"] == "unknown":
+                    issues.append(
+                        {
+                            "code": "billing_unknown_blocked",
+                            "severity": "error",
+                            "tiers": [tier_name],
+                            "provider": ident["provider"],
+                            "model_id": ident["model_id"],
+                            "message": (
+                                f"Live tier {tier_name} ({ident['provider']}/{ident['model_id']}) "
+                                f"has billing=unknown and remains BLOCKED until verified."
+                            ),
+                        }
+                    )
+
+        has_errors = any(i["severity"] == "error" for i in issues)
+        return {
+            "provider_mode": self.config.provider_mode,
+            "valid": not has_errors,
+            "tier_identities": tier_identities,
+            "issues": issues,
+        }
+
     @staticmethod
     def _resolve_underlying_family(tier_cfg: ModelTierConfig) -> str:
         """Infer underlying model family from model_id, not merely configured family label."""
