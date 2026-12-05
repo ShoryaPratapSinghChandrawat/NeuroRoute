@@ -22,10 +22,14 @@
   box-sizing: border-box;
 }
 
+html {
+  background: #030712;
+}
+
 body {
   margin: 0;
   font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif;
-  background: #030712;
+  background: transparent;
   color: var(--text);
   line-height: 1.6;
   min-height: 100vh;
@@ -97,6 +101,8 @@ body::after {
 }
 
 .app-shell {
+  position: relative;
+  z-index: 2;
   max-width: 1360px;
   margin: 0 auto;
   padding: 20px 28px 56px;
@@ -186,11 +192,8 @@ body::after {
 }
 
 .card {
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 16px;
-  margin-bottom: 16px;
+  padding: 22px;
+  margin-bottom: 20px;
 }
 
 .row {
