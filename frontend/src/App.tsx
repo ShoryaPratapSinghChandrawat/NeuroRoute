@@ -35,9 +35,10 @@ export function App() {
   }, []);
 
   return (
-    <div className="app-shell">
+    <>
       <Neural3DBackground />
-      <header className="topbar">
+      <div className="app-shell">
+        <header className="topbar">
         <div className="row">
           <div className="brand">NeuroRoute</div>
           <span className="badge badge-warn">
@@ -114,6 +115,7 @@ export function App() {
       {tab === "evaluation" && <EvaluationPage />}
       {tab === "router-lab" && <RouterLabPage health={health} />}
       {tab === "runs" && <RunsPage />}
-    </div>
+      </div>
+    </>
   );
 }
