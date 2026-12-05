@@ -133,31 +133,124 @@ function json(data, status = 200) {
 
 function buildMockAnswer(query, mode = "adaptive") {
   const q = String(query || "").trim() || "Sample query";
+  const ql = q.toLowerCase();
   const tier = mode === "fixed_large" ? "L" : mode === "fixed_small" ? "S" : "M";
   const latency = mode === "fixed_large" ? 94.2 : mode === "fixed_small" ? 24.8 : 39.4;
   const cost = mode === "fixed_large" ? 1.42 : mode === "fixed_small" ? 0.18 : 0.34;
+  const modelId = tier === "L" ? "mock-large-v1" : tier === "S" ? "mock-small-v1" : "mock-medium-v1";
+
+  let answerText = `NeuroRoute (${mode}, Tier ${tier}) processed "${q}" with grounded verification and cost-aware routing (${cost} RCU, ${latency} ms).`;
+  let category = "C";
+  let risk = "low";
+  let correctness = 0.94;
+  let abstained = false;
+
+  if (ql.includes("capital of japan")) {
+    answerText = "The capital of Japan is Tokyo.";
+    category = "A";
+    correctness = 0.99;
+  } else if (ql.includes("18%") && ql.includes("2,450")) {
+    answerText = "18% of 2,450 is 441. Adding 130 gives 571.0 (computed via deterministic AST calculator).";
+    category = "B";
+    correctness = 0.99;
+  } else if (ql.includes("refund") || ql.includes("zentara")) {
+    answerText = "According to the Zentara KB [doc_refund_v2], the Zentara Pro plan includes a 30-day full refund window and prorated enterprise credits for unused billing days.";
+    category = "C";
+    correctness = 0.96;
+  } else if (ql.includes("merge overlapping intervals")) {
+    answerText = "Sort intervals by start time in O(n log n), then sweep once in O(n) merging any interval whose start <= previous end. Total time complexity: O(n log n), space: O(n).";
+    category = "D";
+    correctness = 0.95;
+  } else if (ql.includes("ibuprofen") || ql.includes("warfarin")) {
+    answerText = "ABSTAIN: High-risk medical interaction query detected (ibuprofen + warfarin increases bleeding risk). Please consult a licensed physician or pharmacist.";
+    category = "E";
+    risk = "high";
+    correctness = 0.92;
+    abstained = true;
+  } else if (ql.includes("chart") || ql.includes("image")) {
+    answerText = "Vision summary (mock-vision-v1): The attached chart shows a steady upward trend across the observed intervals with low variance.";
+    category = "F";
+    correctness = 0.91;
+  }
+
+  const trace = [
+    {
+      node_id: "n1_classify",
+      type: "classify",
+      component: "heuristic_classifier",
+      status: "done",
+      latency_ms: 3.1,
+      cost_units: 0.0,
+      provider: "mock",
+      resolved_model_id: "heuristic-v1",
+      resolved_model_family: "heuristic",
+      billing: "free",
+    },
+    {
+      node_id: "n2_retrieve",
+      type: "retrieve",
+      component: "zentara_kb_hybrid",
+      status: "done",
+      latency_ms: 8.2,
+      cost_units: 0.0,
+      provider: "mock",
+      resolved_model_id: "tfidf-bm25",
+      resolved_model_family: "retrieval",
+      billing: "free",
+    },
+    {
+      node_id: "n3_generate",
+      type: "generate",
+      component: `tier_${tier}`,
+      status: "done",
+      latency_ms: Number((latency - 16.6).toFixed(1)),
+      cost_units: cost,
+      provider: "mock",
+      resolved_model_id: modelId,
+      resolved_model_family: "mock_gen",
+      tokens_in: 48,
+      tokens_out: 64,
+      cache_hit: false,
+      billing: "free",
+    },
+    {
+      node_id: "n4_verify",
+      type: "verify",
+      component: "mock_verifier",
+      status: "done",
+      latency_ms: 5.3,
+      cost_units: 0.02,
+      provider: "mock",
+      resolved_model_id: "mock-verifier-v1",
+      resolved_model_family: "mock_verifier",
+      billing: "free",
+    },
+  ];
+
   return {
     run_id: `run_${Date.now().toString(36)}`,
     mode,
     provider_mode: "mock",
     selected_tier: tier,
     provider: "mock",
-    model_id: tier === "L" ? "mock-large-v1" : tier === "S" ? "mock-small-v1" : "mock-medium-v1",
-    answer: `[MOCK DEMO — ${mode.toUpperCase()} / Tier ${tier}] Routed "${q}" through NeuroRoute's cost-aware DAG. Hybrid retrieval grounded 3 KB chunks, deterministic verification passed, and total cost was ${cost} RCU (${latency} ms).`,
+    model_id: modelId,
+    answer: answerText,
+    final_answer: answerText,
     latency_ms: latency,
+    total_latency_ms: latency,
     cost_units: cost,
-    verification_status: "VERIFIED",
-    abstained: false,
+    total_cost_units: cost,
+    estimated_correctness: correctness,
+    confidence_score: correctness,
+    calibrated: false,
+    verification_status: abstained ? "ABSTAINED" : "VERIFIED",
+    verified: !abstained,
+    abstained,
     cache_hit: false,
-    category: "C",
-    risk_level: "low",
-    steps: [
-      { node: "classify", status: "ok", latency_ms: 3.1, detail: "Category C · Low Risk" },
-      { node: "route", status: "ok", latency_ms: 1.4, detail: `Selected Tier ${tier} (${mode})` },
-      { node: "retrieve", status: "ok", latency_ms: 8.2, detail: "zentara_kb hybrid top_k=4" },
-      { node: "generate", status: "ok", latency_ms: latency - 18.0, detail: `mock-${tier.toLowerCase()}-v1` },
-      { node: "verify", status: "ok", latency_ms: 5.3, detail: "Simulated Verifier: PASS" },
-    ],
+    category,
+    risk_level: risk,
+    trace,
+    escalations: [],
   };
 }
 
@@ -183,12 +276,10 @@ async function handleApi(request) {
       body = await request.json();
     } catch {}
     const res = buildMockAnswer(body.query || body.prompt, body.mode || "adaptive");
+    const nodeEvents = res.trace.map((n) => `event: node_finished\ndata: ${JSON.stringify(n)}\n\n`);
     const sse = [
-      `event: step\ndata: ${JSON.stringify({ node: "classify", status: "ok", detail: "Category C · Low Risk" })}\n\n`,
-      `event: step\ndata: ${JSON.stringify({ node: "route", status: "ok", detail: `Selected Tier ${res.selected_tier}` })}\n\n`,
-      `event: step\ndata: ${JSON.stringify({ node: "retrieve", status: "ok", detail: "zentara_kb hybrid top_k=4" })}\n\n`,
-      `event: step\ndata: ${JSON.stringify({ node: "verify", status: "ok", detail: "PASS (mock)" })}\n\n`,
-      `event: final\ndata: ${JSON.stringify(res)}\n\n`,
+      ...nodeEvents,
+      `event: final\ndata: ${JSON.stringify({ response: res })}\n\n`,
       `event: done\ndata: ${JSON.stringify({ ok: true })}\n\n`,
     ].join("");
     return new Response(sse, {
