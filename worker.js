@@ -257,10 +257,13 @@ function buildMockAnswer(query, mode = "adaptive") {
       evidence_class: "mock_demo",
     },
     totals: {
+      relative_cost_units: cost,
       cost_units: cost,
       latency_ms: latency,
+      wall_clock_latency_ms: latency,
       accumulated_attempt_latency_ms: latency,
       cache_neutral_latency_ms: latency,
+      n_model_calls: 2,
       model_calls: 2,
       tokens_in: 48,
       tokens_out: 64,

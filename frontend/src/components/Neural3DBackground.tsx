@@ -162,9 +162,9 @@ export function Neural3DBackground() {
           width: "100vw",
           height: "100vh",
           objectFit: "cover",
-          zIndex: -3,
-          opacity: 0.72,
-          filter: "saturate(1.35) contrast(1.08)",
+          zIndex: 0,
+          opacity: 0.85,
+          filter: "saturate(1.45) contrast(1.1)",
           pointerEvents: "none",
         }}
       />
@@ -176,7 +176,7 @@ export function Neural3DBackground() {
           inset: 0,
           width: "100vw",
           height: "100vh",
-          zIndex: -1,
+          zIndex: 1,
           pointerEvents: "none",
         }}
       />
