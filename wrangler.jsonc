@@ -1,8 +1,13 @@
 {
   "name": "neuroroute",
+  "main": "worker.js",
   "compatibility_date": "2026-12-01",
+  "build": {
+    "command": "npm --prefix frontend ci && npm --prefix frontend run build"
+  },
   "assets": {
     "directory": "./frontend/dist",
+    "binding": "ASSETS",
     "not_found_handling": "single-page-application"
   }
 }
