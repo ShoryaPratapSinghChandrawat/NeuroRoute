@@ -33,14 +33,14 @@ export function Neural3DBackground() {
     };
     window.addEventListener("resize", onResize);
 
-    const colors = ["#38bdf8", "#818cf8", "#34d399", "#a78bfa"];
-    const nodes: Node3D[] = Array.from({ length: 65 }, (_, i) => ({
-      x: (Math.random() - 0.5) * 900,
-      y: (Math.random() - 0.5) * 600,
-      z: (Math.random() - 0.5) * 700,
-      vx: (Math.random() - 0.5) * 0.45,
-      vy: (Math.random() - 0.5) * 0.45,
-      vz: (Math.random() - 0.5) * 0.45,
+    const colors = ["#38bdf8", "#818cf8", "#60a5fa", "#a78bfa"];
+    const nodes: Node3D[] = Array.from({ length: 85 }, (_, i) => ({
+      x: (Math.random() - 0.5) * 1800,
+      y: (Math.random() - 0.5) * 1050,
+      z: (Math.random() - 0.5) * 900,
+      vx: (Math.random() - 0.5) * 0.35,
+      vy: (Math.random() - 0.5) * 0.35,
+      vz: (Math.random() - 0.5) * 0.35,
       color: colors[i % colors.length],
     }));
 
@@ -73,9 +73,9 @@ export function Neural3DBackground() {
         n.x += n.vx;
         n.y += n.vy;
         n.z += n.vz;
-        if (Math.abs(n.x) > 480) n.vx *= -1;
-        if (Math.abs(n.y) > 340) n.vy *= -1;
-        if (Math.abs(n.z) > 380) n.vz *= -1;
+        if (Math.abs(n.x) > 920) n.vx *= -1;
+        if (Math.abs(n.y) > 540) n.vy *= -1;
+        if (Math.abs(n.z) > 480) n.vz *= -1;
 
         // 3D rotation around Y then X
         const x1 = n.x * cosY - n.z * sinY;
@@ -163,8 +163,8 @@ export function Neural3DBackground() {
           height: "100vh",
           objectFit: "cover",
           zIndex: 0,
-          opacity: 0.85,
-          filter: "saturate(1.45) contrast(1.1)",
+          opacity: 0.22,
+          filter: "brightness(0.45) saturate(0.75) blur(14px)",
           pointerEvents: "none",
         }}
       />
