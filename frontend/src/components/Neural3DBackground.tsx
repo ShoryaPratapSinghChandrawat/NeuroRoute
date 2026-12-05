@@ -1,18 +1,10 @@
 import { useEffect, useRef } from "react";
 
-interface Node3D {
-  x: number;
-  y: number;
-  z: number;
-  vx: number;
-  vy: number;
-  vz: number;
-  color: string;
-}
-
 /**
- * Interactive 60fps 3D Neural Routing Mesh rendered on a full-viewport canvas.
- * Reacts to pointer movement with smooth 3D camera rotation and animated routing pulses.
+ * Full-viewport 60fps 3D WebGL-style Canvas background:
+ * - Deep midnight #050611 to #080C20 atmospheric gradient
+ * - Flowing 3D purple/blue/cyan dot-wave terrain (matching NeuroRoute reference)
+ * - Floating luminous neural particles with subtle mouse-reactive parallax
  */
 export function Neural3DBackground() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -23,6 +15,7 @@ export function Neural3DBackground() {
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     let animId = 0;
     let width = (canvas.width = window.innerWidth);
     let height = (canvas.height = window.innerHeight);
@@ -33,113 +26,100 @@ export function Neural3DBackground() {
     };
     window.addEventListener("resize", onResize);
 
-    const colors = ["#38bdf8", "#818cf8", "#60a5fa", "#a78bfa"];
-    const nodes: Node3D[] = Array.from({ length: 85 }, (_, i) => ({
-      x: (Math.random() - 0.5) * 1800,
-      y: (Math.random() - 0.5) * 1050,
-      z: (Math.random() - 0.5) * 900,
-      vx: (Math.random() - 0.5) * 0.35,
-      vy: (Math.random() - 0.5) * 0.35,
-      vz: (Math.random() - 0.5) * 0.35,
-      color: colors[i % colors.length],
-    }));
-
-    let targetRotX = 0;
-    let targetRotY = 0;
-    let rotX = 0;
-    let rotY = 0;
-    let t = 0;
-
+    let mouseX = 0;
+    let mouseY = 0;
     const onMove = (e: MouseEvent) => {
-      targetRotY = ((e.clientX / width) - 0.5) * 0.8;
-      targetRotX = ((e.clientY / height) - 0.5) * 0.5;
+      mouseX = (e.clientX / width - 0.5) * 2;
+      mouseY = (e.clientY / height - 0.5) * 2;
     };
     window.addEventListener("mousemove", onMove);
 
-    const render = () => {
-      t += 0.008;
-      rotY += (targetRotY + t * 0.25 - rotY) * 0.04;
-      rotX += (targetRotX + Math.sin(t * 0.4) * 0.12 - rotX) * 0.04;
+    const stars = Array.from({ length: 70 }, () => ({
+      x: Math.random() * 1.4 - 0.2,
+      y: Math.random() * 1.1 - 0.05,
+      r: Math.random() * 1.8 + 0.6,
+      phase: Math.random() * Math.PI * 2,
+      color: Math.random() > 0.5 ? "#933CFF" : "#35DFFF",
+    }));
 
+    let t = 0;
+    const cols = 42;
+    const rows = 14;
+
+    const render = () => {
+      if (!reducedMotion) t += 0.016;
       ctx.clearRect(0, 0, width, height);
 
-      const cosY = Math.cos(rotY);
-      const sinY = Math.sin(rotY);
-      const cosX = Math.cos(rotX);
-      const sinX = Math.sin(rotX);
-      const fov = 650;
+      // Deep atmospheric radial lighting
+      const g1 = ctx.createRadialGradient(
+        width * (0.68 + mouseX * 0.04),
+        height * (0.36 + mouseY * 0.04),
+        20,
+        width * 0.68,
+        height * 0.36,
+        width * 0.55,
+      );
+      g1.addColorStop(0, "rgba(147, 60, 255, 0.22)");
+      g1.addColorStop(0.45, "rgba(52, 123, 255, 0.10)");
+      g1.addColorStop(1, "rgba(5, 6, 17, 0)");
+      ctx.fillStyle = g1;
+      ctx.fillRect(0, 0, width, height);
 
-      const projected = nodes.map((n) => {
-        n.x += n.vx;
-        n.y += n.vy;
-        n.z += n.vz;
-        if (Math.abs(n.x) > 920) n.vx *= -1;
-        if (Math.abs(n.y) > 540) n.vy *= -1;
-        if (Math.abs(n.z) > 480) n.vz *= -1;
+      const g2 = ctx.createRadialGradient(
+        width * (0.22 - mouseX * 0.03),
+        height * 0.85,
+        10,
+        width * 0.22,
+        height * 0.85,
+        width * 0.45,
+      );
+      g2.addColorStop(0, "rgba(53, 223, 255, 0.14)");
+      g2.addColorStop(1, "rgba(5, 6, 17, 0)");
+      ctx.fillStyle = g2;
+      ctx.fillRect(0, 0, width, height);
 
-        // 3D rotation around Y then X
-        const x1 = n.x * cosY - n.z * sinY;
-        const z1 = n.x * sinY + n.z * cosY;
-        const y2 = n.y * cosX - z1 * sinX;
-        const z2 = n.y * sinX + z1 * cosX;
+      // Luminous floating particles
+      for (const s of stars) {
+        const pulse = 0.35 + 0.55 * Math.sin(t * 1.4 + s.phase);
+        const px = (s.x + mouseX * 0.015 * s.r) * width;
+        const py = (s.y + mouseY * 0.015 * s.r) * height;
+        ctx.globalAlpha = pulse;
+        ctx.fillStyle = s.color;
+        ctx.beginPath();
+        ctx.arc(px, py, s.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
 
-        const scale = fov / (fov + z2 + 450);
-        return {
-          sx: width / 2 + x1 * scale,
-          sy: height / 2 + y2 * scale,
-          scale,
-          z: z2,
-          color: n.color,
-        };
-      });
-
-      // Draw glowing 3D synaptic routing edges + animated data pulses
-      for (let i = 0; i < projected.length; i++) {
-        const a = projected[i];
-        for (let j = i + 1; j < projected.length; j++) {
-          const b = projected[j];
-          const dx = a.sx - b.sx;
-          const dy = a.sy - b.sy;
-          const dist = Math.hypot(dx, dy);
-          if (dist < 175) {
-            const alpha = (1 - dist / 175) * 0.35;
-            ctx.strokeStyle = `rgba(56, 189, 248, ${alpha.toFixed(3)})`;
-            ctx.lineWidth = Math.max(0.6, a.scale * 1.4);
-            ctx.beginPath();
-            ctx.moveTo(a.sx, a.sy);
-            ctx.lineTo(b.sx, b.sy);
-            ctx.stroke();
-
-            // Moving glowing packet along selected edges
-            if ((i + j) % 9 === 0) {
-              const p = (t * 0.9 + (i * 0.13)) % 1;
-              const px = a.sx + (b.sx - a.sx) * p;
-              const py = a.sy + (b.sy - a.sy) * p;
-              ctx.fillStyle = "rgba(125, 211, 252, 0.9)";
-              ctx.beginPath();
-              ctx.arc(px, py, Math.max(1.5, a.scale * 2.6), 0, Math.PI * 2);
-              ctx.fill();
-            }
-          }
+      // 3D undulating purple/blue/cyan dot-wave terrain along lower horizon
+      const baseY = height * 0.82;
+      for (let r = 0; r < rows; r++) {
+        const depth = r / rows;
+        const yBase = baseY + (depth - 0.35) * height * 0.34;
+        const scale = 0.55 + depth * 0.85;
+        for (let c = 0; c < cols; c++) {
+          const u = c / (cols - 1);
+          const wave =
+            Math.sin(u * 6.5 + t * 0.9 + r * 0.42) * 26 * scale +
+            Math.cos(u * 4.2 - t * 0.65 + r * 0.3) * 16 * scale;
+          const x = (u * 1.12 - 0.06) * width + mouseX * 22 * depth;
+          const y = yBase + wave + mouseY * 14 * depth;
+          const isCyan = (c + r) % 3 === 0;
+          ctx.fillStyle = isCyan
+            ? `rgba(53, 223, 255, ${(0.18 + depth * 0.55).toFixed(2)})`
+            : `rgba(181, 107, 255, ${(0.16 + depth * 0.52).toFixed(2)})`;
+          ctx.beginPath();
+          ctx.arc(x, y, Math.max(1.0, 2.2 * scale), 0, Math.PI * 2);
+          ctx.fill();
         }
       }
 
-      // Draw 3D depth-scaled glowing nodes
-      for (const p of projected) {
-        const radius = Math.max(1.8, p.scale * 4.5);
-        ctx.fillStyle = p.color;
-        ctx.shadowColor = p.color;
-        ctx.shadowBlur = 12 * p.scale;
-        ctx.beginPath();
-        ctx.arc(p.sx, p.sy, radius, 0, Math.PI * 2);
-        ctx.fill();
+      if (!reducedMotion) {
+        animId = requestAnimationFrame(render);
       }
-      ctx.shadowBlur = 0;
-
-      animId = requestAnimationFrame(render);
     };
 
-    animId = requestAnimationFrame(render);
+    render();
     return () => {
       cancelAnimationFrame(animId);
       window.removeEventListener("resize", onResize);
@@ -163,8 +143,8 @@ export function Neural3DBackground() {
           height: "100vh",
           objectFit: "cover",
           zIndex: 0,
-          opacity: 0.22,
-          filter: "brightness(0.45) saturate(0.75) blur(14px)",
+          opacity: 0.14,
+          filter: "brightness(0.45) saturate(0.8) hue-rotate(25deg) blur(16px)",
           pointerEvents: "none",
         }}
       />
