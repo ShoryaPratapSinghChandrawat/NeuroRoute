@@ -3,6 +3,7 @@ import { fetchHealth } from "./api";
 import { Neural3DBackground } from "./components/Neural3DBackground";
 import { ComparePage } from "./pages/ComparePage";
 import { EvaluationPage } from "./pages/EvaluationPage";
+import { LandingPage } from "./pages/LandingPage";
 import { PlaygroundPage } from "./pages/PlaygroundPage";
 import { PolicyIntelligencePage } from "./pages/PolicyIntelligencePage";
 import { ReliabilityCenterPage } from "./pages/ReliabilityCenterPage";
@@ -13,6 +14,7 @@ import { WorkloadLabPage } from "./pages/WorkloadLabPage";
 import type { HealthResponse } from "./types";
 
 type Tab =
+  | "platform"
   | "playground"
   | "compare"
   | "workload-lab"
@@ -24,7 +26,7 @@ type Tab =
   | "runs";
 
 export function App() {
-  const [tab, setTab] = useState<Tab>("playground");
+  const [tab, setTab] = useState<Tab>("platform");
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
 
@@ -39,22 +41,32 @@ export function App() {
       <Neural3DBackground />
       <div className="app-shell">
         <header className="topbar">
-        <div className="row">
-          <div className="brand">NeuroRoute</div>
-          <span className="badge badge-warn">
-            Mode: {String(health?.provider_mode || "mock").toUpperCase()}
-          </span>
-          <span className="badge">
-            Artifact: {String(health?.artifact_status || "cold")}
-          </span>
-        </div>
-        <nav className="nav" aria-label="Primary navigation">
-          <button
-            className={tab === "playground" ? "active" : ""}
-            onClick={() => setTab("playground")}
-          >
-            Playground
-          </button>
+          <div className="row">
+            <button
+              type="button"
+              className="nr-brand-btn"
+              onClick={() => setTab("platform")}
+            >
+              <span className="nr-logo-n">N</span>
+              <span className="brand">NeuroRoute</span>
+            </button>
+            <span className="badge badge-warn">
+              Mode: {String(health?.provider_mode || "mock").toUpperCase()}
+            </span>
+          </div>
+          <nav className="nav" aria-label="Primary navigation">
+            <button
+              className={tab === "platform" ? "active" : ""}
+              onClick={() => setTab("platform")}
+            >
+              Platform
+            </button>
+            <button
+              className={tab === "playground" ? "active" : ""}
+              onClick={() => setTab("playground")}
+            >
+              Playground
+            </button>
           <button className={tab === "compare" ? "active" : ""} onClick={() => setTab("compare")}>
             Compare
           </button>
@@ -106,6 +118,7 @@ export function App() {
         </div>
       )}
 
+      {tab === "platform" && <LandingPage onLaunchConsole={(t) => setTab(t || "playground")} />}
       {tab === "playground" && <PlaygroundPage health={health} />}
       {tab === "compare" && <ComparePage health={health} />}
       {tab === "workload-lab" && <WorkloadLabPage health={health} />}
