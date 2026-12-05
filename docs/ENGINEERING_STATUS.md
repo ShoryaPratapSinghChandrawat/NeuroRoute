@@ -1,9 +1,14 @@
 # NeuroRoute Engineering Status
 
 - **Repository**: `ShoryaPratapSinghChandrawat/NeuroRoute`
+- **Inspected Baseline**: `origin/main` at `76379f7b5aeaf9d6b6e291f82f8ce3bc3e13f176`
 - **Target Milestone**: Auditable offline v1 plus a safely gated, reproducible live-provider readiness path (NOT production readiness).
-- **Working Branch**: `arena/79c17c80-neuroroute` (Arena session branch name is fixed by the sandbox environment; no direct commits to `main`, no merge/PR opened in this quality pass).
+- **Working Branch**: `arena/79c17c80-neuroroute` (Arena session branch name is fixed by the sandbox environment; `agent/neuroroute-quality` cannot be created per Arena branch policy).
 - **Live Validation Status**: `LIVE VALIDATION: BLOCKED` (no live provider keys, no owner-verified billing attestations, and `config/models.yaml` tiers `M` and `L` share `groq/llama-3.3-70b-versatile`).
+- **GitHub Actions CI (Offline)**: Run `47526510748` on `main` — `completed/success` (runs `ruff`, `check_readme_numbers.py`, `pytest -q`, `tsc --noEmit`, `vitest`, `vite build`; **does not run Playwright E2E**).
+- **Playwright E2E**: `NOT RUN IN CI` (unverified in offline sandbox; no Chromium binary installed).
+- **Cloudflare Workers Demo (`worker.js`)**: Separate, hard-coded **MOCK** experience (`https://neuroroute.shoryapratapsinghchandrawat.workers.dev/`), distinct from the Python FastAPI backend; returns `provider_mode: "mock"`, `calibrated: false`, `verifier_status: "simulated_mock"`, and synthetic uncalibrated heuristic estimates (never calibrated probabilities or live LLM accuracy).
+- **Live Readiness vs Advisory Boundary**: `ProviderRegistry.validate_live_tier_identity()` (`backend/neuroroute/providers/registry.py`) is an advisory diagnostic helper; actual live execution is enforced/blocked at `backend/neuroroute/eval/preflight.py` and `PaidSpendGuard` (`billing: unknown` and paid dispatch disabled).
 
 ---
 

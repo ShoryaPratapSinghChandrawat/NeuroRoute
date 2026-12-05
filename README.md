@@ -2,7 +2,7 @@
 
 **Adaptive, cost-aware LLM routing and verification pipeline with hybrid KB retrieval, deterministic tool execution, and explicit abstention.**
 
-> **Live Interactive Prototype**: [https://neuroroute.shoryapratapsinghchandrawat.workers.dev/](https://neuroroute.shoryapratapsinghchandrawat.workers.dev/)
+> **Standalone MOCK Demo (Cloudflare Workers `worker.js`)**: [https://neuroroute.shoryapratapsinghchandrawat.workers.dev/](https://neuroroute.shoryapratapsinghchandrawat.workers.dev/) *(Hard-coded offline/mock demonstration only — separate from the Python FastAPI backend; uses simulated verification and uncalibrated heuristic estimates, not live LLM calls.)*
 
 > **LIVE FINAL TEST STATUS: `PENDING`**
 > No live provider API keys (`GROQ_API_KEY`, `GEMINI_API_KEY`) were configured in the offline build environment. `config/policy.tuned.yaml`, `results/freeze_manifest.json`, and `results/test_run_lock.json` have **not** been created, and the held-out `test` split has **not** been evaluated.
@@ -38,11 +38,11 @@ Both cover what NeuroRoute is, every current website feature (Playground, Router
 
 | Check | Command | Result | Status |
 |---|---|---|---|
-| **Backend Test Suite** | `pytest -q` | **250 / 250 passed** | PASS |
-| **Backend Linter** | `ruff check backend/app backend/tests` | **0 warnings, 0 errors** | PASS |
-| **Frontend Test Suite** | `npx vitest run` | **28 / 28 passed** (5 test files) | PASS |
+| **Backend Test Suite** | `pytest -q` | **255 / 255 passed** | PASS |
+| **Backend Linter** | `ruff check backend/neuroroute backend/tests` | **0 warnings, 0 errors** | PASS |
+| **Frontend Test Suite** | `npx vitest run` | **28 / 28 passed** (7 test files) | PASS |
 | **Frontend Typecheck & Build** | `tsc --noEmit && npm run build` | **Clean production bundle** | PASS |
-| **GitHub Actions CI** | Full CI workflow on `main` | **All jobs green** | PASS |
+| **GitHub Actions CI** | `.github/workflows/ci.yml` (offline only; Playwright E2E not run in CI) | **All offline jobs green** | PASS |
 
 ### NeuroRoute Web Console Gallery
 
@@ -65,8 +65,8 @@ Both cover what NeuroRoute is, every current website feature (Playground, Router
 NeuroRoute routes each incoming query through an adaptive DAG:
 1. **Classify** (`backend/neuroroute/components/classify.py`): Keyword/heuristic category (`A`–`F`), complexity, and risk tagging.
 2. **Route & Policy** (`backend/neuroroute/core/policy.py`, `backend/neuroroute/core/engine.py`): Selects model tier (`S` / `M` / `L`), decides whether to invoke hybrid retrieval (`zentara_kb`) or deterministic calculator/Python tools, and enforces cost/escalation budgets.
-3. **Retrieve** (`backend/neuroroute/components/retrieve.py`): Hybrid dense + BM25 search over the Zentara knowledge base with calibrated `bm25_norm_k` and `tau_kb`. Retrieved chunks are wrapped in `<<<UNTRUSTED_DATA>>>` / `<<<END_UNTRUSTED_DATA>>>` delimiters before generation.
-4. **Generate & Verify** (`backend/neuroroute/components/generate.py`, `backend/neuroroute/components/verify.py`): Generates a grounded answer, runs independent verification when required, escalates on failure within budget, or abstains cleanly (`ABSTAIN`) when verification is unavailable or fails on high-risk queries.
+3. **Retrieve** (`backend/neuroroute/components/retriever.py`): Hybrid TF-IDF cosine similarity + in-house nonnegative-IDF BM25 search over the Zentara knowledge base with calibrated `bm25_norm_k` and `tau_kb`. Retrieved chunks are wrapped in `<<<UNTRUSTED_DATA>>>` / `<<<END_UNTRUSTED_DATA>>>` delimiters before generation.
+4. **Generate & Verify** (`backend/neuroroute/components/generate.py`, `backend/neuroroute/components/verifier.py`): Generates a grounded answer, runs independent verification when required, escalates on failure within budget, or abstains cleanly (`ABSTAIN`) when verification is unavailable or fails on high-risk queries.
 5. **Web UI & API** (`backend/neuroroute/api/app.py`, `frontend/`): FastAPI + SSE streaming (`/api/query/stream`) paired with a React + TypeScript + Vite frontend (Playground, Compare, Evaluation, Components).
 
 ---

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { fetchHealth } from "./api";
+import { Neural3DBackground } from "./components/Neural3DBackground";
 import { ComparePage } from "./pages/ComparePage";
 import { EvaluationPage } from "./pages/EvaluationPage";
 import { PlaygroundPage } from "./pages/PlaygroundPage";
@@ -35,6 +36,7 @@ export function App() {
 
   return (
     <div className="app-shell">
+      <Neural3DBackground />
       <header className="topbar">
         <div className="row">
           <div className="brand">NeuroRoute</div>
