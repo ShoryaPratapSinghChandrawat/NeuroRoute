@@ -24,13 +24,23 @@
 
 body {
   margin: 0;
-  font-family: Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-  background: #040814;
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif;
+  background: #030712;
   color: var(--text);
-  line-height: 1.55;
+  line-height: 1.6;
   min-height: 100vh;
   overflow-x: hidden;
   perspective: 1200px;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1, h2, h3, .brand {
+  font-family: "Space Grotesk", "Plus Jakarta Sans", sans-serif;
+  letter-spacing: -0.03em;
+}
+
+code, pre {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
 }
 
 /* 3D Animated Aurora & Grid Backdrop (Awwwards-inspired) */
@@ -95,20 +105,26 @@ body::after {
 
 .card,
 .panel {
-  background: linear-gradient(155deg, rgba(17, 27, 46, 0.88), rgba(11, 18, 34, 0.92));
-  backdrop-filter: blur(14px);
-  border: 1px solid rgba(56, 189, 248, 0.18);
-  border-radius: 16px;
-  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.28s ease, box-shadow 0.28s ease;
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.085), rgba(255, 255, 255, 0.025));
+  backdrop-filter: blur(28px) saturate(190%);
+  -webkit-backdrop-filter: blur(28px) saturate(190%);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 22px;
+  box-shadow:
+    0 20px 50px rgba(0, 0, 0, 0.45),
+    inset 0 1px 1px rgba(255, 255, 255, 0.32),
+    inset 0 -1px 1px rgba(255, 255, 255, 0.06);
+  transition: transform 0.3s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.3s ease, box-shadow 0.3s ease;
   animation: cardRise 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .card:hover,
 .panel:hover {
-  transform: translateY(-4px) rotateX(1.5deg) rotateY(-1deg);
-  border-color: rgba(56, 189, 248, 0.48);
-  box-shadow: 0 24px 55px rgba(2, 132, 199, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+  transform: translateY(-5px) rotateX(1.5deg) rotateY(-1deg);
+  border-color: rgba(125, 211, 252, 0.48);
+  box-shadow:
+    0 28px 65px rgba(2, 132, 199, 0.28),
+    inset 0 1px 2px rgba(255, 255, 255, 0.42);
 }
 
 .topbar {
@@ -117,13 +133,16 @@ body::after {
   align-items: center;
   justify-content: space-between;
   gap: 14px;
-  background: rgba(17, 27, 46, 0.85);
-  backdrop-filter: blur(10px);
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  padding: 14px 18px;
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.03));
+  backdrop-filter: blur(32px) saturate(200%);
+  -webkit-backdrop-filter: blur(32px) saturate(200%);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 22px;
+  padding: 14px 20px;
   margin-bottom: 24px;
-  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.28);
+  box-shadow:
+    0 16px 40px rgba(0, 0, 0, 0.38),
+    inset 0 1px 1px rgba(255, 255, 255, 0.35);
 }
 
 .brand {
