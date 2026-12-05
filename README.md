@@ -2,6 +2,8 @@
 
 **Adaptive, cost-aware LLM routing and verification pipeline with hybrid KB retrieval, deterministic tool execution, and explicit abstention.**
 
+> **Live Interactive Prototype**: [https://neuroroute.shoryapratapsinghchandrawat.workers.dev/](https://neuroroute.shoryapratapsinghchandrawat.workers.dev/)
+
 > **LIVE FINAL TEST STATUS: `PENDING`**
 > No live provider API keys (`GROQ_API_KEY`, `GEMINI_API_KEY`) were configured in the offline build environment. `config/policy.tuned.yaml`, `results/freeze_manifest.json`, and `results/test_run_lock.json` have **not** been created, and the held-out `test` split has **not** been evaluated.
 

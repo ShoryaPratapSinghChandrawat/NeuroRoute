@@ -35,11 +35,6 @@ export function App() {
 
   return (
     <div className="app-shell">
-      <div className="disclaimer-bar">
-        <strong>Experimental demo — not medical, legal, or financial advice.</strong> Routing and
-        risk heuristics are experimental software prototypes.
-      </div>
-
       <header className="topbar">
         <div className="row">
           <div className="brand">NeuroRoute</div>
